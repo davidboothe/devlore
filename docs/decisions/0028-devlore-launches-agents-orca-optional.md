@@ -29,6 +29,10 @@ This refines 0001, which says devlore drives Orca with a no-op fallback, and 001
 - devlore works fully without Orca. Orca adds visibility and interactive terminals; it adds no workflow behaviour.
 - A role's `via` becomes `subagent` or `launcher`, and the launcher is chosen separately. Mixing agents still needs no protocol change.
 - The `local` launcher needs each agent's headless command in `agents.*`, and a worktree root in `paths`.
-- To avoid starting two agents on one issue, the launcher keeps a registry of its runs (pid or Orca terminal id) in the cache. The registry is not workflow state: if it is lost, the worst case is a duplicate run until the runner sees the first one still alive, so the runner also checks for an existing worktree before it starts one.
+- **One run per worktree.** The launcher writes a run record (launcher, role, pid or Orca terminal id, start time) into the worktree's git directory, so the record lives and dies with the worktree and there is no separate registry to lose. To tell a live run from a stopped one:
+  - `local`: the agent runs under a small `devlore` supervisor process that holds an OS file lock on the run record for the whole run. The OS releases the lock when the process exits or the machine restarts, so a free lock means the run has stopped, and no pid is ever guessed at.
+  - `orca`: devlore asks Orca whether the recorded terminal still exists and its agent is still running.
+
+  When an issue's worktree already exists, the runner reuses it if no run is live there, which is how a stopped role restarts on its branch, and waits if one is live. If liveness can't be determined (for example Orca doesn't answer), devlore treats the run as live and reports it, so two agents never share a checkout. `devlore run stop <issue>` ends a run and clears its record.
 - Headless local runs are only visible through their logs. `devlore milestone status` has to show which runs are live and where their logs are.
 - The launcher interface stays small enough that other backends can be added later without touching the protocol.

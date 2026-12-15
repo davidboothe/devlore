@@ -61,9 +61,6 @@ Each type defines its sections, which ones are required, and the checks that app
 # preset: webapp (excerpt)
 spec:
   ai_review: required             # required | optional | off; per-type override allowed
-  reviewer:                       # who runs Spec review (AI)
-    agent: claude                 # default: the same agent as the author...
-    via: subagent                 # ...as a fresh sub-agent with no context. Or `via: orca` to launch e.g. codex as its own Orca agent
   ac:
     levels: [unit, route, story, qa]
     test_id_pattern: "\\[#{issue}-AC{n}\\]"   # how tests carry AC ids, for `devlore ac coverage`
@@ -138,6 +135,8 @@ The agent never writes the issue body directly. It gives devlore the spec as JSO
 - **devlore adds the parts the agent must not touch:** the header block, and the original request in its collapsed block at the bottom, copied from what it recorded at `spec start`.
 - **The same input always gives the same body**, so the hash only changes when the content does.
 - **Edits made directly on the forge still work.** `devlore spec read <n> --json` parses a rendered body back into this structure. If a human edits the issue on GitHub or Gitea, the next agent reads the edited version, and validation catches anything malformed.
+
+Who runs the AI spec review is the `spec-reviewer` role's assignment (`roles.spec-reviewer.agent` and `.via`), a personal setting described in [config.md](config.md#shared-and-personal-keys). The default is a fresh sub-agent of the same agent, with no context.
 
 ## What `devlore spec validate` checks
 

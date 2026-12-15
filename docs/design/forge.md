@@ -1,0 +1,231 @@
+# Forge integration
+
+Status: **v1 design, in progress**. Read [README.md](README.md) first for the principles.
+
+"Forge" means the code host: GitHub (public, github.com) or Gitea (self-hosted; the reference instance runs 28.4.0 in Docker). devlore talks to both through one interface, and the workflow engine never knows which one it is using.
+
+## Requirements
+
+- All workflow state lives on the forge, readable by any developer or agent with access.
+- One interface for both forges. Differences are handled in the backends, or by config where a real choice exists.
+- Every approval and merge goes through `devlore`. Where the forge can enforce rules natively (branch protection, rulesets), devlore sets that up as a backstop.
+- On Gitea, each role acts as its own account. On GitHub, one machine account acts for all roles, and the comment header names the role.
+
+## The `Forge` trait
+
+A sketch of the surface, not final signatures. Every method takes issue and PR **numbers**; backends translate to whatever the forge needs (GitHub's dependency and sub-issue APIs want global ids).
+
+```rust
+trait Forge {
+    // Issues
+    fn issue_get(&self, n: u64) -> Result<Issue>;            // body, labels, milestone, state, author
+    fn issue_create(&self, new: NewIssue) -> Result<Issue>;
+    fn issue_edit_body(&self, n: u64, body: &str) -> Result<()>;
+    fn issue_set_state(&self, n: u64, open: bool) -> Result<()>;
+    fn issue_labels(&self, n: u64, add: &[&str], remove: &[&str]) -> Result<()>;
+    fn issue_list(&self, q: IssueQuery) -> Result<Vec<Issue>>; // by milestone, label, state; paginated
+    fn comments(&self, n: u64) -> Result<Vec<Comment>>;        // issue and PR conversation comments
+    fn comment_create(&self, n: u64, as_: Identity, body: &str) -> Result<Comment>;
+
+    // Relationships
+    fn blockers(&self, n: u64) -> Result<Vec<u64>>;
+    fn add_blocker(&self, n: u64, blocker: u64) -> Result<()>;
+    fn remove_blocker(&self, n: u64, blocker: u64) -> Result<()>;
+    fn children(&self, parent: u64) -> Result<Vec<u64>>;
+    fn add_child(&self, parent: u64, child: u64) -> Result<()>;
+
+    // Milestones
+    fn milestone_get(&self, m: MilestoneRef) -> Result<Milestone>; // description holds devlore settings
+    fn milestone_edit(&self, m: MilestoneRef, desc: &str) -> Result<()>;
+
+    // Pull requests
+    fn pr_get(&self, n: u64) -> Result<Pr>;                    // head sha, base, mergeable, body
+    fn pr_create(&self, new: NewPr) -> Result<Pr>;
+    fn pr_edit_body(&self, n: u64, body: &str) -> Result<()>;
+    fn reviews(&self, n: u64) -> Result<Vec<Review>>;          // with inline comments
+    fn review_submit(&self, n: u64, as_: Identity, r: NewReview) -> Result<Review>;
+    fn review_reply(&self, n: u64, comment_id: u64, as_: Identity, body: &str) -> Result<()>;
+    fn statuses(&self, sha: &str) -> Result<Vec<CheckStatus>>; // CI results
+    fn merge(&self, n: u64, how: MergeMethod, expected_head: &str) -> Result<MergeResult>;
+
+    // Branches and files
+    fn branch_create(&self, name: &str, from: &str) -> Result<()>;
+    fn file_put(&self, branch: &str, path: &str, bytes: &[u8], msg: &str) -> Result<FileUrl>;
+    fn protection_apply(&self, rules: &[BranchRule]) -> Result<()>;  // backstop, see Merge policy
+
+    // Labels and identity
+    fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<()>;
+    fn whoami(&self, as_: Identity) -> Result<User>;
+}
+```
+
+Two rules apply to every call:
+
+- **`merge` takes the expected head SHA.** Both forges support it (Gitea `head_commit_id`, GitHub `sha`), so a merge fails if someone pushed after the gates were checked.
+- **Writes are idempotent where possible.** devlore tags each comment it writes with an event id, so a retried command finds its earlier write instead of posting twice.
+
+## Backends and auth
+
+Both backends call the REST API directly with `reqwest`. There is no dependency on `gh` or `tea`, so every machine behaves the same and devlore handles all errors itself.
+
+| | Gitea | GitHub |
+| --- | --- | --- |
+| Base URL | From config (`forge.url`), e.g. `http://fynix-dev:3000` | `https://api.github.com` (GHES configurable later) |
+| API | `/api/v1`, matches the instance's `swagger.v1.json` | REST, versioned with the `X-GitHub-Api-Version` header |
+| Token lookup | env `DEVLORE_TOKEN_<IDENTITY>`, then OS keychain, then a token file path from local config | Same, then `gh auth token` for the human identity |
+| Rate limits | Not a concern on a local instance | 5,000 requests/hour per token. Use ETag conditional requests (a 304 doesn't count toward the limit) |
+
+Tokens never go in committed config. `devlore auth set <identity>` stores one in the keychain, and `devlore auth check` runs `whoami` for every configured identity.
+
+## Identities
+
+devlore acts through **identities** that map logical actors to forge accounts:
+
+```yaml
+# .devlore/config.yaml (committed)
+identities:
+  agent:    { gitea_user: agent }      # issues, labels, pushes, PRs, merges
+  reviewer: { gitea_user: reviewer }   # reviews, rulings, fix checks
+```
+
+| Forge | How it works |
+| --- | --- |
+| Gitea | One account per identity, as in the `dl-*` suite. Gitea's own UI shows who did what. |
+| GitHub | One **machine account** acts for every identity. GitHub's terms allow one machine account alongside a person's account. Each comment's visible header names the actor and the agent, e.g. **reviewer · codex**. |
+
+**Why GitHub still needs one account separate from the human's.** If agents post with your own token, devlore can't tell your comments from theirs. A human approval pasted on GitHub would be indistinguishable from an agent faking one. A single machine account keeps "human or agent" decidable from the comment's author, which every approval rule depends on.
+
+**GitHub reviews by the machine account are `COMMENT` reviews.** GitHub doesn't let a PR's author approve or request changes on it, and the machine account authors both the PR and the review. So the verdict lives in the devlore event, not in GitHub's review state. On Gitea, devlore also sets the native state (approve / request changes) because it's readable in the UI, but the event is authoritative on both forges.
+
+## Events: how state is stored
+
+Every comment devlore writes starts with one machine-readable line, followed by readable markdown:
+
+```html
+<!-- devlore:v1 {"id":"ev_01J…","kind":"review","round":1,"verdict":"changes","head":"3f2a9c…","actor":"reviewer","agent":"codex","findings":["R1.1","R1.2"]} -->
+**reviewer · codex** · Review round 1: changes requested
+…
+```
+
+- **Where events live:** issue comments (spec lifecycle: review requests, change requests, approvals, drift, escalations) and PR comments and reviews (findings, responses, rulings, fix checks, QA, merge approval). The spec itself is the issue body, with its own header block (see spec.md, coming next).
+- **Who may write which event (trust rules).** The reducer only accepts an event from an allowed author:
+  - Agent events must be authored by a devlore identity account.
+  - Human events (spec approval, merge approval, decisions) must be authored by a non-identity account, or by the agent identity with `"via":"chat"`, which only `devlore spec approve --by <login>` / `devlore pr approve --by <login>` writes after a human's explicit words in chat.
+  - Anyone can type a marker, but a marker from the wrong author is ignored, and `devlore doctor` reports it.
+- **Edits.** A devlore event whose comment was edited after posting is ignored and reported. Events are append-only, and corrections are new events.
+- **Labels are a projection.** devlore keeps labels (`devlore/stage:review`, `devlore/spec:approved`, …) in sync because they're useful for humans and for filtering lists, but the reducer never reads them. A wrong label is a cosmetic bug, not a state bug. (Today the `dl-*` suite already treats `spec/approved` this way; devlore extends it to every label.)
+- **Versioning.** `v1` in the marker is the event schema version. The reducer reads every version it has ever written.
+
+## Dependencies and parent/child issues
+
+Both forges have native dependencies, but they're shaped differently. Parent/child is native only on GitHub.
+
+| | Gitea 28.4.0 | GitHub |
+| --- | --- | --- |
+| Add "n is blocked by b" | `POST /repos/{o}/{r}/issues/{n}/dependencies`, body `{owner, repo, index}` (the issue **number**) | `POST /repos/{o}/{r}/issues/{n}/dependencies/blocked_by`, body `{issue_id}` (the **global id**, looked up from the number) |
+| Remove | `DELETE …/issues/{n}/dependencies`, same body | `DELETE …/dependencies/blocked_by/{issue_id}` |
+| Reverse view ("n blocks …") | `…/issues/{n}/blocks` (read and write) | `…/dependencies/blocking` (read only) |
+| Cross-repo | Yes, through `owner`/`repo` in the body | Not documented; assume same repo |
+| Needs enabling | Yes: repo setting "Enable issue dependencies". `devlore doctor` checks it | Always on |
+| Parent/child | **None native** | Native sub-issues: `POST …/issues/{p}/sub_issues {sub_issue_id}` (global id; same owner) |
+
+**What devlore does:**
+
+- `blockers` / `add_blocker` map directly onto both APIs. The milestone runner starts an issue only when all its blockers are closed (or merged into the milestone branch; see below).
+- **Parent/child on GitHub** uses native sub-issues.
+- **Parent/child on Gitea** is recorded in two places: the child's spec header (`parent: 12`, inside the approved body) and a task list in the parent body (`- [ ] #13`), which Gitea renders with a progress bar. `children()` reads the parent's list and checks each child's header.
+- In both cases, devlore also adds a blocker edge between siblings when the parent spec gives a build order, so ordering uses one mechanism on both forges.
+
+## Assets (screenshots, videos)
+
+Mockups and QA media are committed to a dedicated orphan branch, **`devlore-assets`** (the name is configurable), using the forge's file contents API. This works the same on both forges and needs no local git checkout.
+
+- **Path:** `issues/<n>/<role>/<name>.<ext>`, e.g. `issues/42/designer/empty-state-desktop.png`. A revision writes new file names, so older spec versions in the edit history still point at their own images.
+- **Links:**
+  - Gitea: `<url>/<o>/<r>/raw/branch/devlore-assets/<path>`
+  - GitHub: `https://github.com/<o>/<r>/blob/devlore-assets/<path>?raw=true` (renders for anyone who can see the repo, including private repos)
+- `devlore asset put <n> <file> --role designer` uploads the file and prints the markdown to embed. `devlore asset get <url>` fetches with the right token, so an agent can look at an image in a private repo.
+- **Large files:** the contents API suits screenshots and short clips. For large videos, devlore falls back to a git push to the assets branch.
+- The branch is never rewritten. Pruning assets of long-closed issues is an optional later command.
+
+## Merge policy
+
+Merging is decided in two steps: **gates** (is this PR ready?) and **merger** (who may press the button?). Both are checked by `devlore pr merge`, and it's the only way agents merge.
+
+### Gates (always required)
+
+- The spec is approved at the issue body's current hash.
+- The reviewer approved at the current PR head (a full review, then fix checks).
+- Every blocking finding is `verified` or `dropped`.
+- QA passed at the current head, if the workflow has QA enabled.
+- The required CI checks pass at the head (`merge.required_checks` in config; empty means none).
+- There's no open escalation.
+- The forge reports the PR as mergeable, and the head equals the head the gates were checked at.
+
+### Merger: agent or human
+
+The merger is resolved from three levels: **branch rules** in config, then the **milestone**, then the **issue**.
+
+```yaml
+# .devlore/config.yaml
+merge:
+  method: squash                 # squash | merge | rebase
+  rules:                         # first rule matching the PR's target branch wins
+    - target: "milestone/*"
+      merger: agent
+    - target: main
+      merger: human
+      allow_agent_when: []       # e.g. [milestone] would let an opted-in milestone merge into main directly
+    - target: "*"
+      merger: human
+  milestone_branches:
+    enabled: true
+    prefix: "milestone/"
+```
+
+- **The branch rule sets the ceiling.** It lives in the committed config, so changing it goes through a reviewed PR.
+- **A milestone or issue can only tighten it**, never loosen it, unless the rule lists that level in `allow_agent_when`.
+  - A milestone stores its setting in its description: `<!-- devlore:milestone v1 {"merge":"agent","branch":"milestone/v1-editor"} -->`, set with `devlore milestone configure`.
+  - An issue stores its setting in its spec header (`merge: human`). Because that's inside the approved body, the human approves the merge mode together with the spec.
+- **When the merger is `human`:** devlore needs a human merge-approval event at the current head, either from chat through `devlore pr approve --by <login>` or from a human account's native approval on the forge. Until then, `devlore pr merge` refuses, and devlore moves the issue to `awaiting-merge`, marks the Orca card unread and opens the PR tab. Once approved, the agent runs the merge through devlore.
+
+### Milestone branches
+
+Your example, where a single issue needs a human but a milestone merges on its own, falls out of branch rules:
+
+```mermaid
+flowchart LR
+  main((main)) -->|devlore milestone start| MB[milestone/v1-editor]
+  MB --> I1[task/41-…] -->|PR, agent merges| MB
+  MB --> I2[task/42-…] -->|PR, agent merges| MB
+  MB -->|milestone PR, human merges| main
+  main --> S[task/50-… standalone] -->|PR, human merges| main
+```
+
+- `devlore milestone start <m>` creates `milestone/<slug>` from `main` and records it in the milestone description. Issue worktrees in that milestone branch from it, and their PRs target it.
+- **An issue is done when its PR merges into the milestone branch.** devlore closes it then.
+- When every issue is merged, devlore opens one **milestone PR** into `main`, with a body listing each issue, its approved spec hash, its PR and its QA demo. That PR **always gets an AI integration review** (do the merged changes fit together: conflicting assumptions, duplicated helpers, broken flows across issues) and then follows the `main` rule (a human merges).
+- The milestone runner keeps the milestone branch up to date with `main`. A conflict sends the affected issue's developer role to `update` mode.
+- **Gotcha:** both forges close issues from `Closes #n` only when the PR merges into the **default** branch. For PRs into a milestone branch, devlore closes the issue itself after the merge, with an event linking the PR.
+
+### Native protection as a backstop
+
+`devlore forge protect` writes the merge rules into the forge, so a stray `git push` or API call can't skip devlore:
+
+- **Gitea:** branch protection per rule. `main` gets a merge whitelist of human accounts only; `milestone/*` allows the agent account.
+- **GitHub:** rulesets. `main` gets a `pull_request` rule requiring one approval. Because the machine account authors every PR and can't approve its own, GitHub itself then requires a human for `main`.
+
+The backstop is optional, and `devlore doctor` reports when the forge's protection doesn't match config.
+
+## Testing
+
+- **Reducer and policy:** pure unit tests over recorded event histories. This is where most cases live: every row of today's routing table, every finding transition, every merge-policy combination.
+- **Forge contract suite:** one set of tests that every backend must pass, run against:
+  1. an in-process fake forge (always; replaces content-planner's `testing.ts` stub),
+  2. the local Docker Gitea (opt-in, e.g. `DEVLORE_LIVE_GITEA=1`),
+  3. a scratch GitHub repo (opt-in, on release).
+- **Orca adapter:** a fake `orca` on `PATH`, as content-planner's tests already do.
+
+## Decisions
+
+Recorded in [`../decisions/`](../decisions/README.md): [0002](../decisions/0002-forge-is-the-only-state-store.md) state on the forge, [0004](../decisions/0004-structured-events-and-reducer.md) events and reducer, [0005](../decisions/0005-direct-rest-forge-backends.md) direct REST, [0006](../decisions/0006-forge-identities.md) identities, [0008](../decisions/0008-merge-policy-ceiling.md) merge policy, [0009](../decisions/0009-milestone-branches.md) milestone branches, [0010](../decisions/0010-assets-branch.md) assets branch, [0014](../decisions/0014-namespaced-labels.md) label names.

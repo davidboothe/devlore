@@ -10,7 +10,7 @@ devlore is a CLI (`devlore`, written in Rust) plus a set of agent skills that ta
 | [forge.md](forge.md) | GitHub and Gitea integration: interface, identities, events, dependencies, assets, merge policy |
 | [spec.md](spec.md) | Spec types in config, validation, AI and human review, approval |
 | [../decisions/](../decisions/README.md) | Why: one record per decision |
-| config.md *(later)* | Config layering, presets, role overrides |
+| [config.md](config.md) | Config layers, shared vs personal keys, presets, role overrides, schema |
 | distribution.md *(later)* | Releases, `devlore init`, bundled skills (then the wiki) |
 
 ## Lifecycle

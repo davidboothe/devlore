@@ -1,0 +1,206 @@
+# Config
+
+Status: **v1 design, in progress**. Read [README.md](README.md) first.
+
+Config is how one universal workflow fits many projects: a Nuxt webapp, a Godot game, a CLI tool. The skills, the state machine and the event protocol never change between projects. Everything that does change is config.
+
+## Goals
+
+- **A small project file.** A project states only how it differs from a preset, usually a dozen lines.
+- **Shared policy can't be loosened locally.** Merge rules, spec rules and gates are the team's agreement. A developer's personal overrides can't weaken them, and neither can a PR branch.
+- **Personal choices stay personal.** Which agent you use, your tokens and your local paths don't belong in the committed file.
+- **Mistakes fail loudly.** An unknown key, a wrong type or a bad value is an error, never silently ignored.
+
+## Layers
+
+Config is resolved from these layers, lowest priority first:
+
+```mermaid
+flowchart BT
+  D["1. Built-in defaults<br/>(compiled into devlore)"] --> P["2. Preset chain<br/>extends: game-godot → game → base"]
+  P --> R["3. Project config<br/>.devlore/config.yaml (committed)"]
+  R --> U["4. User config<br/>~/.config/devlore/config.yaml"]
+  U --> L["5. Local config<br/>.devlore/config.local.yaml (gitignored)"]
+  L --> E["6. Environment and flags<br/>DEVLORE_*, --set key=value"]
+```
+
+| Layer | Who writes it | Typical contents |
+| --- | --- | --- |
+| 1. Built-in defaults | devlore | Stages, event protocol defaults, the `base` preset |
+| 2. Presets | devlore (bundled), or a project's own file | Spec types, AC levels, commands, role extensions for a kind of project |
+| 3. Project | The team, through PRs | Forge, repo, identities, merge rules, commands, overrides |
+| 4. User | You, once per machine | Your agent preferences, token locations |
+| 5. Local | You, per checkout | Machine-specific paths and ports |
+| 6. Environment and flags | Scripts, tests, one-off runs | Anything allowed at layers 4 and 5 |
+
+`devlore config show --resolved` prints the merged result with the layer each value came from:
+
+```
+merge.rules[0].merger = agent        # project (.devlore/config.yaml:31)
+roles.reviewer.agent  = codex        # user (~/.config/devlore/config.yaml:4)
+spec.ac.levels        = [unit, …]    # preset game
+```
+
+## Shared and personal keys
+
+Every key is either **shared** or **personal**. This is the rule that keeps policy safe:
+
+| Kind | Examples | Allowed in layers |
+| --- | --- | --- |
+| **Shared** (team policy) | `forge.*`, `identities.*`, `merge.*`, `spec.*`, `workflow.*`, `labels.*`, `assets.*` | 1 to 3 only |
+| **Personal** | `roles.*.agent`, `roles.*.via`, `agents.*`, `auth.*`, `paths.*`, `ports.*`, `orca.board.*` | Any |
+
+Setting a shared key at layers 4 to 6 is an error, and the error names the key and the layer.
+
+Role-to-agent assignment is personal on purpose. One developer may have only Claude; another may want Codex to review. The result is the same protocol either way (decision [0016](../decisions/0016-agent-agnostic-roles.md)), so who runs a role doesn't affect the team.
+
+### Policy is read from the target branch
+
+A PR branch could edit `.devlore/config.yaml` to loosen its own merge rule and then merge itself. So when devlore checks **gates and merge permission**, it reads the shared config from the PR's **target branch on the forge** (through the contents API), not from the worktree. Everything else (commands, spec types for drafting) comes from the worktree as usual.
+
+A change to merge policy therefore takes effect only after it's merged, by whoever is allowed to merge into that branch.
+
+## Merge rules between layers
+
+- **Maps merge key by key**, deeply.
+- **Lists replace** the lower layer's list whole. For example, a project setting `spec.ac.levels` replaces the preset's levels instead of appending to them.
+- **`null` removes** a key set by a lower layer, e.g. dropping a preset's spec type with `spec.types.mechanic: null`.
+- **Keyed collections are maps, not lists**, so they merge naturally: spec types, roles, agents, identities, commands. Inside a spec type, `sections` is a list and replaces whole, because section order matters.
+
+Merge rules (`merge.rules`) are a list for the same reason: order decides which rule matches first.
+
+## Presets
+
+A preset is a config file like any other, with a name and optional `extends`:
+
+```yaml
+# bundled preset: game
+name: game
+extends: base
+spec:
+  ac:
+    levels: [unit, integration, playtest, perf]
+  types:
+    mechanic: { … }
+    level:    { … }
+    bug:      { … }
+roles:
+  designer:
+    extension: roles/designer-game.md   # bundled role extension, see "Role overrides"
+```
+
+- **Bundled presets** ship in the binary (decision [0015](../decisions/0015-skills-bundled-in-binary.md)): `base`, `webapp`, `webapp-nuxt`, `game`, `game-godot` to start. Exact list to be settled with the first projects.
+- **A project can extend a local file**: `extends: ./presets/studio.yaml`. That's how a team shares house rules across its repos by copying one file, until remote presets exist.
+- **Chains are allowed** (`game-godot` → `game` → `base`). Cycles are an error.
+- **Presets change with devlore versions.** `devlore config diff --since <version>` shows what changed in the resolved config after an upgrade, and the changelog lists preset changes. A project can pin `devlore: ">=1.2"` to refuse an older binary.
+
+## Role overrides
+
+Roles are markdown files bundled with devlore (`developer`, `reviewer`, `tie-breaker`, `qa`, `designer`, `drift-check`, `spec-reviewer`, `sequencer`, `integration-reviewer`). Most of a role is universal, but some parts are project-specific (the `dl-*` designer was all Nuxt UI, Storybook and Playwright).
+
+A preset or project adds to a role with a markdown file:
+
+```
+.devlore/roles/designer.md
+```
+
+```markdown
+---
+mode: append        # append (default) | replace
+---
+## Mockups in this project
+Build mockups as Storybook stories with real Nuxt UI components …
+```
+
+- **`append`** (the default) adds the file under the universal role, so the project gets improvements to the base role on upgrade.
+- **`replace`** swaps the role out entirely. That's for roles a project does completely differently, and `devlore doctor` lists replaced roles so they aren't forgotten when the base role changes.
+- **Resolution order** follows the layers: universal role, then preset extensions in chain order, then the project's file.
+- `devlore role show <role>` prints the final text an agent will receive.
+
+## The schema
+
+Top-level keys:
+
+| Key | Kind | Holds |
+| --- | --- | --- |
+| `version` | shared | Config schema version (`1`) |
+| `extends` | shared | Preset name or file path |
+| `devlore` | shared | Required devlore version range (optional) |
+| `project` | shared | `name` |
+| `forge` | shared | `kind` (github, gitea), `url`, `repo`, `default_branch` |
+| `identities` | shared | Logical actors and their accounts ([forge.md](forge.md#identities)) |
+| `workflow` | shared | Toggles: `brainstorm`, `drift_check`, `qa`; `review.fix_check_limit` (escalate after this many failed fix checks) |
+| `spec` | shared | `ai_review`, AC levels, lint, spec types ([spec.md](spec.md)) |
+| `merge` | shared | `method`, `rules`, `required_checks`, `milestone_branches` ([forge.md](forge.md#merge-policy)) |
+| `milestone` | shared | `max_parallel_issues`, `tick_minutes` |
+| `branches` | shared | `task_prefix`, `spec_prefix` |
+| `labels` | shared | Label colors and descriptions (names are fixed under `devlore/`, decision [0014](../decisions/0014-namespaced-labels.md)) |
+| `assets` | shared | `branch` |
+| `commands` | shared | Named project commands: `install`, `verify`, `verify_ui`, `dev`, … |
+| `docs` | shared | Wiki pages and repo docs to read always / when relevant |
+| `roles` | personal | Per role: `agent`, `via` (`subagent` or `orca`); `extension` is shared |
+| `agents` | personal | Known agents: Orca agent id, whether it supports sub-agents |
+| `orca` | personal | `repo` selector, board column ids per stage |
+| `ports` | personal | Per-issue port formulas, e.g. `app: "4000+n"` |
+| `paths` | personal | `cache` |
+| `docker` | shared | `compose_prefix` |
+| `auth` | personal | Token sources per identity (env var name, keychain entry, file) — never the token itself |
+
+`roles` mixes kinds: `agent` and `via` are personal, while `extension` is shared, because it changes what the role does.
+
+## Example: content-planner on devlore
+
+The 86-line `.agents/dl.yaml` becomes:
+
+```yaml
+# .devlore/config.yaml
+version: 1
+extends: webapp-nuxt
+project: { name: Content Campaign Studio }
+
+forge:
+  kind: gitea
+  url: http://fynix-dev:3000
+  repo: Fynix/content-planner
+
+identities:
+  agent:    { user: agent }
+  reviewer: { user: reviewer }
+
+docs:
+  always_read: [wiki:Scope]
+  read_when_relevant: [wiki:Architecture, wiki:Data-Layer, wiki:Roadmap]
+
+docker: { compose_prefix: cp- }
+```
+
+Everything else comes from `webapp-nuxt`: the pnpm commands, the Storybook designer extension, the AC levels `unit / route / story / qa`, the spec types, and default merge rules (agents merge into `milestone/*`, humans into `main`). Personal settings go in your user file:
+
+```yaml
+# ~/.config/devlore/config.yaml
+roles:
+  spec-reviewer: { agent: claude, via: subagent }
+  reviewer:      { agent: codex,  via: orca }
+auth:
+  gitea/agent:    { keychain: devlore-fynix-agent }
+  gitea/reviewer: { keychain: devlore-fynix-reviewer }
+```
+
+## Validation and tooling
+
+- **Strict parsing:** unknown keys, wrong types and shared keys at personal layers are errors with file and line.
+- **JSON Schema:** `devlore config schema` prints it, so editors give autocomplete and inline errors for `.devlore/config.yaml`.
+- **Commands:**
+
+```
+devlore config show [--resolved] [--origin]   # merged config, optionally with where each value came from
+devlore config get <key>                      # one value, for skills and scripts
+devlore config validate                       # all layers, plus checks against the forge (repo exists, identities resolve)
+devlore config diff --since <version>         # what changed after an upgrade
+devlore config schema                         # JSON Schema
+devlore config migrate                        # rewrite an older `version:` to the current one
+```
+
+## Decisions
+
+Recorded in [`../decisions/`](../decisions/README.md): [0018](../decisions/0018-layered-yaml-config.md) layered YAML, [0019](../decisions/0019-shared-and-personal-config-keys.md) shared and personal keys, [0020](../decisions/0020-policy-read-from-target-branch.md) policy from the target branch, [0021](../decisions/0021-bundled-and-local-presets.md) presets, [0022](../decisions/0022-role-overrides-append.md) role overrides.

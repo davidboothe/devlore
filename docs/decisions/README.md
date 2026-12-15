@@ -29,3 +29,8 @@ One file per decision: why devlore works the way it does. The design docs in [`.
 | [0015](0015-skills-bundled-in-binary.md) | Skills ship inside the binary; releases on GitHub | Accepted |
 | [0016](0016-agent-agnostic-roles.md) | Roles are agent-agnostic; config assigns agents to roles | Accepted |
 | [0017](0017-docs-in-repo-adrs-wiki-for-users.md) | Design docs and decisions in the repo; the wiki is for users | Accepted |
+| [0018](0018-layered-yaml-config.md) | Config is layered YAML, strictly validated | Accepted |
+| [0019](0019-shared-and-personal-config-keys.md) | Config keys are shared or personal; role-to-agent assignment is personal | Accepted |
+| [0020](0020-policy-read-from-target-branch.md) | Merge policy is read from the target branch on the forge | Accepted |
+| [0021](0021-bundled-and-local-presets.md) | Presets are bundled or local files; no remote presets in v1 | Accepted |
+| [0022](0022-role-overrides-append.md) | Role overrides append to the universal role by default | Accepted |

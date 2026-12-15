@@ -84,8 +84,8 @@ devlore acts through **identities** that map logical actors to forge accounts:
 ```yaml
 # .devlore/config.yaml (committed)
 identities:
-  agent:    { gitea_user: agent }      # issues, labels, pushes, PRs, merges
-  reviewer: { gitea_user: reviewer }   # reviews, rulings, fix checks
+  agent:    { user: agent }     # issues, labels, pushes, PRs, merges
+  reviewer: { user: reviewer }  # reviews, rulings, fix checks
 ```
 
 | Forge | How it works |

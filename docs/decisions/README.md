@@ -26,7 +26,7 @@ One file per decision: why devlore works the way it does. The design docs in [`.
 | [0012](0012-specs-as-structured-input.md) | Agents submit specs as JSON; devlore renders the body | Accepted |
 | [0013](0013-declinable-change-requests.md) | Change requests can be declined, with a visible reason | Accepted |
 | [0014](0014-namespaced-labels.md) | devlore's labels are namespaced `devlore/` | Accepted |
-| [0015](0015-skills-bundled-in-binary.md) | Skills ship inside the binary; releases on GitHub | Accepted |
+| [0015](0015-skills-bundled-in-binary.md) | Skills ship inside the binary; releases on GitHub | Accepted, refined by 0023 |
 | [0016](0016-agent-agnostic-roles.md) | Roles are agent-agnostic; config assigns agents to roles | Accepted |
 | [0017](0017-docs-in-repo-adrs-wiki-for-users.md) | Design docs and decisions in the repo; the wiki is for users | Accepted |
 | [0018](0018-layered-yaml-config.md) | Config is layered YAML, strictly validated | Accepted |
@@ -34,3 +34,8 @@ One file per decision: why devlore works the way it does. The design docs in [`.
 | [0020](0020-policy-read-from-target-branch.md) | Merge policy is read from the target branch on the forge | Accepted |
 | [0021](0021-bundled-and-local-presets.md) | Presets are bundled or local files; no remote presets in v1 | Accepted |
 | [0022](0022-role-overrides-append.md) | Role overrides append to the universal role by default | Accepted |
+| [0023](0023-skill-stubs.md) | Projects commit skill stubs; the binary serves the skill text | Accepted |
+| [0024](0024-v1-platforms.md) | v1 targets macOS and Linux | Accepted |
+| [0025](0025-dual-license.md) | devlore is dual-licensed MIT OR Apache-2.0 | Accepted |
+| [0026](0026-wiki-authoring.md) | Wiki pages are written in the wiki; the config reference is generated | Accepted |
+| [0027](0027-zero-x-until-end-to-end.md) | Stay on 0.x until the lifecycle has run end to end on a real project | Accepted |

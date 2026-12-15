@@ -1,6 +1,6 @@
 # 0015. Skills ship inside the binary; releases on GitHub
 
-- Status: Accepted
+- Status: Accepted; install and update refined by [0023](0023-skill-stubs.md)
 - Date: 2026-12-14
 
 ## Context

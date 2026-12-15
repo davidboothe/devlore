@@ -41,7 +41,7 @@ devlore init --preset webapp-nuxt
 1. **Writes `.devlore/config.yaml`**: the preset, the forge kind, URL and repo (detected from `git remote`), and identities.
 2. **Installs skill stubs** into `.agents/skills/devlore-*/SKILL.md`, which Codex and other agents read, and links `.claude/skills` to the same folder for Claude Code, as content-planner already does. If `.claude/skills` is already a real folder, it links each devlore skill individually instead.
 3. **Generates agent wrappers** for roles that run as Claude Code sub-agents (`.claude/agents/devlore-<role>.md`), with each role's tool restrictions.
-4. **Adds permissions**: `Bash(devlore:*)` to `.claude/settings.json`, merged into the existing file, never overwriting it. Codex's equivalent is to be confirmed when we build this. Because every forge and Orca action goes through devlore, this one rule covers the whole workflow, and devlore's own gates keep it safe.
+4. **Adds permissions**: `Bash(devlore:*)` to `.claude/settings.json`, merged into the existing file, never overwriting it. Codex's equivalent is to be confirmed when we build this. Because every forge, worktree and agent launch goes through devlore, this one rule covers the whole workflow, and devlore's own gates keep it safe.
 5. **Adds `.devlore/config.local.yaml` to `.gitignore`.**
 6. **Offers `devlore forge setup`** (below).
 
@@ -89,7 +89,7 @@ Stubs change rarely (only when a skill is added, removed or renamed, or its desc
 
 Account creation stays manual, with the wiki walking through it: the Gitea `agent` and `reviewer` users, or the GitHub bot account. Tokens go in with `devlore auth set <identity>`.
 
-`devlore doctor` checks everything at once (binary version, config, stubs, tokens, forge setup, Orca) and says what to fix.
+`devlore doctor` checks everything at once (binary version, config, stubs, tokens, forge setup, agent commands, and which launcher and presence it picked) and says what to fix.
 
 ## This repo's layout
 
@@ -100,7 +100,7 @@ devlore/
 │   ├── devlore/               # the binary: CLI parsing, commands, wiring
 │   ├── devlore-core/          # pure logic: events, reducer, `next`, guards, merge policy, spec render and validate, config resolution
 │   ├── devlore-forge/         # Forge trait, GitHub and Gitea backends, fake forge for tests
-│   └── devlore-orca/          # Orca adapter and its no-op backend
+│   └── devlore-launch/        # Launcher and Presence traits: local and orca launchers, orca and none presence
 ├── content/                   # embedded in the binary at build time
 │   ├── skills/                # devlore-brainstorm, devlore-spec, devlore-build, devlore-milestone, …
 │   ├── roles/                 # developer, reviewer, tie-breaker, qa, designer, …
@@ -135,4 +135,4 @@ The wiki is the user manual. Planned pages:
 
 ## Decisions
 
-Recorded in [`../decisions/`](../decisions/README.md): [0015](../decisions/0015-skills-bundled-in-binary.md) skills bundled in the binary, [0023](../decisions/0023-skill-stubs.md) skill stubs, [0024](../decisions/0024-v1-platforms.md) platforms, [0025](../decisions/0025-dual-license.md) licence, [0026](../decisions/0026-wiki-authoring.md) wiki authoring, [0027](../decisions/0027-zero-x-until-end-to-end.md) 0.x until end to end.
+Recorded in [`../decisions/`](../decisions/README.md): [0015](../decisions/0015-skills-bundled-in-binary.md) skills bundled in the binary, [0023](../decisions/0023-skill-stubs.md) skill stubs, [0024](../decisions/0024-v1-platforms.md) platforms, [0025](../decisions/0025-dual-license.md) licence, [0026](../decisions/0026-wiki-authoring.md) wiki authoring, [0027](../decisions/0027-zero-x-until-end-to-end.md) 0.x until end to end, [0028](../decisions/0028-devlore-launches-agents-orca-optional.md) Orca optional.

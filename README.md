@@ -1,6 +1,6 @@
 # devlore
 
-A CLI and a set of agent skills that take work from an idea to a merged pull request on GitHub or Gitea, with Orca running the agents in worktrees: brainstorm, spec, AI and human spec review, build, PR review, merge.
+A CLI and a set of agent skills that take work from an idea to a merged pull request on GitHub or Gitea, starting agents in worktrees itself, or through Orca when it's installed: brainstorm, spec, AI and human spec review, build, PR review, merge.
 
 **Status:** designing v1; nothing is built yet. Start with the [design docs](docs/design/README.md) and the [decision records](docs/decisions/README.md).
 

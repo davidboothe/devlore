@@ -180,7 +180,7 @@ devlore spec render --file <f.json>        # print the body it would write (for 
 devlore spec write <n> --file <f.json>     # validate, render, replace the body (prints the new hash)
 devlore spec submit <n>                    # draft → ai_review
 devlore spec review submit <n> --file <gaps.json>
-devlore spec handoff <n>                   # → awaiting_approval: labels, review request, Orca tabs
+devlore spec handoff <n>                   # → awaiting_approval: labels, review request, presence (Orca tabs)
 devlore spec changes add <n> --file <cr.json>
 devlore spec approve <n> --by <login> [--children 13,14]
 devlore spec hash <n>

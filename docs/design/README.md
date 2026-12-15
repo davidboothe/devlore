@@ -11,7 +11,7 @@ devlore is a CLI (`devlore`, written in Rust) plus a set of agent skills that ta
 | [spec.md](spec.md) | Spec types in config, validation, AI and human review, approval |
 | [../decisions/](../decisions/README.md) | Why: one record per decision |
 | [config.md](config.md) | Config layers, shared vs personal keys, presets, role overrides, schema |
-| distribution.md *(later)* | Releases, `devlore init`, bundled skills (then the wiki) |
+| [distribution.md](distribution.md) | Releases, `devlore init`, skill stubs, forge setup, repo layout, wiki plan |
 
 ## Lifecycle
 
@@ -146,4 +146,4 @@ flowchart TB
 - **Workflow engine:** pure and forge-agnostic. It reads events and config and decides. This is where most tests live.
 - **Forge trait:** GitHub and Gitea backends over REST (`reqwest`). No dependency on `gh` or `tea`.
 - **Orca adapter:** wraps the `orca` CLI (worktrees, agents, tabs, board). Behind a trait, with a no-op backend, so devlore also works without Orca.
-- **Skills and roles** are bundled into the binary and installed by `devlore init` / `devlore skills update`, so a skill never calls a command its binary lacks.
+- **Skills and roles** are bundled into the binary. Projects commit thin stubs that load the skill text from the binary, so a skill never calls a command its binary lacks ([distribution.md](distribution.md)).

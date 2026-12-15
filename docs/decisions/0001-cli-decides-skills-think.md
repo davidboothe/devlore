@@ -1,6 +1,6 @@
 # 0001. A Rust CLI holds the deterministic workflow; skills handle conversation
 
-- Status: Accepted
+- Status: Accepted, refined by 0028
 - Date: 2026-12-14
 
 ## Context

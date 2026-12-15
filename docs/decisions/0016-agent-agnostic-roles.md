@@ -1,6 +1,6 @@
 # 0016. Roles are agent-agnostic; config assigns agents to roles
 
-- Status: Accepted
+- Status: Accepted, refined by 0028
 - Date: 2026-12-14
 
 ## Context

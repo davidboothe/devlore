@@ -48,7 +48,7 @@ Every key is either **shared** or **personal**. This is the rule that keeps poli
 | Kind | Examples | Allowed in layers |
 | --- | --- | --- |
 | **Shared** (team policy) | `forge.*`, `identities.*`, `merge.*`, `spec.*`, `workflow.*`, `labels.*`, `assets.*` | 1 to 3 only |
-| **Personal** | `roles.*.agent`, `roles.*.via`, `agents.*`, `auth.*`, `paths.*`, `ports.*`, `orca.board.*` | Any |
+| **Personal** | `roles.*.agent`, `roles.*.via`, `launcher`, `presence`, `agents.*`, `auth.*`, `paths.*`, `ports.*`, `orca.*` | Any |
 
 Setting a shared key at layers 4 to 6 is an error, and the error names the key and the layer.
 
@@ -138,11 +138,13 @@ Top-level keys:
 | `assets` | shared | `branch` |
 | `commands` | shared | Named project commands: `install`, `verify`, `verify_ui`, `dev`, … |
 | `docs` | shared | Wiki pages and repo docs to read always / when relevant |
-| `roles` | personal | Per role: `agent`, `via` (`subagent` or `orca`); `extension` is shared |
-| `agents` | personal | Known agents: Orca agent id, whether it supports sub-agents |
-| `orca` | personal | `repo` selector, board column ids per stage |
+| `roles` | personal | Per role: `agent`, `via` (`subagent`, or `launcher` for its own agent in the issue's worktree); `extension` is shared |
+| `launcher` | personal | Where devlore starts agents: `auto` (default), `local` or `orca` ([README.md](README.md#launchers-and-presence)) |
+| `presence` | personal | How a human sees progress: `auto` (default), `orca` or `none` |
+| `agents` | personal | Known agents: headless command for the `local` launcher (e.g. `claude -p`), Orca agent id, whether it supports sub-agents |
+| `orca` | personal | `repo` selector, board column ids per stage; used only when the launcher or presence is `orca` |
 | `ports` | personal | Per-issue port formulas, e.g. `app: "4000+n"` |
-| `paths` | personal | `cache` |
+| `paths` | personal | `cache`, `worktrees` (where the `local` launcher puts issue worktrees) |
 | `docker` | shared | `compose_prefix` |
 | `auth` | personal | Token sources per identity (env var name, keychain entry, file) — never the token itself |
 
@@ -180,7 +182,7 @@ Everything else comes from `webapp-nuxt`: the pnpm commands, the Storybook desig
 # ~/.config/devlore/config.yaml
 roles:
   spec-reviewer: { agent: claude, via: subagent }
-  reviewer:      { agent: codex,  via: orca }
+  reviewer:      { agent: codex,  via: launcher }
 auth:
   gitea/agent:    { keychain: devlore-fynix-agent }
   gitea/reviewer: { keychain: devlore-fynix-reviewer }
@@ -203,4 +205,4 @@ devlore config migrate                        # rewrite an older `version:` to t
 
 ## Decisions
 
-Recorded in [`../decisions/`](../decisions/README.md): [0018](../decisions/0018-layered-yaml-config.md) layered YAML, [0019](../decisions/0019-shared-and-personal-config-keys.md) shared and personal keys, [0020](../decisions/0020-policy-read-from-target-branch.md) policy from the target branch, [0021](../decisions/0021-bundled-and-local-presets.md) presets, [0022](../decisions/0022-role-overrides-append.md) role overrides.
+Recorded in [`../decisions/`](../decisions/README.md): [0018](../decisions/0018-layered-yaml-config.md) layered YAML, [0019](../decisions/0019-shared-and-personal-config-keys.md) shared and personal keys, [0020](../decisions/0020-policy-read-from-target-branch.md) policy from the target branch, [0021](../decisions/0021-bundled-and-local-presets.md) presets, [0022](../decisions/0022-role-overrides-append.md) role overrides, [0028](../decisions/0028-devlore-launches-agents-orca-optional.md) launcher and presence.

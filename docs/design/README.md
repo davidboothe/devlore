@@ -2,7 +2,7 @@
 
 Status: **v1 design, in progress**. Nothing here is built yet. Decisions are recorded in [`../decisions/`](../decisions/README.md).
 
-devlore is a CLI (`devlore`, written in Rust) plus a set of agent skills that take work from an idea to a merged pull request on GitHub or Gitea, with Orca running the agents in worktrees. It grew out of the `dl-*` suite in content-planner, which proved the protocol in bash. devlore keeps what worked and redesigns what didn't.
+devlore is a CLI (`devlore`, written in Rust) plus a set of agent skills that take work from an idea to a merged pull request on GitHub or Gitea, starting agents in worktrees itself, or through Orca when it's installed. It grew out of the `dl-*` suite in content-planner, which proved the protocol in bash. devlore keeps what worked and redesigns what didn't.
 
 | Doc | Covers |
 | --- | --- |
@@ -77,7 +77,7 @@ State is a pure function (a reducer) over the issue's and PR's event history. Th
 
 **Today:** roles end with "Return exactly: VERDICT: …", and the orchestrator parses the sub-agent's reply. That only works when the orchestrator spawned the sub-agent itself, so Codex can't review for a Claude orchestrator.
 
-**devlore:** a role submits its result with a command, such as `devlore review submit 57 --findings findings.json` or `devlore drift submit 42 --verdict minor --notes notes.md`. devlore checks it against a schema (finding ids, severities, file and line), writes the forge comment and inline comments, and records the event. The orchestrator then reads `next`. A role can run as a sub-agent of the orchestrator or as a separate Orca agent of a different kind; the protocol is the same either way.
+**devlore:** a role submits its result with a command, such as `devlore review submit 57 --findings findings.json` or `devlore drift submit 42 --verdict minor --notes notes.md`. devlore checks it against a schema (finding ids, severities, file and line), writes the forge comment and inline comments, and records the event. The orchestrator then reads `next`. A role can run as a sub-agent of the orchestrator or as a separate agent of a different kind, started by a launcher; the protocol is the same either way.
 
 ### 4. Findings are first-class
 
@@ -111,7 +111,7 @@ stateDiagram-v2
 
 **Today:** `dl-build-milestone` is an LLM that sleeps, runs `milestone-tick.sh`, reads the report and repeats, spending context on every tick.
 
-**devlore:** `devlore milestone run <m>` is a long-running process (in an Orca terminal pane) that ticks on a timer: it starts ready issues in Orca worktrees, wakes agents when a human answers, cleans up merged work and merges what the merge policy allows. An LLM gets involved only for judgment, namely the sequencer that proposes dependencies, and only for issues it starts.
+**devlore:** `devlore milestone run <m>` is a long-running process (in any terminal, or an Orca pane) that ticks on a timer: it starts ready issues in their own worktrees through the [launcher](#launchers-and-presence), starts an agent again when a human answers, cleans up merged work and merges what the merge policy allows. An LLM gets involved only for judgment, namely the sequencer that proposes dependencies, and only for issues it starts.
 
 ### 7. Merging is policy, not a fixed rule
 
@@ -135,15 +135,33 @@ flowchart TB
   subgraph CLI["devlore (Rust)"]
     cmd[Commands] --> wf[Workflow engine: reducer, next, guards, merge policy]
     wf --> forge[Forge trait]
-    wf --> orca[Orca adapter]
+    wf --> launch[Launcher trait]
+    wf --> presence[Presence trait]
     cfg[Config: base, preset, project, local] --> wf
   end
   forge --> GH[GitHub REST]
   forge --> GT[Gitea REST]
-  orca --> OC[orca CLI]
+  launch --> LOC[local: git worktree + agent CLI]
+  launch --> OC[orca CLI]
+  presence --> OC
+  presence --> NONE[none]
 ```
 
 - **Workflow engine:** pure and forge-agnostic. It reads events and config and decides. This is where most tests live.
 - **Forge trait:** GitHub and Gitea backends over REST (`reqwest`). No dependency on `gh` or `tea`.
-- **Orca adapter:** wraps the `orca` CLI (worktrees, agents, tabs, board). Behind a trait, with a no-op backend, so devlore also works without Orca.
+- **Launcher and presence:** where agents run, and how a human sees them. Orca is one backend of each, and devlore works fully without it. See below.
+
+### Launchers and presence
+
+devlore starts agents itself (decision [0028](../decisions/0028-devlore-launches-agents-orca-optional.md)). Two small traits keep that separate from the workflow engine:
+
+| Trait | Does | v1 backends |
+| --- | --- | --- |
+| **Launcher** | Prepares an issue's worktree, starts an agent in it with a role and prompt, says whether the run is alive, stops it | `local`: `git worktree add`, then the agent's headless command (`claude -p`, `codex exec`, …) as a background process, logged to the cache. `orca`: the same through the `orca` CLI, in a visible terminal |
+| **Presence** | Shows a human what's happening: board cards per stage, tabs for the issue and PR, unread marks | `orca`, `none` |
+
+- **Picking backends:** both are personal config (`launcher`, `presence`) and default to `auto`: Orca when its CLI is on `PATH` and the app answers, otherwise `local` and `none`. `devlore doctor` says which it picked and why.
+- **Runs can be thrown away.** Every role resumes from forge state through `devlore next`, so to wake an agent (a human answered, a review landed), the runner just starts a fresh run of the role on the same branch. A launcher may wake a live agent in place instead (Orca can message its terminal), but nothing depends on it.
+- **No double starts:** the launcher keeps a registry of its runs (pid or Orca terminal id) in the cache, and checks for an existing worktree before making one. The registry isn't workflow state; losing it costs at most a duplicate run.
+- **Visibility without Orca:** `devlore milestone status` lists live runs and their log paths.
 - **Skills and roles** are bundled into the binary. Projects commit thin stubs that load the skill text from the binary, so a skill never calls a command its binary lacks ([distribution.md](distribution.md)).

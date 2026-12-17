@@ -1,0 +1,5 @@
+spec:
+  types:
+    feature:
+      sections:
+        - { id: goal, heading: Goal, required: sometimes }

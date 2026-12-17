@@ -1,0 +1,7 @@
+# Built-in defaults: layer 1, below every preset (ADR 0018).
+# Presets hold project-kind policy; this file holds only what devlore assumes
+# when nothing else says otherwise.
+launcher: auto
+presence: auto
+assets:
+  branch: devlore-assets

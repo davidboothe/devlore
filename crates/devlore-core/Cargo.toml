@@ -9,6 +9,14 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+saphyr = "0.4"
+serde = { version = "1", features = ["derive"] }
+# arbitrary_precision keeps every number in an event marker digit for digit
+# (unknown fields included), and float_roundtrip keeps parsed floats exact, so
+# a parsed event equals the one that was serialized.
+serde_json = { workspace = true, features = ["float_roundtrip", "arbitrary_precision"] }
+sha2.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+jsonschema = { version = "0.66", default-features = false }
+proptest.workspace = true

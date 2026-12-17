@@ -1,0 +1,5 @@
+---
+source: crates/devlore/tests/config.rs
+expression: stdout(&out)
+---
+codex

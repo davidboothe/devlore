@@ -5,3 +5,7 @@
 //! no crate that does I/O can enter its dependency tree.
 
 #![forbid(unsafe_code)]
+
+pub mod config;
+pub mod event;
+pub mod hash;

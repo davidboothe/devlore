@@ -156,7 +156,7 @@ Every check is deterministic. Errors block `submit` and `approve`; warnings are 
 | No code references (`file.ts:42`, paths) | configurable | Regex lint (`lint.code_references`) |
 | Diagrams label ACs | warn | Each mermaid block mentions at least one `AC<k>` |
 
-**The hash.** As in `dl-spec`: sha256 of the body with line endings normalized to LF, trailing whitespace stripped from each line and trailing blank lines dropped. `devlore spec hash <n>` prints it.
+**The hash.** As in `dl-spec`: sha256 of the body with line endings normalized to LF, trailing whitespace stripped from each line and trailing blank lines dropped; a non-empty normalized body ends with exactly one `\n` (decided in #8). `devlore spec hash <n>` prints it.
 
 ## Change requests
 

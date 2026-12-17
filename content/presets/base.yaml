@@ -1,0 +1,50 @@
+# Bundled preset: base. Every other bundled preset builds on it.
+# A project uses it with `extends: base` and states only how it differs.
+name: base
+
+workflow:
+  brainstorm: true
+  drift_check: true
+  qa: true
+
+spec:
+  ai_review: required
+  ac:
+    levels: [unit, route, story, qa]
+    test_id_pattern: "\\[#{issue}-AC{n}\\]"
+  lint:
+    code_references: warn
+  types:
+    feature:
+      sections:
+        - { id: goal, heading: Goal, required: true }
+        - { id: decisions, heading: Decisions, required: true }
+        - { id: constraints, heading: Constraints, required: true }
+        - { id: visuals, heading: Visuals, required: when_ui }
+        - { id: diagrams, heading: Diagrams, required: true, must_contain: mermaid }
+        - { id: acs, heading: Behavior and acceptance criteria, required: true, kind: acceptance_criteria }
+        - { id: data, heading: Data scenarios, required: true }
+        - { id: out_of_scope, heading: Out of scope and deferred, required: true }
+    bug:
+      sections:
+        - { id: goal, heading: Goal, required: true }
+        - { id: repro, heading: Steps to reproduce, required: true }
+        - { id: expected, heading: Expected vs actual, required: true }
+        - { id: acs, heading: Acceptance criteria, required: true, kind: acceptance_criteria, min: 1 }
+        - { id: visuals, heading: Visuals, required: when_ui }
+        - { id: out_of_scope, heading: Out of scope, required: false }
+
+merge:
+  method: squash
+  rules: # the first rule matching the PR's target branch wins
+    - target: "milestone/*"
+      merger: agent
+    - target: main
+      merger: human
+      allow_agent_when: []
+    - target: "*"
+      merger: human
+  required_checks: []
+  milestone_branches:
+    enabled: true
+    prefix: "milestone/"

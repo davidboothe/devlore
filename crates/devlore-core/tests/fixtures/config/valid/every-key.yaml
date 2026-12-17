@@ -1,0 +1,55 @@
+# Every key devlore knows, set once.
+version: 1
+extends: base
+devlore: ">=0.4"
+project: { name: Kitchen Sink }
+forge: { kind: github, url: "https://github.com", repo: acme/sink, default_branch: main }
+identities:
+  agent: { user: acme-bot }
+workflow:
+  brainstorm: false
+  drift_check: true
+  qa: true
+  review: { fix_check_limit: 3 }
+spec:
+  ai_review: optional
+  ac:
+    levels: [unit, integration, playtest, perf]
+    test_id_pattern: "\\[#{issue}-AC{n}\\]"
+  lint: { code_references: error }
+  types:
+    mechanic:
+      ai_review: off
+      sections:
+        - { id: goal, heading: Player goal, required: true }
+        - { id: tuning, heading: Tuning values, required: true, must_contain: table }
+        - { id: visuals, heading: Visuals, required: when_ui }
+        - { id: acs, heading: Acceptance criteria, required: true, kind: acceptance_criteria, min: 1 }
+merge:
+  method: rebase
+  rules:
+    - { target: "milestone/*", merger: agent }
+    - { target: main, merger: human, allow_agent_when: [milestone, issue] }
+  required_checks: [ci/test]
+  milestone_branches: { enabled: false, prefix: "ms/" }
+milestone: { max_parallel_issues: 3, tick_minutes: 5 }
+branches: { task_prefix: "task/", spec_prefix: "spec/" }
+labels:
+  devlore/stage:review: { color: "#fbca04", description: In review }
+assets: { branch: media }
+commands: { install: cargo fetch, verify: cargo test }
+docs: { always_read: [README.md], read_when_relevant: [] }
+roles:
+  designer: { agent: claude, via: subagent, extension: roles/designer-game.md }
+launcher: orca
+presence: none
+agents:
+  claude: { command: claude -p, orca_id: claude-code, subagents: true }
+orca:
+  repo: acme/sink
+  columns: { review: col-3 }
+ports: { app: "4000+n", db: 5432 }
+paths: { cache: ~/.cache/devlore, worktrees: ../worktrees }
+docker: { compose_prefix: sink- }
+auth:
+  github/agent: { env: SINK_TOKEN, keychain: sink, file: ~/.sink-token }

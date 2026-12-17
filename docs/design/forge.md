@@ -107,6 +107,19 @@ Every comment devlore writes starts with one machine-readable line, followed by 
 …
 ```
 
+- **Event kinds.** Every `kind` devlore knows; a later stage adds a kind here when it adds one to the code, and an unknown kind is ignored with its fields kept:
+  - `review_request`: a spec is handed to a human for review.
+  - `change_request`: numbered change requests on a spec.
+  - `spec_approval`: a human approves a spec at a body hash.
+  - `drift`: a drift check of the build against the approved spec.
+  - `escalation`: something is escalated to a human.
+  - `review`: a review round on a PR, with its verdict and findings.
+  - `response`: the developer's response to review findings.
+  - `ruling`: the tie-breaker's ruling on a disputed finding.
+  - `fix_check`: a check that a finding's fix holds.
+  - `qa`: a QA result.
+  - `merge_approval`: a human approves a merge at a head.
+  - `decision`: a human's answer to a question devlore asked.
 - **Where events live:** issue comments (spec lifecycle: review requests, change requests, approvals, drift, escalations) and PR comments and reviews (findings, responses, rulings, fix checks, QA, merge approval). The spec itself is the issue body, with its own header block (see spec.md, coming next).
 - **Who may write which event (trust rules).** The reducer only accepts an event from an allowed author:
   - Agent events must be authored by a devlore identity account.

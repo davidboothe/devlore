@@ -1,0 +1,5 @@
+# `null` removes a key set by a lower layer.
+spec:
+  types:
+    mechanic: null
+commands: ~

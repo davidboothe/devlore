@@ -1,0 +1,8 @@
+version: 1
+extends: base
+project: { name: Content Campaign Studio }
+
+forge:
+  kind: gitea
+  url: http://fynix-dev:3000
+  repos: Fynix/content-planner

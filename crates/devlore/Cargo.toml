@@ -19,6 +19,7 @@ devlore-forge.workspace = true
 devlore-launch.workspace = true
 clap.workspace = true
 rust-embed.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true

@@ -1,0 +1,5 @@
+version: 1
+extends: ./presets/studio.yaml
+forge: { kind: github, repo: acme/studio-app }
+commands:
+  verify: pnpm check

@@ -1,0 +1,5 @@
+---
+source: crates/devlore/tests/cli.rs
+expression: stdout
+---
+devlore 0.0.1 ([sha] [date])

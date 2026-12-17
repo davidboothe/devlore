@@ -141,10 +141,13 @@ fn release_build_prints_the_embedded_skill_without_content_dir() {
             "--message-format=json",
         ])
         .env("CARGO_TARGET_DIR", &target_dir)
-        .stderr(std::process::Stdio::inherit())
         .output()
         .unwrap();
-    assert!(out.status.success(), "release build failed");
+    assert!(
+        out.status.success(),
+        "release build failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Cargo reports where it put the binary, wherever build config moves it.
     let built = String::from_utf8(out.stdout)

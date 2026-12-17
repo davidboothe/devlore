@@ -45,7 +45,8 @@
 //!   list, one `- [ ] #13` line per child (forge.md). `add_child` appends a
 //!   line when the child isn't listed, sending the body's `content_version`
 //!   so Gitea refuses the write (409) if the body changed since it was read;
-//!   then it re-reads and tries again. `children` reads every task-list
+//!   then it re-reads and tries again. Without a `content_version` it
+//!   verifies each write by re-reading instead. `children` reads every task-list
 //!   entry `- [ ] #n` / `- [x] #n` in order.
 //! - **Milestones** are named by id (`MilestoneRef::Number`) or title.
 //!   `issue_list` filters by milestone id itself rather than through
@@ -721,17 +722,23 @@ impl Forge for GiteaForge {
     /// lock: the PATCH carries the `content_version` that was read, and
     /// Gitea refuses it (409) if the body changed since (another
     /// `add_child`, a human's edit). Then the body is read again and the
-    /// line appended to the new one, up to [`BODY_EDIT_ATTEMPTS`] times. A
-    /// Gitea that doesn't report `content_version` gets an unconditional
-    /// PATCH.
+    /// line appended to the new one, up to `BODY_EDIT_ATTEMPTS` times.
+    ///
+    /// A Gitea that doesn't report `content_version` can't refuse a stale
+    /// write, so each PATCH is verified instead: the body is read again,
+    /// and if the child's line is missing (a concurrent write replaced
+    /// ours) it is appended to that fresh body, within the same attempt
+    /// limit. This leaves a race: an edit that lands between our read and
+    /// our PATCH is overwritten by it and goes unnoticed, because the
+    /// re-read body is then exactly what we wrote.
     fn add_child(&self, parent: u64, child: u64) -> Result<()> {
         if parent == child {
             return Err(ForgeError::invalid(format!(
                 "issue #{parent} can't be its own child"
             )));
         }
+        let mut issue = self.raw_issue(parent)?;
         for _ in 0..BODY_EDIT_ATTEMPTS {
-            let issue = self.raw_issue(parent)?;
             let body = issue.body.unwrap_or_default();
             // Also how a PATCH that landed before its answer was lost ends:
             // the client's retry gets 409, and the re-read finds the line.
@@ -739,14 +746,21 @@ impl Forge for GiteaForge {
                 return Ok(());
             }
             let mut patch = json!({ "body": append_task_list_child(&body, child) });
+            let versioned = issue.content_version.is_some();
             if let Some(version) = issue.content_version {
                 patch["content_version"] = json!(version);
             }
             match self.send_body(Method::Patch, &format!("/issues/{parent}"), &patch) {
-                Ok(()) => return Ok(()),
-                Err(ForgeError::Rejected { status: 409, .. }) => continue,
+                // Gitea checked the version: the line is in.
+                Ok(()) if versioned => return Ok(()),
+                // Unversioned: the re-read below verifies the write.
+                Ok(()) | Err(ForgeError::Rejected { status: 409, .. }) => {}
                 Err(e) => return Err(e),
             }
+            issue = self.raw_issue(parent)?;
+        }
+        if task_list_children(issue.body.as_deref().unwrap_or_default()).contains(&child) {
+            return Ok(());
         }
         Err(ForgeError::Rejected {
             status: 409,

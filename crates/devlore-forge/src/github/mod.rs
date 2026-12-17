@@ -5,7 +5,7 @@
 //!   take an issue's global `id`, not its number. [`GitHubForge`] looks the
 //!   id up (`GET /issues/{n}`) and keeps it for the life of the handle; any
 //!   issue it reads along the way fills the same cache.
-//! - **ETags.** Every GET goes through an ETag cache ([`etag`]): with a
+//! - **ETags.** Every GET goes through an ETag cache (the `etag` module): with a
 //!   cached ETag the request carries `If-None-Match`, and a `304` (free
 //!   against the rate limit) is answered with the cached body. The cache is
 //!   in memory, and on disk when [`GitHubForge::with_etag_cache_dir`] is

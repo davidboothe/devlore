@@ -52,6 +52,13 @@ fn pr(n: u64, head: &str, mergeable: bool) -> Value {
     })
 }
 
+/// An issue as Gitea 28 returns it, with its body's `content_version`.
+fn versioned(n: u64, body: &str) -> Value {
+    let mut v = issue(n, body);
+    v["content_version"] = json!(1);
+    v
+}
+
 fn sent_json(script: &ScriptedTransport, i: usize) -> Value {
     let request = &script.requests()[i];
     serde_json::from_slice(request.body.as_ref().expect("a body")).unwrap()
@@ -390,27 +397,27 @@ fn add_child_appends_a_task_list_line_to_the_parent_body() {
         .expect(
             Method::Get,
             "/api/v1/repos/o/r/issues/12",
-            Reply::json(200, issue(12, "Parent spec.\n")),
+            Reply::json(200, versioned(12, "Parent spec.\n")),
         )
         .expect(
             Method::Patch,
             "/api/v1/repos/o/r/issues/12",
-            Reply::json(201, issue(12, "Parent spec.\n\n- [ ] #13")),
+            Reply::json(201, versioned(12, "Parent spec.\n\n- [ ] #13")),
         )
         .expect(
             Method::Get,
             "/api/v1/repos/o/r/issues/12",
-            Reply::json(200, issue(12, "Parent spec.\n\n- [ ] #13")),
+            Reply::json(200, versioned(12, "Parent spec.\n\n- [ ] #13")),
         )
         .expect(
             Method::Patch,
             "/api/v1/repos/o/r/issues/12",
-            Reply::json(201, issue(12, "Parent spec.\n\n- [ ] #13\n- [ ] #14")),
+            Reply::json(201, versioned(12, "Parent spec.\n\n- [ ] #13\n- [ ] #14")),
         )
         .expect(
             Method::Get,
             "/api/v1/repos/o/r/issues/12",
-            Reply::json(200, issue(12, "Parent spec.\n\n- [ ] #13\n- [ ] #14")),
+            Reply::json(200, versioned(12, "Parent spec.\n\n- [ ] #13\n- [ ] #14")),
         );
     let f = forge(&script);
     f.add_child(12, 13).unwrap();
@@ -418,11 +425,75 @@ fn add_child_appends_a_task_list_line_to_the_parent_body() {
     assert_eq!(f.children(12).unwrap(), [13, 14]);
     assert_eq!(
         sent_json(&script, 1),
-        json!({ "body": "Parent spec.\n\n- [ ] #13" })
+        json!({ "body": "Parent spec.\n\n- [ ] #13", "content_version": 1 })
     );
     assert_eq!(
         sent_json(&script, 3),
-        json!({ "body": "Parent spec.\n\n- [ ] #13\n- [ ] #14" })
+        json!({ "body": "Parent spec.\n\n- [ ] #13\n- [ ] #14", "content_version": 1 })
+    );
+    script.assert_done();
+}
+
+// [#9-AC7]
+#[test]
+fn add_child_without_a_content_version_verifies_its_write() {
+    let script = Arc::new(ScriptedTransport::new());
+    let path = "/api/v1/repos/o/r/issues/12";
+    script
+        .expect(Method::Get, path, Reply::json(200, issue(12, "Parent.\n")))
+        .expect(
+            Method::Patch,
+            path,
+            Reply::json(201, issue(12, "Parent.\n\n- [ ] #13")),
+        )
+        // A concurrent write replaced ours: #13 is missing.
+        .expect(
+            Method::Get,
+            path,
+            Reply::json(200, issue(12, "Parent, edited.\n")),
+        )
+        .expect(
+            Method::Patch,
+            path,
+            Reply::json(201, issue(12, "Parent, edited.\n\n- [ ] #13")),
+        )
+        .expect(
+            Method::Get,
+            path,
+            Reply::json(200, issue(12, "Parent, edited.\n\n- [ ] #13")),
+        );
+    forge(&script).add_child(12, 13).unwrap();
+    assert_eq!(
+        sent_json(&script, 1),
+        json!({ "body": "Parent.\n\n- [ ] #13" })
+    );
+    // Re-applied on the fresh body, keeping the other edit.
+    assert_eq!(
+        sent_json(&script, 3),
+        json!({ "body": "Parent, edited.\n\n- [ ] #13" })
+    );
+    script.assert_done();
+}
+
+// [#9-AC7]
+#[test]
+fn add_child_without_a_content_version_gives_up_after_the_attempt_limit() {
+    let script = Arc::new(ScriptedTransport::new());
+    let path = "/api/v1/repos/o/r/issues/12";
+    script.expect(Method::Get, path, Reply::json(200, issue(12, "")));
+    for _ in 0..BODY_EDIT_ATTEMPTS {
+        script
+            .expect(
+                Method::Patch,
+                path,
+                Reply::json(201, issue(12, "- [ ] #13")),
+            )
+            .expect(Method::Get, path, Reply::json(200, issue(12, "")));
+    }
+    let err = forge(&script).add_child(12, 13).unwrap_err();
+    assert!(
+        matches!(err, ForgeError::Rejected { status: 409, .. }),
+        "{err:?}"
     );
     script.assert_done();
 }

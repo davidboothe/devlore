@@ -23,4 +23,5 @@ rust-embed.workspace = true
 [dev-dependencies]
 assert_cmd.workspace = true
 insta.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true

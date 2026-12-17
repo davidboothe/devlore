@@ -114,6 +114,7 @@ fn cargo_metadata() -> Value {
             "metadata",
             "--format-version",
             "1",
+            "--locked",
             "--manifest-path",
             manifest,
         ])

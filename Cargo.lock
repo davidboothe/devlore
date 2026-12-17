@@ -200,6 +200,7 @@ dependencies = [
  "devlore-launch",
  "insta",
  "rust-embed",
+ "serde_json",
  "tempfile",
 ]
 

@@ -104,7 +104,6 @@ fn unknown_subcommand_prints_error_and_usage_and_exits_2() {
     insta::assert_snapshot!("unknown_subcommand_stderr", stderr);
 }
 
-// [#7-AC2]
 #[test]
 fn help_matches_the_spec() {
     let out = devlore().arg("--help").output().unwrap();
@@ -127,28 +126,49 @@ fn release_build_prints_the_embedded_skill_without_content_dir() {
     // Build a release binary in its own target dir, so it doesn't contend for
     // the lock of the build running this test.
     let root = workspace_root();
-    let target_dir = root.join("target").join("ac4-release");
+    let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ac4-release");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = StdCommand::new(cargo)
+    let out = StdCommand::new(cargo)
         .current_dir(&root)
         .args([
             "build",
+            "--locked",
             "--release",
             "--package",
             "devlore",
             "--bin",
             "devlore",
+            "--message-format=json",
         ])
         .env("CARGO_TARGET_DIR", &target_dir)
-        .status()
+        .stderr(std::process::Stdio::inherit())
+        .output()
         .unwrap();
-    assert!(status.success(), "release build failed");
+    assert!(out.status.success(), "release build failed");
+
+    // Cargo reports where it put the binary, wherever build config moves it.
+    let built = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|msg| msg["reason"] == "compiler-artifact" && msg["target"]["name"] == "devlore")
+        .find_map(|msg| msg["executable"].as_str().map(PathBuf::from))
+        .expect("cargo reported no devlore executable");
+
+    // The content is embedded in the binary, not read from the repo on disk.
+    let bytes = std::fs::read(&built).unwrap();
+    assert!(
+        bytes
+            .windows(HELLO_SKILL.len())
+            .any(|w| w == HELLO_SKILL.as_bytes()),
+        "release binary does not embed content/skills/hello/SKILL.md"
+    );
 
     // Copy it somewhere with no `content/` nearby.
     let bin_name = format!("devlore{}", std::env::consts::EXE_SUFFIX);
     let empty = tempfile::tempdir().unwrap();
     let bin = empty.path().join(&bin_name);
-    std::fs::copy(target_dir.join("release").join(&bin_name), &bin).unwrap();
+    std::fs::copy(&built, &bin).unwrap();
     assert!(!empty.path().join("content").exists());
 
     let out = Command::new(&bin)

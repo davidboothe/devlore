@@ -752,7 +752,7 @@ fn set_values_are_yaml_and_empty_removes() {
         user: file(USER, PERSONAL_OVERRIDE),
         flags: vec![
             "agents.claude={command: claude -p, subagents: true}".into(),
-            "roles.reviewer.via=".into(),
+            "roles.reviewer=".into(),
         ],
         ..Inputs::default()
     };
@@ -761,8 +761,7 @@ fn set_values_are_yaml_and_empty_removes() {
         get(&r, "agents.claude").as_deref(),
         Some(r#"{"command":"claude -p","subagents":true}"#)
     );
-    assert_eq!(get(&r, "roles.reviewer.via"), None);
-    assert_eq!(get(&r, "roles.reviewer.agent").as_deref(), Some("codex"));
+    assert_eq!(get(&r, "roles.reviewer"), None);
     assert!(get(&r, "roles.spec-reviewer").is_some());
 }
 
@@ -858,7 +857,7 @@ fn null_roles_in_user_layer_cant_remove_shared_extensions() {
     };
     assert_eq!(
         err(&inputs, &Presets::default()),
-        removal_error(USER, 1, "roles", 1, "roles.*.extension", "roles: ~")
+        removal_error(USER, 1, "roles", 1, "roles.designer.extension", "roles: ~")
     );
 }
 
@@ -887,13 +886,12 @@ fn null_role_with_set_or_env_cant_remove_its_shared_extension() {
     };
     assert_eq!(
         err(&inputs, &Presets::default()),
-        "error: shared key `roles.*.extension` can't be removed in the env layer
+        "error: shared key `roles.designer.extension` can't be removed in the env layer
   --> DEVLORE_CONFIG__ROLES
    = shared keys are team policy: set them in .devlore/config.yaml"
     );
 }
 
-// [#8-AC9]
 #[test]
 fn null_personal_leaf_in_user_layer_is_allowed() {
     let inputs = Inputs {
@@ -967,4 +965,45 @@ fn extends_values_are_classified_in_core() {
             "{path}"
         );
     }
+}
+
+#[test]
+fn removing_a_personal_only_role_works_from_local_set_and_env() {
+    let user = file(
+        USER,
+        "roles:\n  mine: { agent: claude, via: subagent }\n  reviewer: { agent: codex }\n",
+    );
+    let r = ok(
+        &Inputs {
+            user: user.clone(),
+            local: file(LOCAL, "roles: { mine: null }\n"),
+            ..Inputs::default()
+        },
+        &Presets::default(),
+    );
+    assert_eq!(get(&r, "roles.mine"), None);
+    assert!(get(&r, "roles.reviewer").is_some());
+
+    let r = ok(
+        &Inputs {
+            user: user.clone(),
+            flags: vec!["roles.mine=".into()],
+            env: vec![("DEVLORE_CONFIG__ROLES__REVIEWER".into(), String::new())],
+            ..Inputs::default()
+        },
+        &Presets::default(),
+    );
+    assert_eq!(get(&r, "roles.mine"), None);
+    assert_eq!(get(&r, "roles.reviewer"), None);
+
+    // Removing every role is fine while none carries a shared value.
+    let r = ok(
+        &Inputs {
+            user,
+            flags: vec!["roles=".into()],
+            ..Inputs::default()
+        },
+        &Presets::default(),
+    );
+    assert_eq!(get(&r, "roles"), None);
 }

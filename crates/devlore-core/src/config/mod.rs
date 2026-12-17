@@ -230,6 +230,7 @@ pub fn resolve(inputs: &Inputs, presets: &dyn PresetLoader) -> Result<Resolved, 
         .chain(user)
         .chain(local);
     for node in file_layers {
+        validate::check_removals(&node, &merged, &shape, &mut errors);
         merge_layer(&mut merged, without_name(node));
     }
 
@@ -506,6 +507,9 @@ fn apply_override(
     }
     let before = errors.len();
     validate::validate_layer(&node, shape, errors);
+    if errors.len() == before {
+        validate::check_removals(&node, merged, shape, errors);
+    }
     if errors.len() == before {
         merge_layer(merged, node);
     }

@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/davidboothe/devlore"
+homepage = "https://github.com/davidboothe/devlore"
+
+[workspace.dependencies]
+devlore-core = { path = "crates/devlore-core", version = "0.0.1" }
+devlore-forge = { path = "crates/devlore-forge", version = "0.0.1" }
+devlore-launch = { path = "crates/devlore-launch", version = "0.0.1" }
+clap = { version = "4", features = ["derive"] }
+rust-embed = "8"
+assert_cmd = "2"
+insta = { version = "1", features = ["filters"] }
+serde_json = "1"
+tempfile = "3"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

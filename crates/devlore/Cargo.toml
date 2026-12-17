@@ -1,0 +1,27 @@
+[package]
+name = "devlore"
+description = "Take work from an idea to a merged pull request"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "devlore"
+path = "src/main.rs"
+
+[dependencies]
+devlore-core.workspace = true
+devlore-forge.workspace = true
+devlore-launch.workspace = true
+clap.workspace = true
+rust-embed.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+insta.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

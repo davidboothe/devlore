@@ -1,0 +1,7 @@
+//! Pure logic for devlore.
+//!
+//! This crate has no network access, no filesystem access and no clock: it
+//! takes its inputs as values (ADR 0004). `tests/boundary.rs` enforces that
+//! no crate that does I/O can enter its dependency tree.
+
+#![forbid(unsafe_code)]

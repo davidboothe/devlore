@@ -1,0 +1,12 @@
+[package]
+name = "devlore-launch"
+description = "Agent launchers and presence backends for devlore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+devlore-core.workspace = true

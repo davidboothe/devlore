@@ -1,0 +1,9 @@
+---
+source: crates/devlore/tests/cli.rs
+expression: stderr_of(&out)
+---
+error: unrecognized subcommand 'frobnicate'
+
+Usage: devlore <COMMAND>
+
+For more information, try '--help'.

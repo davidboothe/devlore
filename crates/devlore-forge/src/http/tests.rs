@@ -297,6 +297,50 @@ fn logs_are_redacted_and_errors_scrubbed() {
 }
 
 #[test]
+fn decode_errors_scrub_the_token_from_the_quoted_body() {
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct Shape {
+        id: u64,
+    }
+    // A body echoing the token: at the start, straddling the 300-character
+    // cut, and as the value serde rejects (serde quotes it).
+    let padded = format!("{}{SECRET}", "x".repeat(280));
+    let bodies = [
+        json!({"echo": SECRET, "id": "nope"}),
+        json!({"pad": padded, "id": "nope"}),
+        json!({"id": SECRET}),
+        json!([{"id": SECRET}]),
+    ];
+    for body in bodies {
+        let script = Arc::new(ScriptedTransport::new());
+        script
+            .expect(Method::Get, "/api/v1/a", Reply::json(200, body.clone()))
+            .expect(Method::Post, "/api/v1/b", Reply::json(200, body.clone()))
+            .expect(Method::Get, "/api/v1/c", Reply::json(200, body.clone()))
+            .expect(Method::Get, "/api/v1/d", Reply::json(200, body.clone()));
+        let (client, _) = make_client(&script);
+        let errors = [
+            client.get_json::<Shape>("/a").unwrap_err(),
+            client
+                .send_json::<Shape>(Method::Post, "/b", &json!({}))
+                .unwrap_err(),
+            client.get_all::<Shape>("/c").unwrap_err(),
+            client
+                .json::<Shape>(&client.send(client.request(Method::Get, "/d")).unwrap())
+                .unwrap_err(),
+        ];
+        for err in errors {
+            assert!(matches!(err, ForgeError::Decode { .. }), "{err:?}");
+            let text = format!("{err} {err:?}");
+            assert!(!text.contains(SECRET), "leaked in {text}");
+            assert!(!text.contains(&SECRET[..12]), "partly leaked in {text}");
+        }
+        script.assert_done();
+    }
+}
+
+#[test]
 fn recordings_load() {
     let script = ScriptedTransport::from_recording(
         r#"[

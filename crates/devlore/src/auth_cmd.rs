@@ -30,7 +30,9 @@ use devlore_forge::http::{Logger, Token};
 use crate::config_cmd::{self, Failure};
 
 /// Names a directory to use as the keychain instead of the OS keychain.
-/// For tests only.
+/// For tests only: honoured in debug builds (which the CLI tests run) and
+/// ignored in release builds, so a stray variable can never redirect a
+/// user's tokens to plain files.
 pub const TEST_KEYCHAIN_ENV: &str = "DEVLORE_TEST_KEYCHAIN_DIR";
 
 /// Where tokens are stored: the OS keychain, or a test directory.
@@ -42,6 +44,9 @@ enum Keychain {
 
 impl Keychain {
     fn from_env() -> Self {
+        if !cfg!(debug_assertions) {
+            return Keychain::Os;
+        }
         match std::env::var_os(TEST_KEYCHAIN_ENV).filter(|v| !v.is_empty()) {
             Some(dir) => Keychain::Dir(PathBuf::from(dir)),
             None => Keychain::Os,
@@ -304,9 +309,6 @@ fn check_one(
                 "-".into(),
                 format!("no token: run {}", TokenError::hint(identity)),
             ));
-        }
-        Err(err @ TokenError::File { .. }) => {
-            return Ok(failed("-".into(), err.to_string()));
         }
     };
     let source = found.source.to_string();

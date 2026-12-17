@@ -57,7 +57,7 @@ use crate::types::{
 use etag::{Cached, EtagCache};
 use wire::{
     GhCheckRuns, GhCombinedStatus, GhComment, GhIssue, GhLabel, GhMerged, GhMilestone, GhPull,
-    GhReview, GhReviewComment, GhUser,
+    GhReview, GhReviewComment, GhStatus, GhUser,
 };
 
 /// GitHub's REST API base URL.
@@ -201,7 +201,7 @@ impl GitHubForge {
     }
 
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.get(path)?.json()
+        self.http.json(&self.get(path)?)
     }
 
     /// Every page of a list: `path` gets `per_page=100`, then each
@@ -228,7 +228,7 @@ impl GitHubForge {
     fn get_all<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
         let mut items = Vec::new();
         for page in self.get_pages(path)? {
-            let mut list: Vec<T> = page.json()?;
+            let mut list: Vec<T> = self.http.json(&page)?;
             items.append(&mut list);
         }
         Ok(items)
@@ -241,8 +241,8 @@ impl GitHubForge {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<T> {
-        self.send(self.http.request(method, path).json(body)?)?
-            .json()
+        self.http
+            .json(&self.send(self.http.request(method, path).json(body)?)?)
     }
 
     /// Sends `body` as JSON with `method`, ignoring the response body.
@@ -721,14 +721,20 @@ impl Forge for GitHubForge {
         let mut out: Vec<CheckStatus> = Vec::new();
         // The combined status already holds the latest state per context.
         for page in self.get_pages(&self.repo_path(&format!("/commits/{sha}/status")))? {
-            let combined: GhCombinedStatus = page.json()?;
-            for status in combined.statuses {
-                out.push(status.into_status()?);
-            }
+            let combined: GhCombinedStatus = self.http.json(&page)?;
+            out.extend(combined.statuses.into_iter().map(GhStatus::into_status));
         }
-        // Check runs (GitHub Actions); `filter=latest` is the default.
-        for page in self.get_pages(&self.repo_path(&format!("/commits/{sha}/check-runs")))? {
-            let runs: GhCheckRuns = page.json()?;
+        // Check runs (GitHub Actions); `filter=latest` is the default. A
+        // token without the Checks permission (a fine-grained PAT, some
+        // apps) gets 403 or 404 here: that reads as no check runs, and the
+        // commit statuses above still count.
+        let pages = match self.get_pages(&self.repo_path(&format!("/commits/{sha}/check-runs"))) {
+            Ok(pages) => pages,
+            Err(ForgeError::Forbidden { .. } | ForgeError::NotFound { .. }) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        for page in pages {
+            let runs: GhCheckRuns = self.http.json(&page)?;
             out.extend(runs.check_runs.into_iter().map(|r| r.into_status()));
         }
         let mut seen = std::collections::HashSet::new();
@@ -756,36 +762,43 @@ impl Forge for GitHubForge {
             .http
             .request(Method::Put, &self.repo_path(&format!("/pulls/{n}/merge")));
         let body = json!({ "merge_method": method.as_str(), "sha": expected_head });
-        match self.send(request.json(&body)?) {
+        let error = match self.send(request.json(&body)?) {
             Ok(response) => {
-                let merged: GhMerged = response.json()?;
-                Ok(MergeResult { sha: merged.sha })
+                let merged: GhMerged = self.http.json(&response)?;
+                return Ok(MergeResult { sha: merged.sha });
             }
-            // "Head branch was modified": someone pushed after our check.
-            Err(ForgeError::Rejected {
-                status: 409,
-                message,
-            }) => {
-                let actual = self.raw_pull(n)?.head.sha;
-                if actual != expected_head {
-                    Err(ForgeError::HeadMoved {
-                        expected: expected_head.to_string(),
-                        actual,
-                    })
-                } else {
-                    Err(ForgeError::Rejected {
-                        status: 409,
-                        message,
-                    })
-                }
-            }
-            // "Pull Request is not mergeable".
-            Err(ForgeError::Rejected {
+            // 405 "not mergeable", 409 "head branch was modified", or no
+            // answer at all. The PUT is idempotent, so the client retries an
+            // ambiguous failure, and a retry after a merge whose response
+            // was lost gets 405: re-read the PR before blaming it.
+            Err(
+                e @ ForgeError::Rejected {
+                    status: 405 | 409, ..
+                },
+            ) => e,
+            Err(e) if e.is_ambiguous() => e,
+            Err(e) => return Err(e),
+        };
+        let now = self.raw_pull(n)?;
+        if now.head.sha != expected_head {
+            // Someone pushed after our check.
+            return Err(ForgeError::HeadMoved {
+                expected: expected_head.to_string(),
+                actual: now.head.sha,
+            });
+        }
+        if now.is_merged() {
+            return Ok(MergeResult {
+                sha: now.merge_commit_sha.filter(|s| !s.is_empty()),
+            });
+        }
+        Err(match error {
+            ForgeError::Rejected {
                 status: 405,
                 message,
-            }) => Err(ForgeError::NotMergeable { message }),
-            Err(e) => Err(e),
-        }
+            } => ForgeError::NotMergeable { message },
+            other => other,
+        })
     }
 
     // Labels

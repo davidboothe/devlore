@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 
-use crate::error::{ForgeError, Result};
+use crate::error::Result;
 use crate::types::{
     CheckState, CheckStatus, Comment, Issue, IssueState, Milestone, MilestoneInfo, Pr, PrState,
     Review, ReviewComment, ReviewState, parse_timestamp,
@@ -153,6 +153,8 @@ pub(crate) struct GhPull {
     pub merged_at: Option<String>,
     #[serde(default)]
     pub mergeable: Option<bool>,
+    #[serde(default)]
+    pub merge_commit_sha: Option<String>,
     pub head: GhRef,
     pub base: GhRef,
     #[serde(default)]
@@ -160,9 +162,13 @@ pub(crate) struct GhPull {
 }
 
 impl GhPull {
+    /// Whether the PR is merged.
+    pub fn is_merged(&self) -> bool {
+        self.merged.unwrap_or(false) || self.merged_at.is_some()
+    }
+
     pub fn into_pr(self) -> Pr {
-        let merged = self.merged.unwrap_or(false) || self.merged_at.is_some();
-        let state = if merged {
+        let state = if self.is_merged() {
             PrState::Merged
         } else if self.state == "closed" {
             PrState::Closed
@@ -264,22 +270,20 @@ pub(crate) struct GhStatus {
 }
 
 impl GhStatus {
-    pub fn into_status(self) -> Result<CheckStatus> {
+    /// `error`, and any state GitHub may add later, reads as
+    /// [`CheckState::Error`]: an unknown state must not make the whole
+    /// status list unreadable, and it is not a pass.
+    pub fn into_status(self) -> CheckStatus {
         let state = match self.state.as_str() {
             "pending" => CheckState::Pending,
             "success" => CheckState::Success,
             "failure" => CheckState::Failure,
-            "error" => CheckState::Error,
-            other => {
-                return Err(ForgeError::decode(format!(
-                    "unknown status state `{other}`"
-                )));
-            }
+            _ => CheckState::Error,
         };
-        Ok(CheckStatus {
+        CheckStatus {
             name: self.context,
             state,
-        })
+        }
     }
 }
 

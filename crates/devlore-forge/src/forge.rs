@@ -106,7 +106,9 @@ pub trait Forge {
     fn review_submit(&self, n: u64, review: &NewReview) -> Result<Review>;
     /// Replies to an inline review comment.
     fn review_reply(&self, n: u64, comment_id: u64, reply: &NewComment) -> Result<ReviewComment>;
-    /// The latest CI status for each name on a commit.
+    /// The latest CI status for each name on a commit. A state the backend
+    /// doesn't know reads as [`CheckState::Error`](crate::CheckState::Error)
+    /// rather than failing the whole call.
     fn statuses(&self, sha: &str) -> Result<Vec<CheckStatus>>;
     /// Merges a PR, but only if its head is still `expected_head`: otherwise
     /// it fails with [`ForgeError::HeadMoved`](crate::ForgeError::HeadMoved)

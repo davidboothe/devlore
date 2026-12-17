@@ -235,10 +235,20 @@ impl Response {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
-    /// The body parsed as JSON.
+    /// The body parsed as JSON. The error quotes the start of the body: for
+    /// a response to an authenticated request use [`HttpClient::json`],
+    /// which scrubs the token out of it.
     pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
+        self.json_scrubbed(|text| text.to_string())
+    }
+
+    /// [`Response::json`], passing the error message through `scrub`: the
+    /// body before it is cut short (so a token straddling the cut can't
+    /// survive), then the whole message (serde quotes values it rejects).
+    fn json_scrubbed<T: DeserializeOwned>(&self, scrub: impl Fn(&str) -> String) -> Result<T> {
         serde_json::from_slice(&self.body).map_err(|e| {
-            ForgeError::decode(format!("{e} in response body {}", truncate(&self.text())))
+            let body = truncate(&scrub(&self.text()));
+            ForgeError::decode(scrub(&format!("{e} in response body {body}")))
         })
     }
 
@@ -550,9 +560,16 @@ impl HttpClient {
         }
     }
 
+    /// Parses `response`'s JSON body. A decode error quotes the body with
+    /// this client's token scrubbed out: use this, not [`Response::json`],
+    /// for every response this client fetched.
+    pub fn json<T: DeserializeOwned>(&self, response: &Response) -> Result<T> {
+        response.json_scrubbed(|text| self.scrub(text))
+    }
+
     /// GETs `path` and parses the JSON body.
     pub fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        self.send(self.request(Method::Get, path))?.json()
+        self.json(&self.send(self.request(Method::Get, path))?)
     }
 
     /// Sends `body` as JSON and parses the JSON response.
@@ -562,7 +579,7 @@ impl HttpClient {
         path: &str,
         body: &impl Serialize,
     ) -> Result<T> {
-        self.send(self.request(method, path).json(body)?)?.json()
+        self.json(&self.send(self.request(method, path).json(body)?)?)
     }
 
     /// GETs `path` and every following page (`Link: rel="next"`), and
@@ -573,7 +590,7 @@ impl HttpClient {
         let mut url = self.url(path);
         for _ in 0..MAX_PAGES {
             let response = self.send(Request::new(Method::Get, url))?;
-            let mut page: Vec<T> = response.json()?;
+            let mut page: Vec<T> = self.json(&response)?;
             items.append(&mut page);
             match response.next_link() {
                 Some(next) => url = self.url(&next),

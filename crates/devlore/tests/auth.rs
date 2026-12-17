@@ -216,14 +216,23 @@ fn assert_no_part_of(token: &str, text: &str) {
 // [#9-AC13]
 #[test]
 fn check_prints_the_table_and_exits_1_when_an_identity_fails() {
+    // The Visuals rows: the agent's token in the keychain, the reviewer's
+    // (rejected) token in the environment.
     let scene = Scene::new();
-    let out = scene.check(&[]);
+    let set = scene.set("agent", AGENT_TOKEN);
+    assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
+    let out = scene
+        .devlore()
+        .args(["auth", "check"])
+        .env("DEVLORE_TOKEN_REVIEWER", REVIEWER_TOKEN)
+        .output()
+        .unwrap();
     assert_eq!(stderr(&out), "");
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         stdout(&out),
         "IDENTITY  ACCOUNT  SOURCE                      STATUS\n\
-         agent     agent    env DEVLORE_TOKEN_AGENT     ok\n\
+         agent     agent    keychain                    ok\n\
          reviewer  -        env DEVLORE_TOKEN_REVIEWER  401 Unauthorized: token rejected\n"
     );
     insta::assert_snapshot!(

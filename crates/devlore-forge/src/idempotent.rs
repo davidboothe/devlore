@@ -23,8 +23,10 @@ use crate::types::Comment;
 /// Runs `post`; on an ambiguous failure, and only when the write carries an
 /// `event_id`, waits the policy's backoff, asks `find` for a comment with
 /// that id, and returns it if found, otherwise posts again. Up to
-/// `policy.max_retries` retries. Other failures, and ambiguous failures of a
-/// write without an event id, are returned as they are.
+/// `policy.max_retries` retries. If the last retry also fails ambiguously,
+/// `find` runs once more before the error is returned: that last POST may
+/// have landed too. Other failures, and ambiguous failures of a write
+/// without an event id, are returned as they are.
 pub fn create_once<T>(
     policy: &RetryPolicy,
     event_id: Option<&str>,
@@ -40,8 +42,17 @@ pub fn create_once<T>(
         let Some(id) = event_id else {
             return Err(error);
         };
-        if !error.is_ambiguous() || attempt >= policy.max_retries {
+        if !error.is_ambiguous() {
             return Err(error);
+        }
+        if attempt >= policy.max_retries {
+            // The last POST may have been stored even though its response
+            // was lost: look once more before giving up.
+            policy.sleep(policy.backoff(attempt));
+            return match find(id)? {
+                Some(existing) => Ok(existing),
+                None => Err(error),
+            };
         }
         policy.sleep(policy.backoff(attempt));
         if let Some(existing) = find(id)? {
@@ -172,6 +183,7 @@ mod tests {
     #[test]
     fn gives_up_after_max_retries() {
         let posts = RefCell::new(0);
+        let finds = RefCell::new(0);
         let err = create_once(
             &RetryPolicy::instant(),
             Some(EV),
@@ -179,10 +191,33 @@ mod tests {
                 *posts.borrow_mut() += 1;
                 Err::<u32, _>(timeout())
             },
-            |_| Ok(None),
+            |_| {
+                *finds.borrow_mut() += 1;
+                Ok(None)
+            },
         )
         .unwrap_err();
         assert!(err.is_ambiguous());
+        assert_eq!(*posts.borrow(), 4);
+        // One lookup after each failed POST, the last included.
+        assert_eq!(*finds.borrow(), 4);
+    }
+
+    #[test]
+    fn last_retry_that_landed_is_found_not_reported_as_failure() {
+        let posts = RefCell::new(0);
+        let got = create_once(
+            &RetryPolicy::instant(),
+            Some(EV),
+            || {
+                *posts.borrow_mut() += 1;
+                Err::<u32, _>(timeout())
+            },
+            // Only the final POST was stored: found after the last failure.
+            |_| Ok((*posts.borrow() == 4).then_some(9)),
+        )
+        .unwrap();
+        assert_eq!(got, 9);
         assert_eq!(*posts.borrow(), 4);
     }
 

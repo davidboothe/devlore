@@ -268,8 +268,7 @@ impl ContractFixture for GiteaFixture {
     }
 }
 
-// [#9-AC15]
-// [#9-AC1]
+// [#9-AC15] [#9-AC1]
 #[test]
 fn gitea_ac1_issue_round_trip() {
     if !contract::live_enabled(LIVE) {
@@ -279,8 +278,7 @@ fn gitea_ac1_issue_round_trip() {
     contract::ac1_issue_round_trip(&fx);
 }
 
-// [#9-AC15]
-// [#9-AC2]
+// [#9-AC15] [#9-AC2]
 #[test]
 fn gitea_ac2_comments_with_authors_and_edits() {
     if !contract::live_enabled(LIVE) {
@@ -290,8 +288,7 @@ fn gitea_ac2_comments_with_authors_and_edits() {
     contract::ac2_comments_with_authors_and_edits(&fx);
 }
 
-// [#9-AC15]
-// [#9-AC3]
+// [#9-AC15] [#9-AC3]
 #[test]
 fn gitea_ac3_comment_create_is_idempotent() {
     if !contract::live_enabled(LIVE) {
@@ -302,8 +299,7 @@ fn gitea_ac3_comment_create_is_idempotent() {
     assert_eq!(fx.faults.armed(), 0, "every armed fault was hit");
 }
 
-// [#9-AC15]
-// [#9-AC4]
+// [#9-AC15] [#9-AC4]
 #[test]
 fn gitea_ac4_labels() {
     if !contract::live_enabled(LIVE) {
@@ -313,8 +309,7 @@ fn gitea_ac4_labels() {
     contract::ac4_labels(&fx);
 }
 
-// [#9-AC15]
-// [#9-AC5]
+// [#9-AC15] [#9-AC5]
 #[test]
 fn gitea_ac5_comments_paginate() {
     if !contract::live_enabled(LIVE) {
@@ -324,8 +319,7 @@ fn gitea_ac5_comments_paginate() {
     contract::ac5_comments_paginate(&fx);
 }
 
-// [#9-AC15]
-// [#9-AC6]
+// [#9-AC15] [#9-AC6]
 #[test]
 fn gitea_ac6_blockers() {
     if !contract::live_enabled(LIVE) {
@@ -335,8 +329,7 @@ fn gitea_ac6_blockers() {
     contract::ac6_blockers(&fx);
 }
 
-// [#9-AC15]
-// [#9-AC7]
+// [#9-AC15] [#9-AC7]
 #[test]
 fn gitea_ac7_children() {
     if !contract::live_enabled(LIVE) {
@@ -346,8 +339,7 @@ fn gitea_ac7_children() {
     contract::ac7_children(&fx);
 }
 
-// [#9-AC15]
-// [#9-AC8]
+// [#9-AC15] [#9-AC8]
 #[test]
 fn gitea_ac8_pr_create_and_get() {
     if !contract::live_enabled(LIVE) {
@@ -357,8 +349,7 @@ fn gitea_ac8_pr_create_and_get() {
     contract::ac8_pr_create_and_get(&fx);
 }
 
-// [#9-AC15]
-// [#9-AC9]
+// [#9-AC15] [#9-AC9]
 #[test]
 fn gitea_ac9_merge_checks_the_head() {
     if !contract::live_enabled(LIVE) {
@@ -368,8 +359,7 @@ fn gitea_ac9_merge_checks_the_head() {
     contract::ac9_merge_checks_the_head(&fx);
 }
 
-// [#9-AC15]
-// [#9-AC10]
+// [#9-AC15] [#9-AC10]
 #[test]
 fn gitea_ac10_review_with_inline_comments() {
     if !contract::live_enabled(LIVE) {
@@ -379,8 +369,7 @@ fn gitea_ac10_review_with_inline_comments() {
     contract::ac10_review_with_inline_comments(&fx);
 }
 
-// [#9-AC15]
-// [#9-AC11]
+// [#9-AC15] [#9-AC11]
 #[test]
 fn gitea_ac11_statuses() {
     if !contract::live_enabled(LIVE) {

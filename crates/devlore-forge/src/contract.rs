@@ -173,7 +173,6 @@ fn new_pr<X: ContractFixture>(fx: &X) -> (u64, BranchCommit, String) {
 /// AC1: an issue is created, read, has its body replaced, and is closed and
 /// reopened; each read returns what was last written: title, body, state,
 /// labels, milestone and author.
-// [#9-AC1]
 pub fn ac1_issue_round_trip<X: ContractFixture>(fx: &X) {
     let agent = fx.agent();
     let me = login(agent);
@@ -215,7 +214,6 @@ pub fn ac1_issue_round_trip<X: ContractFixture>(fx: &X) {
 /// AC2: comments from two accounts, one edited after posting, come back
 /// oldest first with author, `created_at` and `updated_at`; the edited one
 /// has `updated_at > created_at`.
-// [#9-AC2]
 pub fn ac2_comments_with_authors_and_edits<X: ContractFixture>(fx: &X) {
     let n = new_issue(fx, "ac2");
     let first = ok(
@@ -253,7 +251,6 @@ pub fn ac2_comments_with_authors_and_edits<X: ContractFixture>(fx: &X) {
 /// AC3: a comment the forge accepts but whose response is lost is retried
 /// by the backend, and exactly one comment with the event id exists. Also
 /// covers a 502 before the forge stored anything.
-// [#9-AC3]
 pub fn ac3_comment_create_is_idempotent<X: ContractFixture>(fx: &X) {
     let n = new_issue(fx, "ac3");
     let header = ActorHeader::new(
@@ -284,7 +281,6 @@ pub fn ac3_comment_create_is_idempotent<X: ContractFixture>(fx: &X) {
 /// AC4: labels are added and removed, and `labels_ensure` runs twice with
 /// the same specs; the issue's labels match the last call and the second
 /// `labels_ensure` changes nothing.
-// [#9-AC4]
 pub fn ac4_labels<X: ContractFixture>(fx: &X) {
     let agent = fx.agent();
     // A fresh description makes the first call change something, even on a
@@ -324,7 +320,6 @@ pub fn ac4_labels<X: ContractFixture>(fx: &X) {
 }
 
 /// AC5: an issue with 250 comments returns all 250, in order.
-// [#9-AC5]
 pub fn ac5_comments_paginate<X: ContractFixture>(fx: &X) {
     let n = new_issue(fx, "ac5");
     let bodies: Vec<String> = (0..250).map(|i| format!("comment {i:03}")).collect();
@@ -339,7 +334,6 @@ pub fn ac5_comments_paginate<X: ContractFixture>(fx: &X) {
 
 /// AC6: `add_blocker(b, a)`, `blockers(b)`, `remove_blocker(b, a)`,
 /// `blockers(b)` read `[a]` then `[]`.
-// [#9-AC6]
 pub fn ac6_blockers<X: ContractFixture>(fx: &X) {
     let a = new_issue(fx, "ac6 blocker");
     let b = new_issue(fx, "ac6 blocked");
@@ -353,7 +347,6 @@ pub fn ac6_blockers<X: ContractFixture>(fx: &X) {
 /// AC7: after `add_child` for each child, `children(parent)` returns them in
 /// order. (Whether they are native sub-issues or a task list is checked by
 /// each backend's own tests.)
-// [#9-AC7]
 pub fn ac7_children<X: ContractFixture>(fx: &X) {
     let parent = new_issue(fx, "ac7 parent");
     let first = new_issue(fx, "ac7 child 1");
@@ -366,7 +359,6 @@ pub fn ac7_children<X: ContractFixture>(fx: &X) {
 
 /// AC8: `pr_create` on a branch one commit ahead, then `pr_get`, returns the
 /// head SHA, base, body and a mergeable flag.
-// [#9-AC8]
 pub fn ac8_pr_create_and_get<X: ContractFixture>(fx: &X) {
     let (n, branch, body) = new_pr(fx);
     let pr = ok("pr_get", fx.agent().pr_get(n));
@@ -382,7 +374,6 @@ pub fn ac8_pr_create_and_get<X: ContractFixture>(fx: &X) {
 
 /// AC9: merging with a stale expected head fails with `HeadMoved` and leaves
 /// the PR open; merging with the real head merges it.
-// [#9-AC9]
 pub fn ac9_merge_checks_the_head<X: ContractFixture>(fx: &X) {
     let (n, branch, _) = new_pr(fx);
     let agent = fx.agent();
@@ -403,7 +394,6 @@ pub fn ac9_merge_checks_the_head<X: ContractFixture>(fx: &X) {
 /// back from `reviews` with both comments in place, in the requested native
 /// state where the backend has one, and as `Comment` where it doesn't
 /// (GitHub's machine account).
-// [#9-AC10]
 pub fn ac10_review_with_inline_comments<X: ContractFixture>(fx: &X) {
     let (n, branch, _) = new_pr(fx);
     let header = ActorHeader::new(
@@ -463,7 +453,6 @@ pub fn ac10_review_with_inline_comments<X: ContractFixture>(fx: &X) {
 
 /// AC11: a commit with a passing and a failing status returns both, with
 /// their names and states.
-// [#9-AC11]
 pub fn ac11_statuses<X: ContractFixture>(fx: &X) {
     let branch = ok("make_branch_with_commit", fx.make_branch_with_commit());
     ok(

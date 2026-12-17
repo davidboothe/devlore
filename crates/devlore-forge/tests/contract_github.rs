@@ -16,9 +16,12 @@
 //!    or a fine-grained one on the scratch repo with read/write on
 //!    contents, issues, pull requests and commit statuses, and read on
 //!    checks and metadata.
-//! 3. Optionally a second token for the reviewer identity. On GitHub one
-//!    machine account usually acts for every identity, so it may be the
-//!    same token (the default when unset).
+//! 3. A token for a second account, the reviewer identity, with at least
+//!    read/write on issues and pull requests in the scratch repo (a
+//!    collaborator). It is required: AC2 and AC10 check that comments and
+//!    reviews come back with the right author, which one account can't
+//!    show, so the suite fails at once if it is unset or is the agent's
+//!    token.
 //!
 //! ```text
 //! DEVLORE_LIVE_GITHUB=1 \
@@ -78,7 +81,17 @@ impl GitHubFixture {
         let reviewer_token = std::env::var("DEVLORE_LIVE_GITHUB_REVIEWER_TOKEN")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| agent_token.clone());
+            .unwrap_or_else(|| {
+                panic!(
+                    "DEVLORE_LIVE_GITHUB_REVIEWER_TOKEN must be set when DEVLORE_LIVE_GITHUB=1: \
+                     a token for a second GitHub account (the reviewer), not the agent's"
+                )
+            });
+        assert!(
+            reviewer_token.trim() != agent_token.trim(),
+            "DEVLORE_LIVE_GITHUB_REVIEWER_TOKEN is the agent's token: \
+             the reviewer must be a second GitHub account"
+        );
 
         let network = Arc::new(ReqwestTransport::new().expect("an HTTP client"));
         let faults = Arc::new(FaultTransport::new(network.clone()));

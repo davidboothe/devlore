@@ -626,6 +626,67 @@ fn review_submit_sends_native_state_and_new_positions() {
     script.assert_done();
 }
 
+// [#9-AC3]
+#[test]
+fn review_reply_after_lost_response_returns_the_stored_reply() {
+    let reply = event_comment();
+    let rendered = reply.render();
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, SHA, true)),
+        )
+        // Gitea stores the reply review, but the response is lost.
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::timeout(),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(
+                200,
+                json!([
+                    review_json(1, "COMMENT", "note", 1),
+                    review_json(2, "COMMENT", "", 1),
+                ]),
+            ),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/2/comments",
+            Reply::json(200, json!([review_comment_json(9, 4, &rendered)])),
+        );
+    let got = forge(&script).review_reply(3, 8, &reply).unwrap();
+    assert_eq!(got.id, 9);
+    assert_eq!(got.body, rendered);
+    script.assert_done();
+    let posts = script
+        .requests()
+        .iter()
+        .filter(|r| r.method == Method::Post)
+        .count();
+    assert_eq!(posts, 1, "the reply is not posted twice");
+}
+
 #[test]
 fn reviews_skip_pending_and_review_requests() {
     let script = Arc::new(ScriptedTransport::new());
@@ -686,6 +747,79 @@ fn statuses_keep_the_newest_per_context() {
             },
         ]
     );
+}
+
+// [#9-AC11]
+#[test]
+fn an_unknown_status_state_reads_as_error() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        &format!("/api/v1/repos/o/r/commits/{SHA}/statuses"),
+        Reply::json(
+            200,
+            json!([
+                { "id": 2, "context": "ci/new", "status": "some_future_state" },
+                { "id": 1, "context": "ci/test", "status": "success" },
+            ]),
+        ),
+    );
+    let got = forge(&script).statuses(SHA).unwrap();
+    assert_eq!(
+        got,
+        [
+            CheckStatus {
+                name: "ci/new".into(),
+                state: CheckState::Error
+            },
+            CheckStatus {
+                name: "ci/test".into(),
+                state: CheckState::Success
+            },
+        ]
+    );
+}
+
+#[test]
+fn labels_ensure_compares_and_sends_normalized_colors() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/labels",
+            Reply::json(
+                200,
+                json!([{ "id": 1, "name": "bug", "color": "d93f0b", "description": "B" }]),
+            ),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/labels",
+            Reply::json(200, json!([])),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/labels",
+            Reply::json(201, json!({})),
+        );
+    let f = forge(&script);
+    // Built by hand, not through `LabelSpec::new`: the color is raw.
+    let spec = LabelSpec {
+        name: "bug".into(),
+        color: "#D93F0B".into(),
+        description: "B".into(),
+    };
+    assert!(
+        f.labels_ensure(std::slice::from_ref(&spec))
+            .unwrap()
+            .is_unchanged()
+    );
+    assert_eq!(f.labels_ensure(&[spec]).unwrap().created, ["bug"]);
+    assert_eq!(
+        sent_json(&script, 2),
+        json!({ "name": "bug", "color": "#d93f0b", "description": "B" })
+    );
+    script.assert_done();
 }
 
 #[test]

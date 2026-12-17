@@ -361,18 +361,15 @@ fn review_event(state: ReviewState) -> &'static str {
     }
 }
 
-fn check_state(status: &str) -> Result<CheckState> {
-    Ok(match status {
+fn check_state(status: &str) -> CheckState {
+    match status {
         "pending" => CheckState::Pending,
         "success" | "skipped" => CheckState::Success,
         "failure" | "warning" => CheckState::Failure,
-        "error" => CheckState::Error,
-        other => {
-            return Err(ForgeError::decode(format!(
-                "unknown status state `{other}`"
-            )));
-        }
-    })
+        // `error`, and any state a newer Gitea adds: an unknown state must
+        // not make the whole status list unreadable, and it is not a pass.
+        _ => CheckState::Error,
+    }
 }
 
 fn issue_state(state: &str) -> Result<IssueState> {
@@ -709,14 +706,29 @@ impl Forge for GiteaForge {
             "commit_id": head,
             "comments": [{ "path": original.path, "body": text, "new_position": original.line }],
         });
-        let review = self.post_review(n, &body, None)?;
-        review
-            .comments
-            .into_iter()
-            .find(|c| c.body == text)
-            .ok_or_else(|| {
-                ForgeError::decode(format!("reply on #{n} came back without its comment"))
-            })
+        // Gitea has no reply endpoint: the reply is a one-comment review.
+        // Idempotent by the reply's event id, found as the inline comment
+        // carrying it (the wrapping review's body is empty).
+        create_once(
+            self.http.policy(),
+            reply.event_id(),
+            || {
+                self.post_review(n, &body, None)?
+                    .comments
+                    .into_iter()
+                    .find(|c| c.body == text)
+                    .ok_or_else(|| {
+                        ForgeError::decode(format!("reply on #{n} came back without its comment"))
+                    })
+            },
+            |id| {
+                Ok(self
+                    .reviews(n)?
+                    .into_iter()
+                    .flat_map(|r| r.comments)
+                    .find(|c| crate::comment::event_id(&c.body).as_deref() == Some(id)))
+            },
+        )
     }
 
     fn statuses(&self, sha: &str) -> Result<Vec<CheckStatus>> {
@@ -731,15 +743,13 @@ impl Forge for GiteaForge {
                 }
             }
         }
-        latest
+        Ok(latest
             .into_values()
-            .map(|s| {
-                Ok(CheckStatus {
-                    state: check_state(&s.status)?,
-                    name: s.context,
-                })
+            .map(|s| CheckStatus {
+                state: check_state(&s.status),
+                name: s.context,
             })
-            .collect()
+            .collect())
     }
 
     fn merge(&self, n: u64, method: MergeMethod, expected_head: &str) -> Result<MergeResult> {
@@ -810,6 +820,8 @@ impl Forge for GiteaForge {
         let existing = self.repo_labels()?;
         let mut result = LabelsEnsured::default();
         for spec in labels {
+            // `LabelSpec::color` is public, so it may arrive un-normalized.
+            let color = normalize_color(&spec.color);
             match existing.iter().find(|l| l.name == spec.name) {
                 None => {
                     self.send_body(
@@ -817,21 +829,21 @@ impl Forge for GiteaForge {
                         "/labels",
                         &json!({
                             "name": spec.name,
-                            "color": format!("#{}", spec.color),
+                            "color": format!("#{color}"),
                             "description": spec.description,
                         }),
                     )?;
                     result.created.push(spec.name.clone());
                 }
                 Some(label)
-                    if normalize_color(&label.color) != spec.color
+                    if normalize_color(&label.color) != color
                         || label.description.as_deref().unwrap_or_default() != spec.description =>
                 {
                     self.send_body(
                         Method::Patch,
                         &format!("/labels/{}", label.id),
                         &json!({
-                            "color": format!("#{}", spec.color),
+                            "color": format!("#{color}"),
                             "description": spec.description,
                         }),
                     )?;

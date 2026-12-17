@@ -560,6 +560,7 @@ fn issue_list_filters_and_skips_prs() {
     script.assert_done();
 }
 
+// [#9-AC3]
 #[test]
 fn comment_create_after_a_lost_response_returns_the_posted_comment() {
     let event = review_event();
@@ -880,6 +881,12 @@ fn merging_a_closed_or_unmergeable_pr_is_not_mergeable() {
             Method::Put,
             &format!("{path}/merge"),
             Reply::json(405, json!({"message": "Pull Request is not mergeable"})),
+        )
+        // The 405 is checked against the PR: still open, so not mergeable.
+        .expect(
+            Method::Get,
+            &path,
+            Reply::json(200, pull_json("abc", json!(false))),
         );
     let (gh, _) = forge(&script);
     for method in [MergeMethod::Merge, MergeMethod::Rebase] {
@@ -892,6 +899,47 @@ fn merging_a_closed_or_unmergeable_pr_is_not_mergeable() {
         body_json(&script.requests()[2]),
         json!({"merge_method": "rebase", "sha": "abc"})
     );
+    script.assert_done();
+}
+
+// [#9-AC9]
+#[test]
+fn merge_whose_response_was_lost_is_merged_not_not_mergeable() {
+    // The PUT merged but its response timed out; the client's retry got
+    // 405 because the PR was merged by then. Re-reading the PR shows it
+    // merged at the expected head, so the merge succeeded.
+    let script = fixture("merge_response_lost.json");
+    let (gh, _) = forge(&script);
+    let abc = "abc0000000000000000000000000000000000000";
+    let merged = gh.merge(5, MergeMethod::Squash, abc).unwrap();
+    assert_eq!(
+        merged.sha.as_deref(),
+        Some("merge00000000000000000000000000000000000")
+    );
+    script.assert_done();
+}
+
+// [#9-AC9]
+#[test]
+fn merge_that_never_answers_and_did_not_merge_keeps_the_error() {
+    let script = scripted();
+    let path = format!("{REPO}/pulls/5");
+    script.expect(
+        Method::Get,
+        &path,
+        Reply::json(200, pull_json("abc", json!(true))),
+    );
+    for _ in 0..4 {
+        script.expect(Method::Put, &format!("{path}/merge"), Reply::timeout());
+    }
+    script.expect(
+        Method::Get,
+        &path,
+        Reply::json(200, pull_json("abc", json!(true))),
+    );
+    let (gh, _) = forge(&script);
+    let err = gh.merge(5, MergeMethod::Squash, "abc").unwrap_err();
+    assert!(err.is_ambiguous(), "{err:?}");
     script.assert_done();
 }
 
@@ -1036,6 +1084,81 @@ fn statuses_combine_commit_statuses_and_check_runs() {
         ]
     );
     script.assert_done();
+}
+
+// [#9-AC11]
+#[test]
+fn statuses_without_check_runs_access_still_return_commit_statuses() {
+    for denied in [403, 404] {
+        let script = scripted();
+        script
+            .expect(
+                Method::Get,
+                &format!("{REPO}/commits/abc/status?per_page=100"),
+                Reply::json(
+                    200,
+                    json!({"state": "success", "sha": "abc", "statuses": [
+                        {"context": "ci/test", "state": "success"}
+                    ]}),
+                ),
+            )
+            .expect(
+                Method::Get,
+                &format!("{REPO}/commits/abc/check-runs?per_page=100"),
+                Reply::json(
+                    denied,
+                    json!({"message": "Resource not accessible by personal access token"}),
+                ),
+            );
+        let (gh, _) = forge(&script);
+        let got = gh.statuses("abc").unwrap();
+        assert_eq!(
+            got,
+            [CheckStatus {
+                name: "ci/test".into(),
+                state: CheckState::Success,
+            }],
+            "check-runs answered {denied}"
+        );
+        script.assert_done();
+    }
+}
+
+// [#9-AC11]
+#[test]
+fn an_unknown_status_state_reads_as_error() {
+    let script = scripted();
+    script
+        .expect(
+            Method::Get,
+            &format!("{REPO}/commits/abc/status?per_page=100"),
+            Reply::json(
+                200,
+                json!({"state": "pending", "sha": "abc", "statuses": [
+                    {"context": "ci/new", "state": "some_future_state"},
+                    {"context": "ci/test", "state": "success"}
+                ]}),
+            ),
+        )
+        .expect(
+            Method::Get,
+            &format!("{REPO}/commits/abc/check-runs?per_page=100"),
+            Reply::json(200, json!({"total_count": 0, "check_runs": []})),
+        );
+    let (gh, _) = forge(&script);
+    let got: Vec<(String, CheckState)> = gh
+        .statuses("abc")
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.name, s.state))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("ci/new".to_string(), CheckState::Error),
+            ("ci/test".to_string(), CheckState::Success),
+        ]
+    );
 }
 
 // Milestones

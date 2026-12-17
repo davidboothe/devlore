@@ -1,0 +1,42 @@
+[
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/pulls/5",
+    "status": 200,
+    "headers": {"etag": "\"pull-5-v1\""},
+    "body": {
+      "number": 5, "title": "Feature", "body": "PR body", "state": "open",
+      "merged": false, "merged_at": null, "mergeable": true, "merge_commit_sha": null,
+      "head": {"ref": "feature", "sha": "abc0000000000000000000000000000000000000"},
+      "base": {"ref": "main", "sha": "0000000000000000000000000000000000000001"},
+      "user": {"login": "devlore-bot"}
+    }
+  },
+  {
+    "method": "PUT",
+    "path": "/repos/octo/devlore-scratch/pulls/5/merge",
+    "error": "timeout"
+  },
+  {
+    "method": "PUT",
+    "path": "/repos/octo/devlore-scratch/pulls/5/merge",
+    "status": 405,
+    "body": {"message": "Pull Request is not mergeable",
+             "documentation_url": "https://docs.github.com/rest/pulls/pulls#merge-a-pull-request",
+             "status": "405"}
+  },
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/pulls/5",
+    "status": 200,
+    "headers": {"etag": "\"pull-5-v2\""},
+    "body": {
+      "number": 5, "title": "Feature", "body": "PR body", "state": "closed",
+      "merged": true, "merged_at": "2026-12-17T10:00:00Z", "mergeable": null,
+      "merge_commit_sha": "merge00000000000000000000000000000000000",
+      "head": {"ref": "feature", "sha": "abc0000000000000000000000000000000000000"},
+      "base": {"ref": "main", "sha": "0000000000000000000000000000000000000001"},
+      "user": {"login": "devlore-bot"}
+    }
+  }
+]

@@ -7,6 +7,10 @@
 //! | `gitea` | `<forge.url>/api/v1` | `token <token>` |
 //! | `github` | `https://api.github.com` | `Bearer <token>` |
 //!
+//! For `github`, `forge.url` may be unset or `https://github.com`; any
+//! other URL (a GitHub Enterprise Server) is refused, so a token meant for
+//! another server is never sent to `api.github.com`.
+//!
 //! GitHub's ETag cache goes on disk under `paths.cache` when that is set.
 
 use std::sync::Arc;
@@ -50,7 +54,16 @@ impl ForgeTarget {
             .kind
             .ok_or_else(|| ForgeError::invalid("forge.kind is not set"))?;
         let url = match (kind, forge.url.as_deref().filter(|u| !u.is_empty())) {
-            (_, Some(url)) => url.trim_end_matches('/').to_string(),
+            (ForgeKind::Github, Some(url))
+                if !url.trim_end_matches('/').eq_ignore_ascii_case(GITHUB_WEB) =>
+            {
+                return Err(ForgeError::invalid(format!(
+                    "forge.url `{url}`: GitHub Enterprise Server is not supported; \
+                     with forge.kind github, leave forge.url unset or set it to {GITHUB_WEB}"
+                )));
+            }
+            (ForgeKind::Github, Some(_)) => GITHUB_WEB.to_string(),
+            (ForgeKind::Gitea, Some(url)) => url.trim_end_matches('/').to_string(),
             (ForgeKind::Github, None) => GITHUB_WEB.to_string(),
             (ForgeKind::Gitea, None) => {
                 return Err(ForgeError::invalid("forge.url is not set"));
@@ -175,6 +188,34 @@ mod tests {
         assert_eq!(t.url, GITHUB_WEB);
         assert_eq!(t.api_base(), GITHUB_API);
         assert_eq!(t.auth_scheme(), "Bearer");
+    }
+
+    #[test]
+    fn github_accepts_only_github_com() {
+        for url in [
+            "https://github.com",
+            "https://github.com/",
+            "https://GitHub.com",
+        ] {
+            let t = ForgeTarget::from_config(&config(ForgeKind::Github, Some(url), Some("a/b")))
+                .unwrap();
+            assert_eq!(t.url, GITHUB_WEB, "{url}");
+            assert_eq!(t.api_base(), GITHUB_API, "{url}");
+        }
+        for url in [
+            "https://github.example.com",
+            "https://github.example.com/api/v3",
+            "http://github.com",
+            "https://github.com/octo",
+        ] {
+            let err = ForgeTarget::from_config(&config(ForgeKind::Github, Some(url), Some("a/b")))
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("GitHub Enterprise Server is not supported"),
+                "{url}: {err}"
+            );
+        }
     }
 
     #[test]

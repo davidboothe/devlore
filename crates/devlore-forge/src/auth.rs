@@ -8,7 +8,8 @@
 //! 2. the OS keychain: the entry named by `auth.<id>.keychain`, or by
 //!    default `devlore-<owner>-<identity>` (the repo owner lowercased, so
 //!    `Fynix/content-planner`'s reviewer is `devlore-fynix-reviewer`);
-//! 3. the token file named by `auth.<id>.file`;
+//! 3. the token file named by `auth.<id>.file`; a file that can't be read
+//!    doesn't stop the lookup, it is noted and the next source is tried;
 //! 4. on GitHub, for the human identity only: `gh auth token`.
 //!
 //! `<id>` is looked up in `auth` as `<forge kind>/<identity>` first
@@ -67,11 +68,11 @@ pub enum TokenError {
     /// No source had a token.
     NotFound {
         identity: String,
-        /// The sources looked at, as `auth check` would name them.
+        /// The sources looked at, as `auth check` would name them; a token
+        /// file that couldn't be read carries the reason
+        /// (`token file <path> (unreadable: <why>)`).
         tried: Vec<String>,
     },
-    /// `auth.<id>.file` names a file that can't be read.
-    File { path: String, message: String },
 }
 
 impl TokenError {
@@ -90,9 +91,6 @@ impl fmt::Display for TokenError {
                 tried.join(", "),
                 TokenError::hint(identity)
             ),
-            TokenError::File { path, message } => {
-                write!(f, "can't read token file {path}: {message}")
-            }
         }
     }
 }
@@ -235,16 +233,17 @@ pub fn lookup(
     tried.push(format!("keychain {entry}"));
 
     if let Some(path) = request.auth.file.as_ref().filter(|p| !p.is_empty()) {
-        let text = sources
-            .read_file(path)
-            .map_err(|message| TokenError::File {
-                path: path.clone(),
-                message,
-            })?;
-        if let Some(hit) = found(text, TokenSource::File { path: path.clone() }) {
-            return Ok(hit);
+        match sources.read_file(path) {
+            Ok(text) => {
+                if let Some(hit) = found(text, TokenSource::File { path: path.clone() }) {
+                    return Ok(hit);
+                }
+                tried.push(format!("token file {path}"));
+            }
+            // An unreadable file is noted, not fatal: the next source may
+            // still have a token (forge.md's lookup order).
+            Err(message) => tried.push(format!("token file {path} (unreadable: {message})")),
         }
-        tried.push(format!("token file {path}"));
     }
 
     if request.may_use_gh() {
@@ -504,10 +503,28 @@ mod tests {
 
     // [#9-AC12]
     #[test]
-    fn an_unreadable_configured_file_is_an_error() {
+    fn an_unreadable_configured_file_is_noted_and_the_lookup_goes_on() {
+        // Nothing after the file: not found, naming the file and why.
         let err = lookup(&request("agent", ForgeKind::Gitea, true), &Fake::default()).unwrap_err();
-        assert!(matches!(err, TokenError::File { .. }), "{err:?}");
-        assert!(err.to_string().contains("/home/u/.devlore/token"));
+        assert_eq!(
+            err.to_string(),
+            "no token for identity `agent` (looked in env DEVLORE_TOKEN_AGENT, \
+             keychain devlore-fynix-agent, token file /home/u/.devlore/token \
+             (unreadable: No such file or directory)); run `devlore auth set agent`"
+        );
+
+        // The human on GitHub: `gh auth token` is still tried after it.
+        let mut fake = Fake {
+            gh: Some("t-gh".into()),
+            ..Fake::default()
+        };
+        fake.files.insert(
+            "/home/u/.devlore/token".into(),
+            Err("Permission denied (os error 13)".into()),
+        );
+        let found = lookup(&request("human", ForgeKind::Github, true), &fake).unwrap();
+        assert_eq!(found.source, TokenSource::GhCli);
+        assert_eq!(found.token.expose(), "t-gh");
     }
 
     // [#9-AC12]

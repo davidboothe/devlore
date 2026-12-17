@@ -1092,3 +1092,140 @@ fn name_in_a_preset_is_accepted_and_not_resolved() {
     assert_eq!(get(&r, "name"), None);
     assert!(!flat(&r.tree, false).lines().any(|l| l.starts_with("name:")));
 }
+
+#[test]
+fn malformed_yaml_in_set_and_env_is_an_error() {
+    let inputs = Inputs {
+        flags: vec!["paths.cache=[a,".into()],
+        ..Inputs::default()
+    };
+    let out = err(&inputs, &Presets::default());
+    assert!(
+        out.starts_with("error: can't read the value of `--set paths.cache=[a,` as YAML: "),
+        "{out}"
+    );
+    assert!(
+        out.contains("\n  --> --set paths.cache=[a,\n   = quote a string"),
+        "{out}"
+    );
+
+    let inputs = Inputs {
+        env: vec![("DEVLORE_CONFIG__PATHS__CACHE".into(), "{a: ".into())],
+        ..Inputs::default()
+    };
+    let out = err(&inputs, &Presets::default());
+    assert!(
+        out.starts_with("error: can't read the value of `DEVLORE_CONFIG__PATHS__CACHE` as YAML: "),
+        "{out}"
+    );
+    assert!(
+        out.contains("\n  --> DEVLORE_CONFIG__PATHS__CACHE\n"),
+        "{out}"
+    );
+
+    // A bare `*` is YAML for an alias: it must be quoted to be a string.
+    let inputs = Inputs {
+        flags: vec!["paths.cache=*".into()],
+        ..Inputs::default()
+    };
+    assert!(err(&inputs, &Presets::default()).contains("as YAML"));
+    let inputs = Inputs {
+        flags: vec![
+            r#"paths.cache="*""#.into(),
+            "paths.worktrees=../wt dir".into(),
+        ],
+        ..Inputs::default()
+    };
+    let r = ok(&inputs, &Presets::default());
+    assert_eq!(get(&r, "paths.cache").as_deref(), Some("*"));
+    assert_eq!(get(&r, "paths.worktrees").as_deref(), Some("../wt dir"));
+}
+
+const TRICKY: &[&str] = &[
+    "unit,route",
+    "a]b",
+    "[x",
+    "{z}",
+    "x: y",
+    "k:v",
+    "#c",
+    "a #b",
+    "true",
+    "1",
+    "~",
+    "null",
+    "*",
+    "&a",
+    "!t",
+    "",
+    " lead",
+    "trail ",
+    "it's",
+    "say \"hi\"",
+    "- dash",
+    "?q",
+    "%p",
+    "@at",
+    "`tick",
+    "|pipe",
+    ">fold",
+    "wiki:Scope",
+    "milestone/*",
+    "4000+n",
+];
+
+#[test]
+fn show_output_reads_back_with_tricky_strings() {
+    let list: Vec<String> = TRICKY.iter().map(|s| format!("{s:?}")).collect();
+    let mut project = format!("docs:\n  always_read: [{}]\ncommands:\n", list.join(", "));
+    for (i, s) in TRICKY.iter().enumerate() {
+        project.push_str(&format!("  {s:?}: {s:?}\n  c{i}: {s:?}\n"));
+    }
+    let r = ok(
+        &Inputs {
+            project: file(PROJECT, &project),
+            ..Inputs::default()
+        },
+        &Presets::default(),
+    );
+    let read = r.config.docs.as_ref().unwrap().always_read.clone().unwrap();
+    assert_eq!(
+        read,
+        TRICKY.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    );
+
+    for (name, printed) in [
+        ("show", yaml(&r.tree, false)),
+        ("show --origin", yaml(&r.tree, true)),
+    ] {
+        let again = resolve(
+            &Inputs {
+                project: file(PROJECT, &printed),
+                ..Inputs::default()
+            },
+            &Presets::default(),
+        )
+        .unwrap_or_else(|e| panic!("{name} output doesn't read back:\n{e}\n{printed}"));
+        assert_eq!(to_json(&again.tree), to_json(&r.tree), "{name}:\n{printed}");
+    }
+
+    // `--resolved` prints the list on one line; its value reads back too.
+    let flat_out = flat(&r.tree, false);
+    let line = flat_out
+        .lines()
+        .find(|l| l.starts_with("docs.always_read: "))
+        .unwrap();
+    let value = line.strip_prefix("docs.always_read: ").unwrap();
+    let reread = ok(
+        &Inputs {
+            project: file(PROJECT, &format!("docs:\n  always_read: {value}\n")),
+            ..Inputs::default()
+        },
+        &Presets::default(),
+    );
+    assert_eq!(
+        reread.config.docs.unwrap().always_read.unwrap(),
+        read,
+        "{line}"
+    );
+}

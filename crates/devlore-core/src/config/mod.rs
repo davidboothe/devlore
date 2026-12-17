@@ -27,6 +27,9 @@
 //! use `--set`, which takes keys exactly
 //! (`--set roles.spec-reviewer.agent=claude`). Values of both are parsed as
 //! YAML, so `true` is a boolean, `[a, b]` a list and an empty value `null`.
+//! A plain word is a string. A value that isn't valid YAML (`[a,`, or a bare
+//! `*`, which YAML reads as an alias) is an error naming the variable or
+//! flag; quote it to set it as a string (`--set 'branches.task_prefix="*"'`).
 
 pub mod diagnostic;
 pub mod json_schema;
@@ -505,11 +508,21 @@ fn apply_override(
             origin: at.clone(),
         }
     } else {
-        // A value that isn't valid YAML on its own (`*`) is taken as a string.
-        tree::parse(&value_source).unwrap_or_else(|_| Node {
-            value: Value::Str(value.to_string()),
-            origin: at.clone(),
-        })
+        match tree::parse(&value_source) {
+            Ok(node) => node,
+            Err(d) => {
+                errors.push(Diagnostic::at(
+                    format!(
+                        "can't read the value of `{}` as YAML: {}",
+                        source.location(),
+                        d.message.trim_start_matches("invalid YAML: ")
+                    ),
+                    &at,
+                    "quote a string that isn't plain YAML, e.g. key='\"*\"'",
+                ));
+                return;
+            }
+        }
     };
     retarget(&mut node, source);
     for key in keys.iter().rev() {

@@ -12,7 +12,7 @@ homepage.workspace = true
 saphyr = "0.4"
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a parsed event must equal the one that was serialized.
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde_json = { workspace = true, features = ["float_roundtrip", "arbitrary_precision"] }
 sha2.workspace = true
 
 [dev-dependencies]

@@ -97,16 +97,10 @@ fn yaml_str(s: &str) -> String {
     let plain = !s.is_empty()
         && s.trim() == s
         && !s.contains(['\n', '#', '"', '\''])
-        && MarkedYamlOwned::load_from_str(&format!("k: {s}"))
-            .ok()
-            .and_then(|docs| docs.into_iter().next())
-            .and_then(|doc| match doc.data {
-                YamlDataOwned::Mapping(map) => map.into_iter().next().map(|(_, v)| v.data),
-                _ => None,
-            })
-            .is_some_and(
-                |v| matches!(v, YamlDataOwned::Value(ScalarOwned::String(ref t)) if t == s),
-            );
+        && reads_back(
+            &format!("k: {s}"),
+            |v| matches!(v, YamlDataOwned::Value(ScalarOwned::String(t)) if t == s),
+        );
     if plain { s.to_string() } else { json_str(s) }
 }
 
@@ -114,9 +108,40 @@ fn is_scalar(node: &Node) -> bool {
     !matches!(node.value, Value::List(_) | Value::Map(_))
 }
 
+/// A scalar inside a flow list: plain only when `[s]` reads back as a list
+/// holding exactly the string `s`; otherwise double-quoted. That quotes
+/// `unit,route`, `a]b`, `x: y`, `true`, `1` and `~`, and leaves `wiki:Scope`
+/// plain.
+fn flow_scalar(node: &Node) -> String {
+    let Value::Str(s) = &node.value else {
+        return yaml_scalar(node);
+    };
+    let plain = yaml_str(s) == *s
+        && reads_back(&format!("k: [{s}]"), |v| match v {
+            YamlDataOwned::Sequence(items) => matches!(
+                items.as_slice(),
+                [item] if matches!(&item.data, YamlDataOwned::Value(ScalarOwned::String(t)) if t == s)
+            ),
+            _ => false,
+        });
+    if plain { s.clone() } else { json_str(s) }
+}
+
+/// Whether `text` (a one-key map) parses and its value passes `check`.
+fn reads_back(text: &str, check: impl Fn(&YamlDataOwned<MarkedYamlOwned>) -> bool) -> bool {
+    MarkedYamlOwned::load_from_str(text)
+        .ok()
+        .and_then(|docs| docs.into_iter().next())
+        .and_then(|doc| match doc.data {
+            YamlDataOwned::Mapping(map) => map.into_iter().next().map(|(_, v)| v.data),
+            _ => None,
+        })
+        .is_some_and(|v| check(&v))
+}
+
 /// A list of scalars in flow style: `[unit, route]`.
 fn flow_list(items: &[Node]) -> String {
-    let items: Vec<String> = items.iter().map(yaml_scalar).collect();
+    let items: Vec<String> = items.iter().map(flow_scalar).collect();
     format!("[{}]", items.join(", "))
 }
 

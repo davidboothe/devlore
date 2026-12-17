@@ -208,3 +208,19 @@ fn schema_marks_scopes_and_allows_null() {
     let validator = validator();
     assert!(validator.is_valid(&serde_json::json!({ "spec": { "types": { "mechanic": null } } })));
 }
+
+#[test]
+fn a_null_file_passes_the_schema_and_the_resolver() {
+    let path = manifest_dir().join("tests/fixtures/config/valid/null.yaml");
+    let json = file_json(&path);
+    assert_eq!(
+        json,
+        Value::Null,
+        "the raw `~` is validated, not a stand-in"
+    );
+    assert!(validator().is_valid(&json));
+    assert!(resolves_as_project(&path));
+    // Only null and maps: other roots still fail.
+    assert!(!validator().is_valid(&serde_json::json!([])));
+    assert!(!validator().is_valid(&serde_json::json!("x")));
+}

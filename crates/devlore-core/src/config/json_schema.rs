@@ -28,7 +28,9 @@ pub fn json_schema() -> Value {
         "description".into(),
         json!("A devlore config file: .devlore/config.yaml, a preset, ~/.config/devlore/config.yaml or .devlore/config.local.yaml."),
     );
-    schema.insert("type".into(), json!("object"));
+    // A file that is just `~` (or empty) sets nothing; the resolver accepts
+    // it, so the schema does too.
+    schema.insert("type".into(), json!(["object", "null"]));
     schema.insert("additionalProperties".into(), json!(false));
     schema.insert("properties".into(), properties(&fields));
     Value::Object(schema)

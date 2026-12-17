@@ -175,6 +175,9 @@ fn json_value() -> impl Strategy<Value = Value> {
         any::<String>().prop_map(Value::from),
         "[-> <!]{0,8}".prop_map(Value::from),
         "(-->|--!>|[-!> a]){0,6}".prop_map(Value::from),
+        // Numbers beyond i64/u64/f64 precision, kept digit for digit.
+        "-?[1-9][0-9]{19,40}(\\.[0-9]{1,30})?"
+            .prop_map(|n| serde_json::from_str::<Value>(&n).unwrap()),
     ];
     leaf.prop_recursive(3, 24, 4, |inner| {
         prop_oneof![
@@ -249,4 +252,24 @@ fn kind_names_match_the_documented_list() {
     );
     // The old name is no longer a kind.
     assert_eq!(EventKind::from_name("approval"), None);
+}
+
+#[test]
+fn big_unknown_numbers_survive_exactly() {
+    let comment = "<!-- devlore:v1 {\"id\":\"ev_1\",\"kind\":\"qa\",\
+                   \"future_counter\":18446744073709551617,\
+                   \"tiny\":-123456789012345678901234567890,\
+                   \"precise\":0.1000000000000000000000000000001} -->\nbody";
+    let Parsed::Event(event) = parse(comment) else {
+        panic!("not an event");
+    };
+    let marker = event.marker();
+    for digits in [
+        "\"future_counter\":18446744073709551617",
+        "\"tiny\":-123456789012345678901234567890",
+        "\"precise\":0.1000000000000000000000000000001",
+    ] {
+        assert!(marker.contains(digits), "{marker}");
+    }
+    assert_eq!(parse(&event.to_comment()), Parsed::Event(event));
 }

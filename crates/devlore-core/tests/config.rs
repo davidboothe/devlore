@@ -343,7 +343,6 @@ fn shared_key_in_env_is_an_error() {
     );
 }
 
-// [#8-AC9]
 #[test]
 fn shared_key_inside_a_personal_key_is_an_error() {
     // `roles` is personal, but a role's `extension` is shared (ADR 0019).
@@ -364,7 +363,6 @@ fn shared_key_inside_a_personal_key_is_an_error() {
     );
 }
 
-// [#8-AC9]
 #[test]
 fn shared_keys_are_allowed_in_presets_and_project() {
     let presets = Presets::default().with(".devlore/presets/studio.yaml", STUDIO_PRESET);

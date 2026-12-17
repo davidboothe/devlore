@@ -210,6 +210,10 @@ proptest! {
     // [#8-AC4]
     #[test]
     fn serialize_then_parse_gives_back_the_event(event in event()) {
+        let marker = event.marker();
+        prop_assert!(!marker.contains("--!>"), "marker leaks `--!>`: {}", marker);
+        prop_assert_eq!(marker.matches("-->").count(), 1, "marker: {}", marker);
+        prop_assert!(marker.ends_with("-->"), "marker: {}", marker);
         prop_assert_eq!(parse(&event.to_comment()), Parsed::Event(event));
     }
 }

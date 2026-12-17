@@ -6,13 +6,11 @@ use sha2::{Digest, Sha256};
 
 /// Whether normalized, non-empty text ends with one `\n`.
 ///
-/// **Pending a decision (issue #8, "Needs decision: the final newline").**
-/// spec.md doesn't say. The recommendation is to match `dl-spec`'s bash
-/// implementation byte for byte, so specs migrated from content-planner hash
-/// the same, and to pin that with a fixture produced by the script. Until the
-/// fixture exists this defaults to `true`. Flipping it is a one-line change:
-/// the normalizer reads only this constant, and the normalizer's tests derive
-/// their expected values from it.
+/// **Decided in issue #8:** `true`. The normalized text ends with exactly one
+/// `\n`, as shell pipelines produce and as POSIX text files do. `dl-spec`'s
+/// script could not be reached to compare against, so the repo owner chose
+/// this. The normalizer reads only this constant, and the normalizer's tests
+/// derive their expected values from it.
 pub const FINAL_NEWLINE: bool = true;
 
 /// Characters stripped from the end of each line: POSIX `[[:space:]]` in the

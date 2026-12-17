@@ -32,11 +32,12 @@ fn bodies_in_the_same_group_hash_the_same_and_groups_differ() {
 
 // [#8-AC6]
 #[test]
-#[ignore = "pending dl-spec fixture: final-newline decision"]
+#[ignore = "no dl-spec output available to pin a fixture"]
 fn dl_spec_fixture_hashes_to_the_scripts_value() {
-    // TODO(#8): run `dl-spec`'s bash hash script on a real spec body, commit
-    // that body as `tests/fixtures/hash/dl-spec-body.md` and the printed hash
-    // below, set `hash::FINAL_NEWLINE` to match, then remove the `#[ignore]`.
+    // TODO(#8): when `dl-spec`'s bash hash script can be run, hash a real spec
+    // body with it, commit that body as `tests/fixtures/hash/dl-spec-body.md`
+    // and the printed hash below, then remove the `#[ignore]`. If they differ,
+    // revisit `hash::FINAL_NEWLINE`.
     const FIXTURE_BODY: &str = "";
     const DL_SPEC_HASH: &str = "";
     assert!(

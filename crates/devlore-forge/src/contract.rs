@@ -8,7 +8,7 @@
 //! that builds a fixture and calls the matching function here, e.g.
 //!
 //! ```text
-//! // [#9-AC1]
+//! // [#<issue>-AC<n>] tag goes here
 //! #[test]
 //! fn gitea_ac1_issue_round_trip() {
 //!     let Some(fx) = GiteaFixture::live() else { return }; // skips unless DEVLORE_LIVE_GITEA=1

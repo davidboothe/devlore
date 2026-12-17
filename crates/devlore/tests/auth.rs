@@ -6,6 +6,13 @@
 //! `DEVLORE_TOKEN_<IDENTITY>` or stdin, and `DEVLORE_TEST_KEYCHAIN_DIR`
 //! points the keychain at a directory in the scene, so no test touches the
 //! real OS keychain.
+//!
+//! That hook exists only in debug builds (so a release binary never stores
+//! tokens in plain files), so these tests are compiled only with debug
+//! assertions: under `cargo test --release` they would otherwise reach the
+//! real OS keychain.
+
+#![cfg(debug_assertions)]
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};

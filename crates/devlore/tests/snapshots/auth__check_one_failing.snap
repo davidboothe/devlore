@@ -1,0 +1,10 @@
+---
+source: crates/devlore/tests/auth.rs
+expression: "scene.session(\"devlore auth check\", &out)"
+---
+$ devlore auth check
+IDENTITY  ACCOUNT  SOURCE                      STATUS
+agent     agent    env DEVLORE_TOKEN_AGENT     ok
+reviewer  -        env DEVLORE_TOKEN_REVIEWER  401 Unauthorized: token rejected
+$ echo $?
+1

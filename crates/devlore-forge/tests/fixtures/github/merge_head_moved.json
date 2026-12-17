@@ -1,0 +1,54 @@
+[
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/pulls/5",
+    "status": 200,
+    "headers": {"etag": "\"pull-5-v1\""},
+    "body": {
+      "number": 5, "title": "Feature", "body": "PR body", "state": "open",
+      "merged": false, "merged_at": null, "mergeable": true,
+      "head": {"ref": "feature", "sha": "abc0000000000000000000000000000000000000"},
+      "base": {"ref": "main", "sha": "0000000000000000000000000000000000000001"},
+      "user": {"login": "devlore-bot"}
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/pulls/5",
+    "status": 304,
+    "headers": {"etag": "\"pull-5-v1\""}
+  },
+  {
+    "method": "PUT",
+    "path": "/repos/octo/devlore-scratch/pulls/5/merge",
+    "status": 409,
+    "body": {"message": "Head branch was modified. Review and try the merge again.",
+             "documentation_url": "https://docs.github.com/rest/pulls/pulls#merge-a-pull-request"}
+  },
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/pulls/5",
+    "status": 200,
+    "headers": {"etag": "\"pull-5-v2\""},
+    "body": {
+      "number": 5, "title": "Feature", "body": "PR body", "state": "open",
+      "merged": false, "merged_at": null, "mergeable": true,
+      "head": {"ref": "feature", "sha": "fed0000000000000000000000000000000000000"},
+      "base": {"ref": "main", "sha": "0000000000000000000000000000000000000001"},
+      "user": {"login": "devlore-bot"}
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/pulls/5",
+    "status": 304,
+    "headers": {"etag": "\"pull-5-v2\""}
+  },
+  {
+    "method": "PUT",
+    "path": "/repos/octo/devlore-scratch/pulls/5/merge",
+    "status": 200,
+    "body": {"sha": "merge00000000000000000000000000000000000", "merged": true,
+             "message": "Pull Request successfully merged"}
+  }
+]

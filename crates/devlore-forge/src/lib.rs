@@ -15,6 +15,7 @@
 
 pub mod auth;
 pub mod comment;
+pub mod connect;
 pub mod error;
 pub mod forge;
 pub mod gitea;

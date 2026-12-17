@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod auth_cmd;
 mod config_cmd;
 mod content;
 
@@ -34,6 +35,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Store and check forge tokens
+    Auth(AuthArgs),
     /// Show, query and check the resolved config
     Config(ConfigArgs),
     /// Show bundled skills
@@ -51,6 +54,26 @@ struct ConfigArgs {
     /// (repeatable; wins over the environment and every file)
     #[arg(long = "set", value_name = "KEY=VALUE", global = true)]
     set: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct AuthArgs {
+    #[command(subcommand)]
+    command: AuthCommand,
+    /// Log each forge request to stderr (tokens are never shown)
+    #[arg(long, short, global = true)]
+    verbose: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum AuthCommand {
+    /// Check a token with the forge and store it in the OS keychain
+    Set {
+        /// The identity, e.g. `reviewer`
+        identity: String,
+    },
+    /// Check every configured identity's token with the forge
+    Check,
 }
 
 #[derive(Debug, Subcommand)]
@@ -87,6 +110,7 @@ enum SkillCommand {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
+        Command::Auth(args) => auth(args),
         Command::Config(args) => config(args),
         Command::Skill {
             command: SkillCommand::Show { name },
@@ -102,6 +126,18 @@ fn main() -> ExitCode {
             eprintln!("{text}");
             ExitCode::FAILURE
         }
+        Err(Failure::Silent) => ExitCode::FAILURE,
+    }
+}
+
+fn auth(args: AuthArgs) -> Result<(), Failure> {
+    match args.command {
+        AuthCommand::Set { identity } => auth_cmd::set(Vec::new(), &identity, args.verbose),
+        AuthCommand::Check => match auth_cmd::check(Vec::new(), args.verbose)? {
+            true => Ok(()),
+            // The table already says what failed.
+            false => Err(Failure::Silent),
+        },
     }
 }
 

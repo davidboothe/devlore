@@ -1,0 +1,46 @@
+[
+  {
+    "method": "POST",
+    "path": "/repos/octo/devlore-scratch/pulls/5/reviews",
+    "status": 200,
+    "body": {
+      "id": 80,
+      "user": {"login": "devlore-bot"},
+      "body": "The review body as GitHub stored it.",
+      "state": "COMMENTED",
+      "commit_id": "abc0000000000000000000000000000000000000"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/pulls/5/reviews/80/comments?per_page=100",
+    "status": 200,
+    "body": [
+      {"id": 801, "pull_request_review_id": 80, "user": {"login": "devlore-bot"},
+       "path": "src/lib.rs", "line": 1, "original_line": 1, "side": "RIGHT", "body": "R1.1 first line"},
+      {"id": 802, "pull_request_review_id": 80, "user": {"login": "devlore-bot"},
+       "path": "src/lib.rs", "line": 2, "original_line": 2, "side": "RIGHT", "body": "R1.2 second line"}
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/pulls/5/reviews?per_page=100",
+    "status": 200,
+    "body": [
+      {"id": 79, "user": {"login": "someone"}, "body": "", "state": "PENDING", "commit_id": null},
+      {"id": 80, "user": {"login": "devlore-bot"}, "body": "The review body as GitHub stored it.", "state": "COMMENTED",
+       "commit_id": "abc0000000000000000000000000000000000000"}
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/pulls/5/comments?per_page=100",
+    "status": 200,
+    "body": [
+      {"id": 801, "pull_request_review_id": 80, "user": {"login": "devlore-bot"},
+       "path": "src/lib.rs", "line": 1, "original_line": 1, "side": "RIGHT", "body": "R1.1 first line"},
+      {"id": 802, "pull_request_review_id": 80, "user": {"login": "devlore-bot"},
+       "path": "src/lib.rs", "line": null, "original_line": 2, "side": "RIGHT", "body": "R1.2 second line"}
+    ]
+  }
+]

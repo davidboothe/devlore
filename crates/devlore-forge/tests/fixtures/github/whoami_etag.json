@@ -1,0 +1,9 @@
+[
+  {
+    "method": "GET",
+    "path": "/user",
+    "status": 200,
+    "headers": {"etag": "\"a1b2c3d4e5f6\""},
+    "body": {"login": "devlore-bot", "id": 9001, "type": "User"}
+  }
+]

@@ -13,12 +13,56 @@ pub const SHARED_HINT: &str = "shared keys are team policy: set them in .devlore
 pub fn validate_layer(root: &Node, shape: &Shape, out: &mut Vec<Diagnostic>) {
     match &root.value {
         Value::Null => {}
-        Value::Map(_) => check(root, shape, "", Scope::Shared, out),
+        Value::Map(_) => {
+            check(root, shape, "", Scope::Shared, out);
+            check_identity_names(root, out);
+        }
         other => out.push(Diagnostic::at(
             format!("a config file must be a map, found {}", other.type_name()),
             &root.origin,
             "expected `key: value` lines",
         )),
+    }
+}
+
+/// The name the human goes by (`DEVLORE_TOKEN_HUMAN`, the default keychain
+/// entry `devlore-<owner>-human`, `devlore auth set human`).
+const HUMAN: &str = "human";
+
+/// Whether an identity called `name` would get the human's token sources:
+/// its token variable, `DEVLORE_TOKEN_<NAME>` (uppercased, anything but
+/// ASCII letters and digits as `_`), is `DEVLORE_TOKEN_HUMAN`. That covers
+/// `human`, `Human` and `HUMAN`; `hu-man` (`HU_MAN`) is fine. Agents never
+/// use the human's token (ADR 0006).
+pub fn collides_with_human(name: &str) -> bool {
+    name.len() == HUMAN.len()
+        && name
+            .chars()
+            .zip(HUMAN.chars())
+            .all(|(c, h)| c.is_ascii_alphanumeric() && c.to_ascii_lowercase() == h)
+}
+
+/// Rejects identities that would share the human's token sources.
+fn check_identity_names(root: &Node, out: &mut Vec<Diagnostic>) {
+    let Some(Node {
+        value: Value::Map(entries),
+        ..
+    }) = root.get("identities")
+    else {
+        return;
+    };
+    for entry in entries {
+        if matches!(entry.node.value, Value::Null) || !collides_with_human(&entry.key) {
+            continue;
+        }
+        out.push(Diagnostic::at(
+            format!(
+                "`identities.{}`: the name is reserved for the human (the personal `{HUMAN}` key)",
+                entry.key
+            ),
+            &entry.key_origin,
+            "an identity can't share the human's token sources (DEVLORE_TOKEN_HUMAN); rename it",
+        ));
     }
 }
 

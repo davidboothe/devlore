@@ -36,8 +36,9 @@ use crate::http::Token;
 
 /// The name the human goes by in `DEVLORE_TOKEN_HUMAN`, the default
 /// keychain entry, `devlore auth set human` and `auth check`'s IDENTITY
-/// column. No identity may use it, so an agent handle can never share the
-/// human's token sources.
+/// column. No identity may use it, or any name with the same token variable
+/// (`Human`, `HUMAN`), so an agent handle can never share the human's token
+/// sources.
 pub const HUMAN: &str = "human";
 
 /// Whose token is looked up.
@@ -158,14 +159,18 @@ pub struct TokenRequest {
 
 impl TokenRequest {
     /// The request for identity `identity` under `config`'s forge and
-    /// `auth` keys. Fails when `forge.kind` is not set, or when the
-    /// identity is called `human`: that name's token sources are the
-    /// human's.
+    /// `auth` keys. Fails when `forge.kind` is not set, or when the identity
+    /// would share any of the human's token sources (ADR 0006: agents never
+    /// use the human's token): a name whose token variable is
+    /// `DEVLORE_TOKEN_HUMAN` (`human`, `Human`, `HUMAN`), or a configured
+    /// variable, keychain entry or token file that is the human's.
     pub fn from_config(config: &Config, identity: &str) -> Result<Self, String> {
-        if identity == HUMAN {
+        if env_var(identity) == env_var(HUMAN) {
             return Err(format!(
-                "`identities.{HUMAN}`: the name `{HUMAN}` is reserved for the human \
-                 (the personal `{HUMAN}` key) and can't be an identity; rename the identity"
+                "`identities.{identity}`: the name is reserved for the human \
+                 (the personal `{HUMAN}` key): its token variable would be {}; \
+                 rename the identity",
+                env_var(HUMAN)
             ));
         }
         let (forge, repo) = forge_of(config)?;
@@ -178,12 +183,61 @@ impl TokenRequest {
             })
             .cloned()
             .unwrap_or_default();
-        Ok(TokenRequest {
+        let request = TokenRequest {
             who: Principal::Identity(identity.to_string()),
             forge,
-            repo,
+            repo: repo.clone(),
             auth,
-        })
+        };
+        // The human's sources, configured or not: an unconfigured human
+        // still has DEVLORE_TOKEN_HUMAN and the default keychain entry.
+        let human = TokenRequest::human_from_config(config)?.unwrap_or(TokenRequest {
+            who: Principal::Human,
+            forge,
+            repo,
+            auth: AuthSource::default(),
+        });
+        if let Some(shared) = request.shared_source_with(&human) {
+            return Err(format!(
+                "{} would read the human's token from {shared}; agents never use \
+                 the human's token (ADR 0006): give the identity its own source",
+                request.who
+            ));
+        }
+        Ok(request)
+    }
+
+    /// The environment variables looked at, in order.
+    fn env_vars(&self) -> Vec<String> {
+        let mut vars = vec![self.env_var()];
+        if let Some(var) = self.auth.env.as_ref().filter(|v| !v.is_empty())
+            && !vars.contains(var)
+        {
+            vars.push(var.clone());
+        }
+        vars
+    }
+
+    /// A token source this request and `other` would both read, named as
+    /// `auth check` names it; `None` when they share none. Keychain entries
+    /// are compared ignoring ASCII case, and token files after `~/`
+    /// expansion.
+    fn shared_source_with(&self, other: &TokenRequest) -> Option<String> {
+        let theirs = other.env_vars();
+        if let Some(var) = self.env_vars().into_iter().find(|v| theirs.contains(v)) {
+            return Some(format!("env {var}"));
+        }
+        let entry = self.keychain_entry();
+        if entry.eq_ignore_ascii_case(&other.keychain_entry()) {
+            return Some(format!("keychain {entry}"));
+        }
+        let file = |r: &TokenRequest| r.auth.file.clone().filter(|p| !p.is_empty());
+        if let (Some(mine), Some(theirs)) = (file(self), file(other))
+            && (mine == theirs || expand_home(&mine) == expand_home(&theirs))
+        {
+            return Some(format!("token file {mine}"));
+        }
+        None
     }
 
     /// The request for the human, from the personal `human` key. `Ok(None)`
@@ -249,9 +303,10 @@ fn forge_of(config: &Config) -> Result<(ForgeKind, String), String> {
     Ok((kind, repo))
 }
 
-/// `DEVLORE_TOKEN_<IDENTITY>` for `identity`.
-pub fn env_var(identity: &str) -> String {
-    let name: String = identity
+/// `DEVLORE_TOKEN_<NAME>` for `name`: uppercased, anything but ASCII
+/// letters and digits as `_`.
+pub fn env_var(name: &str) -> String {
+    let suffix: String = name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
@@ -261,7 +316,7 @@ pub fn env_var(identity: &str) -> String {
             }
         })
         .collect();
-    format!("DEVLORE_TOKEN_{name}")
+    format!("DEVLORE_TOKEN_{suffix}")
 }
 
 /// Reads token sources. Each returns `None` (or `Ok(None)`) when the source
@@ -289,13 +344,7 @@ pub fn lookup(
         (!token.is_empty()).then_some(FoundToken { token, source })
     };
 
-    let mut vars = vec![request.env_var()];
-    if let Some(var) = request.auth.env.as_ref().filter(|v| !v.is_empty())
-        && !vars.contains(var)
-    {
-        vars.push(var.clone());
-    }
-    for var in vars {
+    for var in request.env_vars() {
         if let Some(hit) = sources.env(&var).and_then(|v| {
             found(
                 v,
@@ -754,10 +803,138 @@ mod tests {
         assert!(err.contains("reserved for the human"), "{err}");
     }
 
+    // [#9-AC12]
+    #[test]
+    fn identities_named_like_the_human_are_refused() {
+        let config = config(ForgeKind::Github);
+        // Every name whose token variable is DEVLORE_TOKEN_HUMAN.
+        for name in ["human", "Human", "HUMAN", "hUMAN"] {
+            assert_eq!(env_var(name), env_var(HUMAN), "{name}");
+            let err = TokenRequest::from_config(&config, name).unwrap_err();
+            assert!(err.contains("reserved for the human"), "{name}: {err}");
+            assert!(err.contains("DEVLORE_TOKEN_HUMAN"), "{name}: {err}");
+        }
+        // Lookalikes with their own variable and keychain entry are fine.
+        for (name, var) in [
+            ("hu-man", "DEVLORE_TOKEN_HU_MAN"),
+            ("hu_man", "DEVLORE_TOKEN_HU_MAN"),
+            ("humans", "DEVLORE_TOKEN_HUMANS"),
+        ] {
+            let req = TokenRequest::from_config(&config, name).unwrap();
+            assert_eq!(req.env_var(), var);
+            assert_ne!(req.keychain_entry(), "devlore-fynix-human");
+        }
+    }
+
+    // [#9-AC12]
+    #[test]
+    fn identities_configured_with_the_humans_sources_are_refused() {
+        let with_auth = |config: &Config, source: AuthSource| {
+            let mut config = config.clone();
+            let mut auth = BTreeMap::new();
+            auth.insert("github/reviewer".to_string(), source);
+            config.auth = Some(auth);
+            TokenRequest::from_config(&config, "reviewer")
+        };
+        let unconfigured = config(ForgeKind::Github);
+        let refused = |result: Result<TokenRequest, String>, source: &str| {
+            let err = result.unwrap_err();
+            assert!(
+                err.contains(&format!("would read the human's token from {source}")),
+                "{source}: {err}"
+            );
+        };
+
+        // The human's defaults, even with no `human` key.
+        refused(
+            with_auth(
+                &unconfigured,
+                AuthSource {
+                    env: Some("DEVLORE_TOKEN_HUMAN".into()),
+                    ..AuthSource::default()
+                },
+            ),
+            "env DEVLORE_TOKEN_HUMAN",
+        );
+        for entry in ["devlore-fynix-human", "devlore-Fynix-Human"] {
+            refused(
+                with_auth(
+                    &unconfigured,
+                    AuthSource {
+                        keychain: Some(entry.into()),
+                        ..AuthSource::default()
+                    },
+                ),
+                &format!("keychain {entry}"),
+            );
+        }
+
+        // The human's configured sources.
+        let mut configured = config(ForgeKind::Github);
+        configured.human = Some(devlore_core::config::model::Human {
+            user: Some("david".into()),
+            env: Some("MY_GH_TOKEN".into()),
+            keychain: Some("david-gh".into()),
+            file: Some("~/.david.token".into()),
+        });
+        refused(
+            with_auth(
+                &configured,
+                AuthSource {
+                    env: Some("MY_GH_TOKEN".into()),
+                    ..AuthSource::default()
+                },
+            ),
+            "env MY_GH_TOKEN",
+        );
+        refused(
+            with_auth(
+                &configured,
+                AuthSource {
+                    keychain: Some("david-gh".into()),
+                    ..AuthSource::default()
+                },
+            ),
+            "keychain david-gh",
+        );
+        refused(
+            with_auth(
+                &configured,
+                AuthSource {
+                    file: Some("~/.david.token".into()),
+                    ..AuthSource::default()
+                },
+            ),
+            "token file ~/.david.token",
+        );
+        // The human pointing `human.env` at an identity's own variable would
+        // hand that identity the human's token too.
+        let mut taken = configured.clone();
+        taken.human.as_mut().unwrap().env = Some("DEVLORE_TOKEN_REVIEWER".into());
+        refused(
+            with_auth(&taken, AuthSource::default()),
+            "env DEVLORE_TOKEN_REVIEWER",
+        );
+
+        // Sources of its own are fine.
+        let own = with_auth(
+            &configured,
+            AuthSource {
+                env: Some("REVIEWER_TOKEN".into()),
+                keychain: Some("devlore-fynix-reviewer".into()),
+                file: Some("~/.reviewer.token".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(own.who, identity("reviewer"));
+    }
+
     #[test]
     fn env_var_names() {
         assert_eq!(env_var("reviewer"), "DEVLORE_TOKEN_REVIEWER");
         assert_eq!(env_var("spec-reviewer"), "DEVLORE_TOKEN_SPEC_REVIEWER");
         assert_eq!(env_var(HUMAN), "DEVLORE_TOKEN_HUMAN");
+        assert_eq!(env_var("Human"), "DEVLORE_TOKEN_HUMAN");
+        assert_eq!(env_var("hu-man"), "DEVLORE_TOKEN_HU_MAN");
     }
 }

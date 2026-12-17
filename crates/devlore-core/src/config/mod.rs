@@ -46,6 +46,7 @@ use std::sync::Arc;
 pub use diagnostic::{ConfigError, Diagnostic};
 pub use model::Config;
 pub use tree::{Entry, Layer, Node, Origin, Source, SourceKind, Value};
+pub use validate::collides_with_human;
 
 use schema::{Describe, Field, Scope, Shape};
 

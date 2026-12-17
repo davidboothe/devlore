@@ -97,7 +97,7 @@ identities:
 
 ### The human
 
-The human is **not an identity**. Identities are the accounts agents act as; the human is the person whose approvals and decisions agents can't fake, so nothing about the human lives under `identities.*`, and no identity name gets special treatment. Each developer names their own account with the personal `human` key, in their user file:
+The human is **not an identity**. Identities are the accounts agents act as; the human is the person whose approvals and decisions agents can't fake, so nothing about the human lives under `identities.*`, and no identity gets the human's token sources. Each developer names their own account with the personal `human` key, in their user file:
 
 ```yaml
 # ~/.config/devlore/config.yaml (personal)
@@ -108,7 +108,7 @@ human:
 
 - **Token lookup** for the human: `DEVLORE_TOKEN_HUMAN`, then `human.env`, then the keychain (`human.keychain`, default `devlore-<owner>-human`), then `human.file`, then, on GitHub only, `gh auth token --hostname github.com`. Identities never fall back to `gh`, and agents never use the human's token.
 - **`auth check`** prints a `human` row after the identity rows, and flags a token that signs in as someone other than `human.user`. `devlore auth set human` checks and stores the human's token.
-- **The name `human` is reserved:** an identity called `human` would share the human's token sources, so it's an error.
+- **The name `human` is reserved:** an identity whose token variable would be `DEVLORE_TOKEN_HUMAN` would share the human's token sources, so it's a config error. The rule ignores case and maps anything but letters and digits to `_`, as the variable does: `human`, `Human` and `HUMAN` are refused; `hu-man` (`DEVLORE_TOKEN_HU_MAN`) is fine. An identity whose `auth.<id>.env`, `auth.<id>.keychain` or `auth.<id>.file` is one of the human's sources (`DEVLORE_TOKEN_HUMAN`, `human.env`, the human's keychain entry, `human.file`) is refused too.
 
 The human's login isn't what the trust rules below check: a human event is one from any non-identity account.
 

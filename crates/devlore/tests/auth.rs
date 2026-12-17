@@ -476,27 +476,34 @@ fn set_human_without_the_human_key_says_how_to_add_it() {
     assert_eq!(scene.stored(), Vec::new());
 }
 
+// [#9-AC12]
 #[test]
 fn an_identity_cant_be_called_human() {
-    let scene = Scene::new();
-    fs::write(
-        scene.project().join(".devlore/config.yaml"),
-        format!(
-            "version: 1\nforge:\n  kind: gitea\n  url: {}\n  repo: Fynix/content-planner\n\
-             identities:\n  agent: {{ user: agent }}\n  human: {{ user: david }}\n",
-            scene.stub.url
-        ),
-    )
-    .unwrap();
-    let out = scene.check(&[]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        stderr(&out).contains("the name `human` is reserved for the human"),
-        "{}",
-        stderr(&out)
-    );
-    // No token went anywhere.
-    assert!(scene.stub.seen.lock().unwrap().is_empty());
+    // Any name whose token variable is DEVLORE_TOKEN_HUMAN: config refuses
+    // it, pointing at the line, before any token is looked up.
+    for name in ["human", "Human", "HUMAN"] {
+        let scene = Scene::new();
+        fs::write(
+            scene.project().join(".devlore/config.yaml"),
+            format!(
+                "version: 1\nforge:\n  kind: gitea\n  url: {}\n  repo: Fynix/content-planner\n\
+                 identities:\n  agent: {{ user: agent }}\n  {name}: {{ user: david }}\n",
+                scene.stub.url
+            ),
+        )
+        .unwrap();
+        let out = scene.check(&[]);
+        assert_eq!(out.status.code(), Some(1));
+        let err = stderr(&out);
+        assert!(
+            err.contains(&format!(
+                "`identities.{name}`: the name is reserved for the human"
+            )) && err.contains(".devlore/config.yaml:8:3"),
+            "{err}"
+        );
+        // No token went anywhere.
+        assert!(scene.stub.seen.lock().unwrap().is_empty());
+    }
 }
 
 #[test]

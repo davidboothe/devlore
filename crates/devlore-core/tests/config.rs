@@ -1249,3 +1249,51 @@ fn show_output_reads_back_with_tricky_strings() {
         "{line}"
     );
 }
+
+// [#9-AC12]
+#[test]
+fn an_identity_named_like_the_human_is_an_error() {
+    // `Human` would read DEVLORE_TOKEN_HUMAN: the human's token (ADR 0006).
+    let inputs = Inputs {
+        project: file(
+            PROJECT,
+            "identities:\n  reviewer:\n    user: rev-bot\n  Human:\n    user: bot\n",
+        ),
+        ..Inputs::default()
+    };
+    assert_eq!(
+        err(&inputs, &Presets::default()),
+        "error: `identities.Human`: the name is reserved for the human (the personal `human` key)
+  --> .devlore/config.yaml:4:3
+   |
+ 4 |   Human:
+   |   ^^^^^ an identity can't share the human's token sources (DEVLORE_TOKEN_HUMAN); rename it"
+    );
+    for name in ["human", "HUMAN", "hUmAn"] {
+        let inputs = Inputs {
+            user: file(USER, &format!("identities:\n  {name}:\n    user: bot\n")),
+            ..Inputs::default()
+        };
+        // `identities` is shared, so the user layer fails on scope too; the
+        // reserved name is reported all the same.
+        let msg = err(&inputs, &Presets::default());
+        assert!(
+            msg.contains(&format!("`identities.{name}`: the name is reserved")),
+            "{name}: {msg}"
+        );
+        let inputs = Inputs {
+            flags: vec![format!("identities.{name}.user=bot")],
+            ..Inputs::default()
+        };
+        let msg = err(&inputs, &Presets::default());
+        assert!(msg.contains("reserved for the human"), "{name}: {msg}");
+    }
+    // Names that only look alike map to other variables and are fine.
+    for name in ["hu-man", "hu_man", "humans", "human2"] {
+        let inputs = Inputs {
+            project: file(PROJECT, &format!("identities:\n  {name}:\n    user: bot\n")),
+            ..Inputs::default()
+        };
+        ok(&inputs, &Presets::default());
+    }
+}

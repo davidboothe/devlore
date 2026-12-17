@@ -572,6 +572,98 @@ fn task_list_parsing_and_appending() {
     );
 }
 
+// [#9-AC7]
+#[test]
+fn task_list_lines_in_fenced_code_blocks_are_not_children() {
+    let body = "- [ ] #1\n```md\n- [ ] #2\n```\n~~~~\n- [ ] #3\n~~~\n- [ ] #4\n~~~~\n- [ ] #5";
+    // `~~~` does not close a `~~~~` fence.
+    assert_eq!(task_list_children(body), [1, 5]);
+    // A child listed only inside a code block is appended for real.
+    assert_eq!(
+        append_task_list_child("```\n- [ ] #2\n```", 2),
+        "```\n- [ ] #2\n```\n\n- [ ] #2"
+    );
+    // A code block left open at the end is closed first.
+    let open = append_task_list_child("Notes\n```\n- [ ] #2", 3);
+    assert_eq!(open, "Notes\n```\n- [ ] #2\n```\n\n- [ ] #3");
+    assert_eq!(task_list_children(&open), [3]);
+    // Not fences: a backtick run with a backtick after it (inline code),
+    // and a line indented 4 spaces (an indented code line).
+    assert_eq!(
+        task_list_children("```a``` text\n- [ ] #6\n    ```\n- [ ] #7"),
+        [6, 7]
+    );
+    // A tilde fence's info string may hold a backtick.
+    assert_eq!(task_list_children("~~~ a`b\n- [ ] #8\n~~~\n- [ ] #9"), [9]);
+}
+
+// [#9-AC7]
+#[test]
+fn add_child_does_not_count_a_child_listed_in_a_code_block() {
+    let mut parent = issue(12, "Example:\n```\n- [ ] #13\n```");
+    parent["content_version"] = json!(1);
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/issues/12",
+            Reply::json(200, parent),
+        )
+        .expect(
+            Method::Patch,
+            "/api/v1/repos/o/r/issues/12",
+            Reply::json(201, issue(12, "")),
+        );
+    forge(&script).add_child(12, 13).unwrap();
+    assert_eq!(
+        sent_json(&script, 1)["body"],
+        json!("Example:\n```\n- [ ] #13\n```\n\n- [ ] #13")
+    );
+    script.assert_done();
+}
+
+// [#9-AC7]
+#[test]
+fn add_child_after_the_last_conflict_reads_the_parent_once_more() {
+    let conflict = || Reply::json(409, json!({ "message": "the issue is already changed" }));
+    for (last_body, added) in [("- [ ] #13", true), ("- [ ] #14", false)] {
+        let script = Arc::new(ScriptedTransport::new());
+        for _ in 0..BODY_EDIT_ATTEMPTS {
+            script
+                .expect(
+                    Method::Get,
+                    "/api/v1/repos/o/r/issues/12",
+                    Reply::json(200, versioned(12, "")),
+                )
+                .expect(Method::Patch, "/api/v1/repos/o/r/issues/12", conflict());
+        }
+        script.expect(
+            Method::Get,
+            "/api/v1/repos/o/r/issues/12",
+            Reply::json(200, versioned(12, last_body)),
+        );
+        let result = forge(&script).add_child(12, 13);
+        if added {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(ForgeError::Rejected { status: 409, .. })),
+                "{result:?}"
+            );
+        }
+        let patches = script
+            .requests()
+            .iter()
+            .filter(|r| r.method == Method::Patch)
+            .count();
+        assert_eq!(
+            patches, BODY_EDIT_ATTEMPTS as usize,
+            "no PATCH after the re-read"
+        );
+        script.assert_done();
+    }
+}
+
 #[test]
 fn labels_ensure_creates_updates_and_then_changes_nothing() {
     let script = Arc::new(ScriptedTransport::new());
@@ -910,125 +1002,6 @@ fn review_submit_sends_native_state_and_new_positions() {
     );
     script.assert_done();
 }
-
-// [#9-AC3] [#9-AC10]
-#[test]
-fn review_reply_after_lost_response_returns_the_stored_reply() {
-    let reply = event_comment();
-    let rendered = reply.render();
-    let script = Arc::new(ScriptedTransport::new());
-    script
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
-            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3",
-            Reply::json(200, pr(3, SHA, true)),
-        )
-        // Gitea stores the reply review, but the response is lost.
-        // The event id is looked up before posting: not there.
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
-            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
-        )
-        .expect(
-            Method::Post,
-            "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::timeout(),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::json(
-                200,
-                json!([
-                    review_json(1, "COMMENT", "note", 1),
-                    review_json(2, "COMMENT", "", 1),
-                ]),
-            ),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
-            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews/2/comments",
-            Reply::json(200, json!([review_comment_json(9, 4, &rendered)])),
-        );
-    let got = forge(&script).review_reply(3, 8, &reply).unwrap();
-    assert_eq!(got.id, 9);
-    assert_eq!(got.body, rendered);
-    script.assert_done();
-    let posts = script
-        .requests()
-        .iter()
-        .filter(|r| r.method == Method::Post)
-        .count();
-    assert_eq!(posts, 1, "the reply is not posted twice");
-}
-
-#[test]
-fn review_reply_keeps_the_side_of_the_original_comment() {
-    for (position, original_position, field, line) in
-        [(0, 20, "old_position", 20), (7, 0, "new_position", 7)]
-    {
-        let reply = NewComment::plain("agreed");
-        let mut original = review_comment_json(8, position, "x");
-        original["original_position"] = json!(original_position);
-        let script = Arc::new(ScriptedTransport::new());
-        script
-            .expect(
-                Method::Get,
-                "/api/v1/repos/o/r/pulls/3/reviews",
-                Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
-            )
-            .expect(
-                Method::Get,
-                "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
-                Reply::json(200, json!([original])),
-            )
-            .expect(
-                Method::Get,
-                "/api/v1/repos/o/r/pulls/3",
-                Reply::json(200, pr(3, SHA, true)),
-            )
-            .expect(
-                Method::Post,
-                "/api/v1/repos/o/r/pulls/3/reviews",
-                Reply::json(200, review_json(2, "COMMENT", "", 1)),
-            )
-            .expect(
-                Method::Get,
-                "/api/v1/repos/o/r/pulls/3/reviews/2/comments",
-                Reply::json(200, json!([review_comment_json(9, line, "agreed")])),
-            );
-        let got = forge(&script).review_reply(3, 8, &reply).unwrap();
-        assert_eq!(got.id, 9);
-        assert_eq!(
-            sent_json(&script, 3)["comments"],
-            json!([{ "path": "src/a.rs", "body": "agreed", field: line }]),
-            "{field}"
-        );
-        script.assert_done();
-    }
-}
-
 #[test]
 fn a_posted_review_whose_comments_cannot_be_read_back_is_still_posted() {
     let script = Arc::new(ScriptedTransport::new());
@@ -1084,33 +1057,6 @@ fn a_posted_review_whose_comments_cannot_be_read_back_is_still_posted() {
     // Posted once, and not looked for or re-posted.
     script.assert_done();
 }
-
-#[test]
-fn review_reply_to_a_comment_without_a_line_fails_before_posting() {
-    let script = Arc::new(ScriptedTransport::new());
-    script
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
-            // `position` and `original_position` both 0.
-            Reply::json(200, json!([review_comment_json(8, 0, "x")])),
-        );
-    let err = forge(&script)
-        .review_reply(3, 8, &NewComment::plain("agreed"))
-        .unwrap_err();
-    assert!(matches!(err, ForgeError::Invalid { .. }), "{err:?}");
-    assert!(
-        script.requests().iter().all(|r| r.method != Method::Post),
-        "nothing is posted"
-    );
-    script.assert_done();
-}
-
 /// A review to submit: an event body and one inline comment.
 fn one_comment_review() -> NewReview {
     NewReview {
@@ -1303,10 +1249,252 @@ fn a_review_post_that_timed_out_but_landed_is_returned() {
     assert_eq!(got.comments.len(), 1);
     script.assert_done();
 }
+/// A script for submitting `one_comment_review` on PR 3 where the lookup
+/// before posting finds the account's pending review 7 holding `comment`.
+fn draft_script(comment: Value) -> Arc<ScriptedTransport> {
+    let mut draft = review_json(7, "PENDING", "", 1);
+    draft["user"] = user("reviewer");
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, SHA, true)),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([draft])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/user",
+            Reply::json(200, user("reviewer")),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/7/comments",
+            Reply::json(200, json!([comment])),
+        );
+    script
+}
+
+/// The `Conflict` message of submitting `one_comment_review` with
+/// `script`, which must post and delete nothing.
+fn conflict_without_writes(script: &Arc<ScriptedTransport>) -> String {
+    let err = forge(script)
+        .review_submit(3, &one_comment_review())
+        .unwrap_err();
+    assert!(!err.is_ambiguous());
+    let count = |m: Method| script.requests().iter().filter(|r| r.method == m).count();
+    assert_eq!(count(Method::Post), 0, "nothing is posted");
+    assert_eq!(count(Method::Delete), 0, "the draft is left alone");
+    script.assert_done();
+    match err {
+        ForgeError::Conflict { message } => message,
+        other => panic!("expected Conflict, got {other:?}"),
+    }
+}
 
 // [#9-AC10]
 #[test]
-fn a_reply_post_that_timed_out_and_is_not_found_is_not_reposted() {
+fn an_unrelated_pending_review_of_ours_blocks_the_review_without_posting() {
+    // A draft of the account's own (a person in the web UI): Gitea would
+    // submit it along with our review.
+    let script = draft_script(review_comment_json(21, 3, "a draft"));
+    let message = conflict_without_writes(&script);
+    assert!(
+        message.contains("unrelated pending review #7") && message.contains("reviewer"),
+        "{message}"
+    );
+}
+
+// [#9-AC10]
+#[test]
+fn a_pending_review_holding_our_comments_blocks_a_later_call_without_posting() {
+    // Left by an earlier call whose POST went unanswered: it may still be
+    // running, so a later call neither deletes it nor posts.
+    let script = draft_script(review_comment_json(20, 1, "one"));
+    let message = conflict_without_writes(&script);
+    assert!(
+        message.contains("pending review #7") && message.contains("earlier failed attempt"),
+        "{message}"
+    );
+}
+// [#9-AC10]
+#[test]
+fn a_review_post_that_failed_with_500_is_not_reposted_over_an_unrelated_draft() {
+    // Whatever order Gitea lists them in: ours is deleted, the draft is
+    // kept, and nothing is re-posted.
+    let mut ours = review_json(5, "PENDING", "", 1);
+    ours["user"] = user("reviewer");
+    let mut draft = review_json(7, "PENDING", "", 1);
+    draft["user"] = user("reviewer");
+    let ours_comments = json!([review_comment_json(20, 1, "one")]);
+    let draft_comments = json!([review_comment_json(21, 3, "a draft")]);
+    for listed in [
+        json!([ours.clone(), draft.clone()]),
+        json!([draft.clone(), ours.clone()]),
+    ] {
+        let ours_first = listed[0]["id"] == json!(5);
+        let script = Arc::new(ScriptedTransport::new());
+        script
+            .expect(
+                Method::Get,
+                "/api/v1/repos/o/r/pulls/3",
+                Reply::json(200, pr(3, SHA, true)),
+            )
+            .expect(
+                Method::Get,
+                "/api/v1/repos/o/r/pulls/3/reviews",
+                Reply::json(200, json!([])),
+            )
+            .expect(
+                Method::Post,
+                "/api/v1/repos/o/r/pulls/3/reviews",
+                Reply::status(500),
+            )
+            // Meanwhile someone started a draft on the same account.
+            .expect(
+                Method::Get,
+                "/api/v1/repos/o/r/pulls/3/reviews",
+                Reply::json(200, listed),
+            )
+            .expect(
+                Method::Get,
+                "/api/v1/user",
+                Reply::json(200, user("reviewer")),
+            );
+        // Both are classified before anything is deleted.
+        let reads = [("5", ours_comments.clone()), ("7", draft_comments.clone())];
+        let reads = if ours_first {
+            reads
+        } else {
+            [reads[1].clone(), reads[0].clone()]
+        };
+        for (id, comments) in reads {
+            script.expect(
+                Method::Get,
+                &format!("/api/v1/repos/o/r/pulls/3/reviews/{id}/comments"),
+                Reply::json(200, comments),
+            );
+        }
+        script.expect(
+            Method::Delete,
+            "/api/v1/repos/o/r/pulls/3/reviews/5",
+            Reply::status(204),
+        );
+        let err = forge(&script)
+            .review_submit(3, &one_comment_review())
+            .unwrap_err();
+        match &err {
+            ForgeError::Conflict { message } => {
+                assert!(message.contains("unrelated pending review #7"), "{message}");
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        let posts = script
+            .requests()
+            .iter()
+            .filter(|r| r.method == Method::Post)
+            .count();
+        assert_eq!(posts, 1, "not re-posted over the draft");
+        script.assert_done();
+    }
+}
+
+// [#9-AC10]
+#[test]
+fn another_accounts_pending_review_does_not_block_the_review() {
+    // An admin token sees other accounts' drafts; Gitea won't absorb them.
+    let mut theirs = review_json(4, "PENDING", "", 1);
+    theirs["user"] = user("someone");
+    let review = one_comment_review();
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, SHA, true)),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([theirs])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/user",
+            Reply::json(200, user("reviewer")),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, review_json(6, "COMMENT", &review.body.render(), 1)),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/6/comments",
+            Reply::json(200, json!([review_comment_json(9, 1, "one")])),
+        );
+    let got = forge(&script).review_submit(3, &review).unwrap();
+    assert_eq!(got.id, 6);
+    assert!(script.requests().iter().all(|r| r.method != Method::Delete));
+    script.assert_done();
+}
+
+// [#9-AC10]
+#[test]
+fn a_review_found_after_a_timeout_whose_comments_cannot_be_read_is_still_returned() {
+    let review = one_comment_review();
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, SHA, true)),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([])),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::timeout(),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(
+                200,
+                json!([review_json(6, "COMMENT", &review.body.render(), 1)]),
+            ),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/6/comments",
+            Reply::json(404, json!({ "message": "not found" })),
+        );
+    let got = forge(&script).review_submit(3, &review).unwrap();
+    assert_eq!(got.id, 6);
+    assert_eq!(
+        got.comments,
+        [ReviewComment {
+            id: 0,
+            author: "reviewer".into(),
+            path: "src/a.rs".into(),
+            line: 1,
+            body: "one".into(),
+        }]
+    );
+    script.assert_done();
+}
+
+/// A script that finds review comment 8 (`parent`) in review 1 on PR 3,
+/// then looks the reply's event id up in review 1 (`thread`).
+fn reply_script(parent: Value, thread: Value) -> Arc<ScriptedTransport> {
     let script = Arc::new(ScriptedTransport::new());
     script
         .expect(
@@ -1317,49 +1505,121 @@ fn a_reply_post_that_timed_out_and_is_not_found_is_not_reposted() {
         .expect(
             Method::Get,
             "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
-            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3",
-            Reply::json(200, pr(3, SHA, true)),
-        )
-        // The event id is looked up before posting: not there.
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
+            Reply::json(200, json!([parent])),
         )
         .expect(
             Method::Get,
             "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
-            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
-        )
-        .expect(
-            Method::Post,
-            "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::timeout(),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
-            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
+            Reply::json(200, thread),
         );
-    let err = forge(&script)
-        .review_reply(3, 8, &event_comment())
-        .unwrap_err();
-    assert!(err.is_ambiguous(), "{err:?}");
+    script
+}
+
+const REPLIES: &str = "/api/v1/repos/o/r/pulls/3/comments/8/replies";
+
+#[test]
+fn review_reply_uses_the_native_endpoint_whatever_line_the_parent_is_on() {
+    // The parent is on the old side now (its line shifted out of the new
+    // file): Gitea's reply endpoint takes no position and keeps the
+    // parent's own.
+    let reply = event_comment();
+    let rendered = reply.render();
+    let mut parent = review_comment_json(8, 0, "x");
+    parent["original_position"] = json!(20);
+    let mut created = review_comment_json(9, 0, &rendered);
+    created["original_position"] = json!(20);
+    created["user"] = user("agent");
+    let script = reply_script(parent.clone(), json!([parent]));
+    script.expect(Method::Post, REPLIES, Reply::json(201, created));
+    let got = forge(&script).review_reply(3, 8, &reply).unwrap();
+    assert_eq!((got.id, got.line, got.author.as_str()), (9, 20, "agent"));
+    assert_eq!(sent_json(&script, 3), json!({ "body": rendered }));
+    script.assert_done();
+}
+
+// [#9-AC3] [#9-AC10]
+#[test]
+fn review_reply_already_posted_is_found_without_posting() {
+    let reply = event_comment();
+    let parent = review_comment_json(8, 4, "x");
+    let script = reply_script(
+        parent.clone(),
+        json!([parent, review_comment_json(9, 4, &reply.render())]),
+    );
+    let got = forge(&script).review_reply(3, 8, &reply).unwrap();
+    assert_eq!(got.id, 9);
+    assert!(script.requests().iter().all(|r| r.method != Method::Post));
+    script.assert_done();
+}
+
+// [#9-AC3] [#9-AC10]
+#[test]
+fn review_reply_after_a_timeout_returns_the_stored_reply() {
+    let reply = event_comment();
+    let parent = review_comment_json(8, 4, "x");
+    let script = reply_script(parent.clone(), json!([parent.clone()]));
+    script
+        .expect(Method::Post, REPLIES, Reply::timeout())
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            Reply::json(
+                200,
+                json!([parent, review_comment_json(9, 4, &reply.render())]),
+            ),
+        );
+    let got = forge(&script).review_reply(3, 8, &reply).unwrap();
+    assert_eq!(got.id, 9);
+    script.assert_done();
+}
+
+// [#9-AC10]
+#[test]
+fn review_reply_after_a_503_that_is_not_found_is_not_reposted() {
+    let reply = event_comment();
+    let parent = review_comment_json(8, 4, "x");
+    let script = reply_script(parent.clone(), json!([parent.clone()]));
+    script
+        .expect(Method::Post, REPLIES, Reply::status(503))
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            Reply::json(200, json!([parent])),
+        );
+    let err = forge(&script).review_reply(3, 8, &reply).unwrap_err();
+    assert!(
+        matches!(err, ForgeError::Server { status: 503, .. }),
+        "{err:?}"
+    );
     let posts = script
         .requests()
         .iter()
         .filter(|r| r.method == Method::Post)
         .count();
     assert_eq!(posts, 1, "not re-posted");
+    script.assert_done();
+}
+
+// [#9-AC10]
+#[test]
+fn review_reply_after_a_500_is_posted_again() {
+    let reply = event_comment();
+    let parent = review_comment_json(8, 4, "x");
+    let script = reply_script(parent.clone(), json!([parent.clone()]));
+    script
+        .expect(Method::Post, REPLIES, Reply::status(500))
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            Reply::json(200, json!([parent])),
+        )
+        .expect(
+            Method::Post,
+            REPLIES,
+            Reply::json(201, review_comment_json(9, 4, &reply.render())),
+        );
+    let got = forge(&script).review_reply(3, 8, &reply).unwrap();
+    assert_eq!(got.id, 9);
     script.assert_done();
 }
 
@@ -1372,10 +1632,6 @@ fn a_review_post_that_failed_midway_discards_our_pending_review_before_reposting
     // An admin sees other accounts' pending reviews: never touched.
     let mut theirs = review_json(4, "PENDING", "", 1);
     theirs["user"] = user("someone");
-    // Ours too, but not from this POST (another process's review in
-    // flight): its comments aren't ours, so it is left alone.
-    let mut other = review_json(7, "PENDING", "", 1);
-    other["user"] = user("reviewer");
     let script = Arc::new(ScriptedTransport::new());
     script
         .expect(
@@ -1383,14 +1639,14 @@ fn a_review_post_that_failed_midway_discards_our_pending_review_before_reposting
             "/api/v1/repos/o/r/pulls/3",
             Reply::json(200, pr(3, SHA, true)),
         )
-        // Gitea stored the inline comment in a pending review, then failed
-        // to submit it.
         // The event id is looked up before posting: not there.
         .expect(
             Method::Get,
             "/api/v1/repos/o/r/pulls/3/reviews",
             Reply::json(200, json!([])),
         )
+        // Gitea stored the inline comment in a pending review, then failed
+        // to submit it.
         .expect(
             Method::Post,
             "/api/v1/repos/o/r/pulls/3/reviews",
@@ -1399,7 +1655,7 @@ fn a_review_post_that_failed_midway_discards_our_pending_review_before_reposting
         .expect(
             Method::Get,
             "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::json(200, json!([theirs, ours, other])),
+            Reply::json(200, json!([theirs, ours])),
         )
         .expect(
             Method::Get,
@@ -1416,11 +1672,6 @@ fn a_review_post_that_failed_midway_discards_our_pending_review_before_reposting
             Method::Delete,
             "/api/v1/repos/o/r/pulls/3/reviews/5",
             Reply::status(204),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews/7/comments",
-            Reply::json(200, json!([review_comment_json(21, 3, "not ours")])),
         )
         .expect(
             Method::Post,
@@ -1452,99 +1703,8 @@ fn a_review_post_that_failed_midway_discards_our_pending_review_before_reposting
         1,
         "the inline comment is not doubled"
     );
-    let deletes = script
-        .requests()
-        .iter()
-        .filter(|r| r.method == Method::Delete)
-        .count();
-    assert_eq!(deletes, 1, "only the review our POST left is deleted");
     script.assert_done();
 }
-
-// [#9-AC10]
-#[test]
-fn a_reply_post_that_failed_midway_discards_our_pending_review_before_reposting() {
-    let reply = event_comment();
-    let rendered = reply.render();
-    let script = Arc::new(ScriptedTransport::new());
-    script
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
-            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3",
-            Reply::json(200, pr(3, SHA, true)),
-        )
-        // The event id is looked up before posting: not there.
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
-            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
-        )
-        .expect(
-            Method::Post,
-            "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::status(500),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::json(
-                200,
-                json!([
-                    review_json(1, "COMMENT", "note", 1),
-                    review_json(2, "PENDING", "", 1),
-                ]),
-            ),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
-            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/user",
-            Reply::json(200, user("reviewer")),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews/2/comments",
-            Reply::json(200, json!([review_comment_json(11, 4, &rendered)])),
-        )
-        .expect(
-            Method::Delete,
-            "/api/v1/repos/o/r/pulls/3/reviews/2",
-            Reply::status(204),
-        )
-        .expect(
-            Method::Post,
-            "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::json(200, review_json(3, "COMMENT", "", 1)),
-        )
-        .expect(
-            Method::Get,
-            "/api/v1/repos/o/r/pulls/3/reviews/3/comments",
-            Reply::json(200, json!([review_comment_json(10, 4, &rendered)])),
-        );
-    let got = forge(&script).review_reply(3, 8, &reply).unwrap();
-    assert_eq!(got.id, 10);
-    script.assert_done();
-}
-
 #[test]
 fn reviews_skip_pending_and_review_requests() {
     let script = Arc::new(ScriptedTransport::new());

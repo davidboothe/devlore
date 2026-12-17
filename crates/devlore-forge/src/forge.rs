@@ -108,9 +108,8 @@ pub trait Forge {
     /// can't be read back, it returns the ones it sent with id 0 (not known
     /// yet; [`Forge::reviews`] reads the real ids).
     fn review_submit(&self, n: u64, review: &NewReview) -> Result<Review>;
-    /// Replies to an inline review comment. On Gitea, where a reply is a
-    /// one-comment review, the reply's id is 0 when it can't be read back
-    /// after posting, as in [`Forge::review_submit`].
+    /// Replies to an inline review comment, on the same file, side and
+    /// line.
     fn review_reply(&self, n: u64, comment_id: u64, reply: &NewComment) -> Result<ReviewComment>;
     /// The latest CI status for each name on a commit. A state the backend
     /// doesn't know reads as [`CheckState::Error`](crate::CheckState::Error)

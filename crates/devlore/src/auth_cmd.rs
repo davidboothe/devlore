@@ -9,7 +9,9 @@
 //! - `auth check` looks up every configured identity's token
 //!   ([`devlore_forge::auth::lookup`]), calls `whoami` with it and prints one
 //!   row per identity, then a `human` row when the `human` key is set. It
-//!   exits 1 when any row fails.
+//!   exits 1 when any row fails, and fails when there is neither.
+//! - An identity's token signed in as the human's account (`human.user`)
+//!   is refused by both: identities never use the human's account.
 //!
 //! `--verbose` logs each request to stderr through the HTTP client's logger,
 //! which shows `Authorization` as `***` and scrubs the token from anything
@@ -168,10 +170,21 @@ fn configured_user<'a>(config: &'a Config, who: &Principal) -> Option<(&'a str, 
     Some((user.filter(|u| !u.is_empty())?, key))
 }
 
-/// `None` when `login` is the account `who` should be, else why not.
-/// Forge logins (GitHub's and Gitea's) are case-insensitive, so `David` and
-/// `david` are the same account.
+/// `None` when `login` is the account `who` should be, else why not. An
+/// identity must never be the human's account (`human.user`), whether or
+/// not its own user is configured (ADR 0006). Forge logins (GitHub's and
+/// Gitea's) are case-insensitive, so `David` and `david` are the same
+/// account.
 fn wrong_account(config: &Config, who: &Principal, login: &str) -> Option<String> {
+    if let Principal::Identity(identity) = who
+        && let Some((human, key)) = configured_user(config, &Principal::Human)
+        && human.eq_ignore_ascii_case(login)
+    {
+        return Some(format!(
+            "signed in as `{login}`, the human's account ({key}); identity `{identity}` \
+             must have an account of its own"
+        ));
+    }
     let (want, key) = configured_user(config, who)?;
     (!want.eq_ignore_ascii_case(login))
         .then(|| format!("signed in as `{login}`, but {key} is `{want}`"))
@@ -307,14 +320,14 @@ pub fn check(flags: Vec<String>, verbose: bool) -> Result<bool, Failure> {
         .transpose()
         .map_err(Failure::Message)?
         .unwrap_or_default();
-    if requests.is_empty() {
-        return Err(Failure::Message(
-            "no identities in the config (identities.*)".into(),
-        ));
-    }
     // The human, after the identities.
     if let Some(human) = TokenRequest::human_from_config(&config).map_err(Failure::Message)? {
         requests.push(human);
+    }
+    if requests.is_empty() {
+        return Err(Failure::Message(format!(
+            "no identities (identities.*) and no `{HUMAN}` in the config: nothing to check"
+        )));
     }
     let sources = Sources {
         keychain: Keychain::from_env(),
@@ -459,6 +472,43 @@ mod tests {
         assert_eq!(wrong_account(&config, &Principal::Human, "DAVID"), None);
         assert!(wrong_account(&config, &agent, "someone-else").is_some());
         assert!(wrong_account(&config, &Principal::Human, "davidx").is_some());
+    }
+
+    #[test]
+    fn an_identity_signed_in_as_the_human_is_the_wrong_account() {
+        use devlore_core::config::model::{Human, Identity};
+        let config = Config {
+            identities: Some(
+                [
+                    ("agent".to_string(), Identity { user: None }),
+                    (
+                        "reviewer".to_string(),
+                        Identity {
+                            user: Some("David".into()),
+                        },
+                    ),
+                ]
+                .into(),
+            ),
+            human: Some(Human {
+                user: Some("david".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for identity in ["agent", "reviewer"] {
+            let who = Principal::Identity(identity.into());
+            let problem = wrong_account(&config, &who, "DAVID").expect(identity);
+            assert!(
+                problem.contains("the human's account (human.user)"),
+                "{problem}"
+            );
+        }
+        assert_eq!(wrong_account(&config, &Principal::Human, "David"), None);
+        assert_eq!(
+            wrong_account(&config, &Principal::Identity("agent".into()), "bot"),
+            None
+        );
     }
 
     #[test]

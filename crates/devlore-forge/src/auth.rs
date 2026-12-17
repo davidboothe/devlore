@@ -220,8 +220,8 @@ impl TokenRequest {
 
     /// A token source this request and `other` would both read, named as
     /// `auth check` names it; `None` when they share none. Keychain entries
-    /// are compared ignoring ASCII case, and token files after `~/`
-    /// expansion.
+    /// are compared ignoring ASCII case, and token files as [`same_file`]
+    /// compares them.
     fn shared_source_with(&self, other: &TokenRequest) -> Option<String> {
         let theirs = other.env_vars();
         if let Some(var) = self.env_vars().into_iter().find(|v| theirs.contains(v)) {
@@ -233,7 +233,7 @@ impl TokenRequest {
         }
         let file = |r: &TokenRequest| r.auth.file.clone().filter(|p| !p.is_empty());
         if let (Some(mine), Some(theirs)) = (file(self), file(other))
-            && (mine == theirs || expand_home(&mine) == expand_home(&theirs))
+            && same_file(&mine, &theirs)
         {
             return Some(format!("token file {mine}"));
         }
@@ -441,6 +441,20 @@ impl TokenSources for SystemTokenSources {
 /// may be a GitHub Enterprise Server whose token must never be sent to
 /// api.github.com.
 pub const GH_AUTH_TOKEN_ARGS: [&str; 4] = ["auth", "token", "--hostname", "github.com"];
+
+/// Whether the token-file paths `a` and `b` name the same file: after
+/// `~/` expansion, both resolved (`..`, symlinks) when they exist, else
+/// compared as written. So an alias of the human's file is caught.
+fn same_file(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = (expand_home(a), expand_home(b));
+    match (std::fs::canonicalize(&a), std::fs::canonicalize(&b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
 
 /// `~/x` → `$HOME/x`; anything else unchanged.
 pub fn expand_home(path: &str) -> std::path::PathBuf {
@@ -927,6 +941,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(own.who, identity("reviewer"));
+    }
+
+    // [#9-AC12]
+    #[test]
+    fn identities_reading_an_alias_of_the_humans_token_file_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let human_file = dir.path().join("human.token");
+        std::fs::write(&human_file, "t-human").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let mut config = config(ForgeKind::Github);
+        config.human = Some(devlore_core::config::model::Human {
+            user: Some("david".into()),
+            env: None,
+            keychain: None,
+            file: Some(human_file.to_string_lossy().into_owned()),
+        });
+        let with_file = |path: &std::path::Path| {
+            let mut config = config.clone();
+            let mut auth = BTreeMap::new();
+            auth.insert(
+                "github/reviewer".to_string(),
+                AuthSource {
+                    file: Some(path.to_string_lossy().into_owned()),
+                    ..AuthSource::default()
+                },
+            );
+            config.auth = Some(auth);
+            TokenRequest::from_config(&config, "reviewer")
+        };
+        // A `..` path to it.
+        let dotted = dir.path().join("sub").join("..").join("human.token");
+        let err = with_file(&dotted).unwrap_err();
+        assert!(
+            err.contains("would read the human's token from token file"),
+            "{err}"
+        );
+        // A symlink to it.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.token");
+            std::os::unix::fs::symlink(&human_file, &link).unwrap();
+            let err = with_file(&link).unwrap_err();
+            assert!(
+                err.contains("would read the human's token from token file"),
+                "{err}"
+            );
+        }
+        // A file of its own is fine.
+        let own = dir.path().join("reviewer.token");
+        std::fs::write(&own, "t-reviewer").unwrap();
+        assert!(with_file(&own).is_ok());
     }
 
     #[test]

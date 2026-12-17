@@ -57,19 +57,19 @@
 //!   two is caught by Gitea itself.
 //! - **Reviews** keep their native state (`APPROVED`, `REQUEST_CHANGES`,
 //!   `COMMENT`); inline comments are placed with `new_position` (the line in
-//!   the new file). Gitea has no API to reply to an inline comment, so
-//!   `review_reply` posts a one-comment `COMMENT` review on the same file,
-//!   side and line (`new_position`, or `old_position` for a comment on the
-//!   old side), which Gitea shows in the same conversation. Gitea stores a
-//!   review's inline comments in a pending review before submitting it, so
-//!   after a review POST fails with a 500 and the lookup doesn't find it,
-//!   the account's own pending review is deleted before the re-post (else
-//!   the re-post would absorb it and carry every inline comment twice).
-//!   After a timeout, a connection error or a 502/503/504 the POST may
-//!   still be running, so a review the lookup doesn't find is not
-//!   re-posted: the call fails with the ambiguous error. Every review write
-//!   with an event id looks it up before posting, so a later call finds a
-//!   review that landed.
+//!   the new file). `review_reply` uses Gitea's native reply endpoint
+//!   (`POST /pulls/{n}/comments/{id}/replies`), which keeps the original
+//!   comment's file, side and line. A review POST absorbs the account's
+//!   pending review (draft) on the PR, so a review is not posted (it fails
+//!   with `Conflict`) while the account has any pending review there. Only
+//!   right after a 500 of the same call is the half-made review that POST
+//!   left deleted before the re-post; one left by an earlier failed call
+//!   makes later calls fail with `Conflict` until it is deleted or
+//!   submitted by hand. Review and reply writes with an event id look it
+//!   up before posting, so a later call finds one that landed. After a
+//!   timeout, a connection error or a 502/503/504 the POST may still be
+//!   running, so a write the lookup doesn't find is not re-posted: the call
+//!   fails with the ambiguous error. After a 500 it is posted again.
 //! - **Statuses** come from `/commits/{sha}/statuses`; the newest status per
 //!   context wins. Gitea's `warning` counts as `Failure` and `skipped` as
 //!   `Success`.
@@ -256,17 +256,16 @@ impl GiteaForge {
             .collect())
     }
 
-    /// Inline comment `comment_id` on PR `n` as Gitea returns it, with
-    /// both positions (which side of the diff it is on).
-    fn raw_review_comment(&self, n: u64, comment_id: u64) -> Result<RawReviewComment> {
+    /// The id of the review holding inline comment `comment_id` on PR `n`.
+    fn review_of_comment(&self, n: u64, comment_id: u64) -> Result<u64> {
         for review in self.raw_reviews(n)? {
             if review_state(&review.state).is_none() || review.comments_count == Some(0) {
                 continue;
             }
             let comments: Vec<RawReviewComment> =
                 self.get(&format!("/pulls/{n}/reviews/{}/comments", review.id))?;
-            if let Some(found) = comments.into_iter().find(|c| c.id == comment_id) {
-                return Ok(found);
+            if comments.iter().any(|c| c.id == comment_id) {
+                return Ok(review.id);
             }
         }
         Err(ForgeError::not_found(format!(
@@ -293,13 +292,45 @@ impl GiteaForge {
         }))
     }
 
+    /// A submitted review (`raw`, known to be posted) with its inline
+    /// comments. If they can't be read, the ones in the request `body` are
+    /// returned, with id 0 (not known yet; `reviews` reads them with their
+    /// ids): the review exists, so a failed read may not turn the write
+    /// into a failure. `None` for a review that isn't submitted.
+    fn posted_review(&self, n: u64, raw: RawReview, body: &Value) -> Option<Review> {
+        let state = review_state(&raw.state)?;
+        let author = login_of(raw.user.as_ref());
+        let comments = if raw.comments_count == Some(0) {
+            Vec::new()
+        } else {
+            self.review_comments(n, raw.id)
+                .unwrap_or_else(|_| sent_inline_comments(body, &author))
+        };
+        Some(Review {
+            id: raw.id,
+            author,
+            state,
+            body: raw.body,
+            commit_sha: raw.commit_id.filter(|s| !s.is_empty()),
+            comments,
+        })
+    }
+
     /// Posts a review (a JSON body for `POST /pulls/{n}/reviews`) and reads
-    /// it back with its comments. Idempotent by `event_id`, by the rules of
-    /// [`GiteaForge::review_create_once`].
+    /// it back with its comments, idempotent by `event_id` by the rules of
+    /// [`GiteaForge::create_guarded`].
+    ///
+    /// Gitea's review POST absorbs the account's pending review (draft) on
+    /// the PR, inline comments and all. So before posting, any pending
+    /// review of the account on the PR fails the call with
+    /// [`ForgeError::Conflict`], with nothing posted; the one exception is
+    /// the review a 500 of this same call left half made, which is deleted
+    /// before the re-post (see [`GiteaForge::check_own_pending_reviews`]).
     fn post_review(&self, n: u64, body: &Value, event_id: Option<&str>) -> Result<Review> {
-        self.review_create_once(
-            n,
-            body,
+        // The reviews as the last lookup read them, for the pending check
+        // that follows it.
+        let seen: std::cell::RefCell<Option<Vec<RawReview>>> = Default::default();
+        self.create_guarded(
             event_id,
             || {
                 let raw: RawReview = self.http.send_json(
@@ -307,86 +338,75 @@ impl GiteaForge {
                     &self.path(&format!("/pulls/{n}/reviews")),
                     body,
                 )?;
-                let Some(state) = review_state(&raw.state) else {
-                    return Err(ForgeError::decode(format!(
-                        "review on #{n} came back without a state"
-                    )));
-                };
-                // The review is posted: from here on a failed read may not
-                // turn this into a failure, or `create_once` would look for
-                // it and a caller would report a review that exists as
-                // failed.
-                let author = login_of(raw.user.as_ref());
-                let comments = if raw.comments_count == Some(0) {
-                    Vec::new()
-                } else {
-                    match self.review_comments(n, raw.id) {
-                        Ok(comments) => comments,
-                        // Reading the inline comments back failed: return
-                        // the ones we sent, with id 0 (not known yet;
-                        // `reviews` reads them with their ids).
-                        Err(_) => sent_inline_comments(body, &author),
-                    }
-                };
-                Ok(Review {
-                    id: raw.id,
-                    author,
-                    state,
-                    body: raw.body,
-                    commit_sha: raw.commit_id.filter(|s| !s.is_empty()),
-                    comments,
+                self.posted_review(n, raw, body).ok_or_else(|| {
+                    ForgeError::decode(format!("review on #{n} came back without a state"))
                 })
             },
-            |id, raw| match raw.iter().find(|r| {
-                review_state(&r.state).is_some()
-                    && crate::comment::event_id(&r.body).as_deref() == Some(id)
-            }) {
-                Some(r) => self.review_with_comments(n, r.clone()),
-                None => Ok(None),
+            |id| {
+                let raw = self.raw_reviews(n)?;
+                let found = raw
+                    .iter()
+                    .find(|r| {
+                        review_state(&r.state).is_some()
+                            && crate::comment::event_id(&r.body).as_deref() == Some(id)
+                    })
+                    .cloned();
+                *seen.borrow_mut() = Some(raw);
+                Ok(found.and_then(|r| self.posted_review(n, r, body)))
+            },
+            |after_500| {
+                let raw = match seen.borrow_mut().take() {
+                    Some(raw) => raw,
+                    None => self.raw_reviews(n)?,
+                };
+                self.check_own_pending_reviews(n, &raw, body, after_500)
             },
         )
     }
 
-    /// [`create_once`] for a review POST (`post`, sending the body `sent`),
-    /// with the lookup `find` given the PR's reviews as
-    /// [`GiteaForge::raw_reviews`] reads them.
+    /// Creates something once by its event id, for writes a re-post would
+    /// visibly duplicate (reviews, replies): `post` writes it, `lookup`
+    /// finds it by event id, and `before_post` runs before every POST
+    /// (checks and clean-up; its error ends the call with nothing more
+    /// posted). `before_post` is told whether a POST of this call failed
+    /// with a finished request (a 500) just before.
     ///
-    /// With an `event_id`, the review is looked up first, on every call:
-    /// a review an earlier call posted (whose answer was lost) is returned
-    /// without posting. Reviews are rare, so the extra GET is cheap.
+    /// With an `event_id`, `lookup` runs first, on every call: a write an
+    /// earlier call made (whose answer was lost) is returned without
+    /// posting. Reviews and replies are rare, so the extra GET is cheap.
     ///
     /// After a failed POST, which failures may be re-posted depends on
     /// whether Gitea finished the request:
     /// - A timeout, a connection error, or a 502, 503 or 504 (a proxy or
     ///   gateway gave up; Gitea may still be working on it): the POST may
-    ///   still be running. If the lookup doesn't find the review, the
-    ///   POST's own ambiguous error is returned, without a re-post or a
-    ///   delete, and the caller retries later through the lookup. A
-    ///   duplicated review would show every inline comment twice; an
+    ///   still be running. If the lookup doesn't find the write, the POST's
+    ///   own ambiguous error is returned, without a re-post, and the caller
+    ///   retries later through the lookup. A duplicate is visible noise; an
     ///   ambiguous error is recoverable.
     /// - Any other 5xx (a 500) comes from Gitea itself: the request is
-    ///   over. A review it left half made (pending) is ours to delete, and
-    ///   then the review is posted again (see
-    ///   [`GiteaForge::discard_own_pending_reviews`]).
+    ///   over. `before_post(true)` runs, then the write is posted again.
     ///
     /// A window remains, because Gitea has no server-side idempotency: a
     /// POST still running on the server when a later call's lookup runs
-    /// isn't found yet, so that call posts the review again.
-    fn review_create_once<T>(
+    /// isn't found yet, so that call posts again.
+    fn create_guarded<T>(
         &self,
-        n: u64,
-        sent: &Value,
         event_id: Option<&str>,
         mut post: impl FnMut() -> Result<T>,
-        mut find: impl FnMut(&str, &[RawReview]) -> Result<Option<T>>,
+        mut lookup: impl FnMut(&str) -> Result<Option<T>>,
+        mut before_post: impl FnMut(bool) -> Result<()>,
     ) -> Result<T> {
         if let Some(id) = event_id
-            && let Some(found) = find(id, &self.raw_reviews(n)?)?
+            && let Some(found) = lookup(id)?
         {
             return Ok(found);
         }
+        before_post(false)?;
         let unfinished = std::cell::Cell::new(false);
-        create_once(
+        // An error of `before_post` during recovery: `create_once` would
+        // replace it with the POST's error, so it is kept here.
+        let refused: std::cell::RefCell<Option<ForgeError>> = Default::default();
+        let result = create_once(
             self.http.policy(),
             event_id,
             || {
@@ -402,22 +422,27 @@ impl GiteaForge {
                 result
             },
             |id| {
-                let raw = self.raw_reviews(n)?;
-                if let Some(found) = find(id, &raw)? {
+                if let Some(found) = lookup(id)? {
                     return Ok(Some(found));
                 }
                 if unfinished.get() {
                     // A failed lookup makes `create_once` return the POST's
                     // own ambiguous error instead of posting again.
                     return Err(ForgeError::invalid(
-                        "review POST may still be running: not posting it again",
+                        "the POST may still be running: not posting it again",
                     ));
                 }
-                // Not posted: clear a half-made one before the re-post.
-                self.discard_own_pending_reviews(n, &raw, sent)?;
+                if let Err(e) = before_post(true) {
+                    *refused.borrow_mut() = Some(e.clone());
+                    return Err(e);
+                }
                 Ok(None)
             },
-        )
+        );
+        match (result, refused.into_inner()) {
+            (Err(_), Some(refusal)) => Err(refusal),
+            (result, _) => result,
+        }
     }
 
     /// Every review on PR `n` as Gitea lists it, pending ones included
@@ -426,60 +451,87 @@ impl GiteaForge {
         self.get_all(&format!("/pulls/{n}/reviews"))
     }
 
-    /// Deletes the review a failed POST of `sent` (the request body) left
-    /// pending on PR `n` (`reviews` as [`GiteaForge::raw_reviews`] read
-    /// them).
+    /// Checks this account's pending reviews on PR `n` (`reviews` as
+    /// [`GiteaForge::raw_reviews`] read them) before posting the review
+    /// `sent` (the request body).
     ///
     /// Gitea creates a review by first storing each inline comment in a
-    /// pending review, then submitting it. A POST that fails in between
-    /// with a 500 leaves that pending review behind, and the next review
-    /// POST by the same account absorbs it, so a re-post would carry every
-    /// inline comment twice. The review paths call this only after a 500
-    /// or another 5xx from Gitea itself (the request is over), once the
-    /// lookup has shown the review was not submitted, and before posting
-    /// again. After a timeout, a connection error or a 502/503/504 they
-    /// don't re-post at all (see [`GiteaForge::review_create_once`]).
+    /// pending review, then submitting it, and a review POST absorbs the
+    /// account's pending review on the PR. A POST that fails in between
+    /// leaves its pending review behind; a re-post would carry every inline
+    /// comment twice, and a draft (a person's in the web UI, or another
+    /// devlore process's review in flight) would be submitted with ours.
     ///
-    /// Such a half-made review has an empty body (Gitea sets the body only
-    /// on submit), so it can't be told apart by event id. It is ours when
-    /// it is this account's and each of its inline comments is one we sent
-    /// (same path and body; a reply's body carries its event id). Another
-    /// pending review of the account (say another devlore process's review
-    /// still in flight) is left alone. If one of those holds exactly the
-    /// comments we sent, it is deleted too: the two can't be told apart.
-    /// And one left alone is absorbed by the re-post. devlore never leaves
-    /// a review pending on purpose.
-    fn discard_own_pending_reviews(
+    /// So any pending review of the account fails with
+    /// [`ForgeError::Conflict`]. Its message says whether the draft holds
+    /// exactly this review's comments (same paths and bodies; Gitea leaves
+    /// a half-made review's body empty, so the event id can't tell): then
+    /// it is probably left by an earlier failed attempt, which may or may
+    /// not have finished. Only `after_500` (a POST of this same call just
+    /// failed with a 500: Gitea answered, the request is over) is a draft
+    /// holding this review's comments deleted, before the re-post; a
+    /// draft with other comments still fails. So a half-made review left by
+    /// an earlier failed call makes every later call fail with `Conflict`
+    /// until someone deletes or submits it (a manual step). devlore never
+    /// leaves a review pending on purpose.
+    fn check_own_pending_reviews(
         &self,
         n: u64,
         reviews: &[RawReview],
         sent: &Value,
+        after_500: bool,
     ) -> Result<()> {
         let pending: Vec<&RawReview> = reviews.iter().filter(|r| r.state == "PENDING").collect();
         if pending.is_empty() {
             return Ok(());
         }
         let sent = sent_inline_comments(sent, "");
-        // An admin sees other accounts' pending reviews: only delete ours.
+        // An admin sees other accounts' pending reviews: only ours count.
         let me = self.whoami()?.login;
+        // Ours (holding exactly this review's comments) and unrelated ones,
+        // all classified before anything is deleted.
+        let (mut ours, mut unrelated) = (Vec::new(), Vec::new());
         for review in pending {
             if !login_of(review.user.as_ref()).eq_ignore_ascii_case(&me) {
                 continue;
             }
             let comments = self.review_comments(n, review.id)?;
-            let from_our_post = !comments.is_empty()
+            let matches = !comments.is_empty()
                 && comments
                     .iter()
                     .all(|c| sent.iter().any(|s| s.path == c.path && s.body == c.body));
-            if !from_our_post {
-                continue;
+            if matches {
+                ours.push(review.id);
+            } else {
+                unrelated.push(review.id);
             }
-            let path = self.path(&format!("/pulls/{n}/reviews/{}", review.id));
-            match self.http.send(self.http.request(Method::Delete, &path)) {
-                // Gone already: a retried DELETE that had landed.
-                Ok(_) | Err(ForgeError::NotFound { .. }) => {}
-                Err(e) => return Err(e),
+        }
+        if after_500 {
+            for id in &ours {
+                let path = self.path(&format!("/pulls/{n}/reviews/{id}"));
+                match self.http.send(self.http.request(Method::Delete, &path)) {
+                    // Gone already: a retried DELETE that had landed.
+                    Ok(_) | Err(ForgeError::NotFound { .. }) => {}
+                    Err(e) => return Err(e),
+                }
             }
+        }
+        if let Some(id) = unrelated.first() {
+            return Err(ForgeError::Conflict {
+                message: format!(
+                    "account {me} has an unrelated pending review #{id} on PR #{n}; \
+                     submit or delete it first"
+                ),
+            });
+        }
+        if let (false, Some(id)) = (after_500, ours.first()) {
+            return Err(ForgeError::Conflict {
+                message: format!(
+                    "account {me} has a pending review #{id} on PR #{n} holding this \
+                     review's comments, probably from an earlier failed attempt; \
+                     delete or submit it, then retry"
+                ),
+            });
         }
         Ok(())
     }
@@ -500,10 +552,11 @@ fn enc(segment: &str) -> String {
 
 /// The child numbers in a parent body's task list, in order, each once:
 /// lines like `- [ ] #13` or `* [x] #14 title`. References to other repos
-/// (`owner/repo#13`) and plain mentions are not children.
+/// (`owner/repo#13`), plain mentions and lines inside fenced code blocks
+/// (```` ``` ```` or `~~~`) are not children.
 pub fn task_list_children(body: &str) -> Vec<u64> {
     let mut children = Vec::new();
-    for line in body.lines() {
+    for line in unfenced_lines(body).0 {
         if let Some(n) = task_list_entry(line)
             && !children.contains(&n)
         {
@@ -511,6 +564,40 @@ pub fn task_list_children(body: &str) -> Vec<u64> {
         }
     }
     children
+}
+
+/// The lines of `body` outside fenced code blocks (the fence lines
+/// themselves left out), and the fence still open at the end, if any.
+fn unfenced_lines(body: &str) -> (Vec<&str>, Option<String>) {
+    let mut lines = Vec::new();
+    // The open fence: its character and length.
+    let mut open: Option<(char, usize)> = None;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        // At most 3 spaces of indent (4 make an indented code line), and
+        // a backtick fence's info string has no backtick (```` ```a``` ````
+        // is inline code).
+        let indent = line.len() - trimmed.len();
+        let fence = trimmed
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '`' | '~') && indent < 4)
+            .map(|c| (c, trimmed.chars().take_while(|&x| x == c).count()))
+            .filter(|&(c, len)| len >= 3 && !(c == '`' && trimmed[len..].contains('`')));
+        match (open, fence) {
+            (None, Some(f)) => open = Some(f),
+            // A closing fence: the same character, at least as long, and
+            // nothing after it.
+            (Some((c, len)), Some((fc, flen)))
+                if fc == c && flen >= len && trimmed[flen..].trim().is_empty() =>
+            {
+                open = None;
+            }
+            (Some(_), _) => {}
+            (None, None) => lines.push(line),
+        }
+    }
+    (lines, open.map(|(c, len)| c.to_string().repeat(len)))
 }
 
 /// The issue number of one task-list line, if it is `- [ ] #n…`.
@@ -535,14 +622,20 @@ fn task_list_entry(line: &str) -> Option<u64> {
 }
 
 /// `body` with a `- [ ] #child` line appended: straight after a trailing
-/// task list, otherwise after a blank line.
+/// task list, otherwise after a blank line. A code block left open at the
+/// end is closed first, so the line is not code.
 pub fn append_task_list_child(body: &str, child: u64) -> String {
     let trimmed = body.trim_end();
     let line = format!("- [ ] #{child}");
     if trimmed.is_empty() {
         return line;
     }
+    if let (_, Some(fence)) = unfenced_lines(trimmed) {
+        return format!("{trimmed}\n{fence}\n\n{line}");
+    }
     let last = trimmed.lines().last().unwrap_or_default();
+    // A closing fence line is no task entry, so a list inside a code
+    // block at the end is not continued.
     if task_list_entry(last).is_some() {
         format!("{trimmed}\n{line}")
     } else {
@@ -821,7 +914,9 @@ impl Forge for GiteaForge {
     /// lock: the PATCH carries the `content_version` that was read, and
     /// Gitea refuses it (409) if the body changed since (another
     /// `add_child`, a human's edit). Then the body is read again and the
-    /// line appended to the new one, up to `BODY_EDIT_ATTEMPTS` times.
+    /// line appended to the new one, up to `BODY_EDIT_ATTEMPTS` times;
+    /// after the last 409 the body is read once more, and the child found
+    /// there counts as added.
     ///
     /// A Gitea that doesn't report `content_version` can't refuse a stale
     /// write, so an edit made meanwhile could be lost without notice:
@@ -860,6 +955,12 @@ impl Forge for GiteaForge {
                 Err(ForgeError::Rejected { status: 409, .. }) => continue,
                 Err(e) => return Err(e),
             }
+        }
+        // The last 409 may be a retried PATCH of ours that had landed, or
+        // another writer that added the child: read once more, no PATCH.
+        let body = self.raw_issue(parent)?.body.unwrap_or_default();
+        if task_list_children(&body).contains(&child) {
+            return Ok(());
         }
         Err(ForgeError::Rejected {
             status: 409,
@@ -949,59 +1050,35 @@ impl Forge for GiteaForge {
         self.post_review(n, &body, review.body.event_id())
     }
 
+    /// Gitea 28's native reply (`POST /pulls/{n}/comments/{id}/replies`):
+    /// Gitea places the reply on the original comment's file, side and
+    /// line and stores it in the original's review. Idempotent by the
+    /// reply's event id, looked up in that review, by the rules of
+    /// `GiteaForge::create_guarded`. A reply is a plain comment, not a
+    /// review: it creates no pending review and doesn't absorb one (checked
+    /// against Gitea 28.4), so no pending-review check is needed.
     fn review_reply(&self, n: u64, comment_id: u64, reply: &NewComment) -> Result<ReviewComment> {
-        let original = self.raw_review_comment(n, comment_id)?;
-        let text = reply.render();
-        // Same side as the original: Gitea reports a comment on the old
-        // side of the diff with `position` 0 and its line in
-        // `original_position`, and takes it back as `old_position`.
-        let inline = if original.position > 0 {
-            json!({ "path": original.path, "body": text, "new_position": original.position })
-        } else if original.original_position > 0 {
-            json!({ "path": original.path, "body": text, "old_position": original.original_position })
-        } else {
-            // No line on either side (a file-level comment, or one Gitea
-            // lost the line of): `old_position: 0` would not anchor anywhere.
-            return Err(ForgeError::invalid(format!(
-                "review comment {comment_id} on #{n} has no line to reply at"
-            )));
-        };
-        let head = self.raw_pr(n)?.head.sha;
-        let body = json!({
-            "body": "",
-            "event": "COMMENT",
-            "commit_id": head,
-            "comments": [inline],
-        });
-        // Gitea has no reply endpoint: the reply is a one-comment review.
-        // Idempotent by the reply's event id, found as the inline comment
-        // carrying it (the wrapping review's body is empty).
-        self.review_create_once(
-            n,
-            &body,
+        let review_id = self.review_of_comment(n, comment_id)?;
+        let body = json!({ "body": reply.render() });
+        self.create_guarded(
             reply.event_id(),
             || {
-                self.post_review(n, &body, None)?
-                    .comments
+                let created: RawReviewComment = self.http.send_json(
+                    Method::Post,
+                    &self.path(&format!("/pulls/{n}/comments/{comment_id}/replies")),
+                    &body,
+                )?;
+                Ok(created.into_comment())
+            },
+            |id| {
+                let comments: Vec<RawReviewComment> =
+                    self.get(&format!("/pulls/{n}/reviews/{review_id}/comments"))?;
+                Ok(comments
                     .into_iter()
-                    .find(|c| c.body == text)
-                    .ok_or_else(|| {
-                        ForgeError::decode(format!("reply on #{n} came back without its comment"))
-                    })
+                    .find(|c| crate::comment::event_id(&c.body).as_deref() == Some(id))
+                    .map(RawReviewComment::into_comment))
             },
-            |id, raw| {
-                for r in raw.iter().cloned() {
-                    if let Some(review) = self.review_with_comments(n, r)?
-                        && let Some(found) = review
-                            .comments
-                            .into_iter()
-                            .find(|c| crate::comment::event_id(&c.body).as_deref() == Some(id))
-                    {
-                        return Ok(Some(found));
-                    }
-                }
-                Ok(None)
-            },
+            |_| Ok(()),
         )
     }
 

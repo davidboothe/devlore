@@ -65,6 +65,12 @@ pub enum ForgeError {
     Unsupported { what: String },
     /// A caller mistake caught before any request (bad input, bad config).
     Invalid { message: String },
+    /// The forge holds state that this write would clash with, and that a
+    /// person has to resolve first (say, an unrelated pending review that
+    /// Gitea would merge into the new one). Nothing more was posted (an
+    /// earlier attempt in the same call may have); the call can be retried
+    /// once the state is resolved.
+    Conflict { message: String },
 }
 
 /// Shorthand for `Result<T, ForgeError>`.
@@ -140,6 +146,7 @@ impl fmt::Display for ForgeError {
             ForgeError::Decode { message } => write!(f, "unexpected response: {message}"),
             ForgeError::Unsupported { what } => write!(f, "not supported by this forge: {what}"),
             ForgeError::Invalid { message } => f.write_str(message),
+            ForgeError::Conflict { message } => write!(f, "conflict: {message}"),
         }
     }
 }

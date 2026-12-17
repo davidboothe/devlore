@@ -299,6 +299,85 @@ fn check_verbose_logs_requests_without_any_part_of_a_token() {
     }
 }
 
+impl Scene {
+    /// Replaces the project config's `identities` block with `identities`
+    /// (YAML lines after `identities:`, or nothing for none).
+    fn with_identities(self, identities: Option<&str>) -> Self {
+        let block = identities
+            .map(|ids| format!("identities:\n{ids}"))
+            .unwrap_or_default();
+        fs::write(
+            self.project().join(".devlore/config.yaml"),
+            format!(
+                "version: 1\nforge:\n  kind: gitea\n  url: {}\n  repo: Fynix/content-planner\n{block}",
+                self.stub.url
+            ),
+        )
+        .unwrap();
+        self
+    }
+}
+
+// [#9-AC13]
+#[test]
+fn an_identity_signed_in_as_the_human_is_refused_by_set_and_check() {
+    // The agent has no `user` of its own; the human is `david`.
+    let scene = Scene::new()
+        .with_human()
+        .with_identities(Some("  agent: {}\n"));
+    let set = scene.set("agent", HUMAN_TOKEN);
+    assert_eq!(set.status.code(), Some(1), "{}", stderr(&set));
+    assert!(
+        stderr(&set).contains("the human's account (human.user)"),
+        "{}",
+        stderr(&set)
+    );
+    assert!(scene.stored().is_empty(), "nothing is stored");
+
+    let out = scene
+        .devlore()
+        .args(["auth", "check"])
+        .env("DEVLORE_TOKEN_AGENT", HUMAN_TOKEN)
+        .env("DEVLORE_TOKEN_HUMAN", HUMAN_TOKEN)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let table = stdout(&out);
+    assert!(
+        table.contains(
+            "agent     david    env DEVLORE_TOKEN_AGENT  signed in as `david`, the human's account"
+        ),
+        "{table}"
+    );
+    assert!(
+        table.contains("human     david    env DEVLORE_TOKEN_HUMAN  ok"),
+        "{table}"
+    );
+}
+
+// [#9-AC13]
+#[test]
+fn check_with_only_the_human_configured_checks_the_human() {
+    let scene = Scene::new().with_human().with_identities(None);
+    let out = scene.check(&[]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "IDENTITY  ACCOUNT  SOURCE                   STATUS\n\
+         human     david    env DEVLORE_TOKEN_HUMAN  ok\n"
+    );
+
+    // Neither identities nor a human: nothing to check.
+    let scene = Scene::new().with_identities(None);
+    let out = scene.check(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("no identities (identities.*) and no `human` in the config"),
+        "{}",
+        stderr(&out)
+    );
+}
+
 #[test]
 fn check_flags_a_wrong_account_and_exits_0_when_all_pass() {
     let scene = Scene::new();

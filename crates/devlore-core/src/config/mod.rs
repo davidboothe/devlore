@@ -27,9 +27,11 @@
 //! use `--set`, which takes keys exactly
 //! (`--set roles.spec-reviewer.agent=claude`). Values of both are parsed as
 //! YAML, so `true` is a boolean, `[a, b]` a list and an empty value `null`.
-//! A plain word is a string. A value that isn't valid YAML (`[a,`, or a bare
-//! `*`, which YAML reads as an alias) is an error naming the variable or
-//! flag; quote it to set it as a string (`--set 'branches.task_prefix="*"'`).
+//! A plain word is a string. A value that isn't valid YAML is an error naming
+//! the variable or flag: an unfinished `[a,`, or a value starting with a YAML
+//! indicator such as `*` (an alias, so also globs like `*.md`), `&`, `!`,
+//! `@`, `%` or `` ` ``. Quote it to set it as a string, for example
+//! `--set 'branches.task_prefix="*"'` or `DEVLORE_CONFIG__X='"*.md"'`.
 
 pub mod diagnostic;
 pub mod json_schema;
@@ -518,7 +520,7 @@ fn apply_override(
                         d.message.trim_start_matches("invalid YAML: ")
                     ),
                     &at,
-                    "quote a string that isn't plain YAML, e.g. key='\"*\"'",
+                    "quote a string that isn't plain YAML, e.g. '\"*.md\"'",
                 ));
                 return;
             }

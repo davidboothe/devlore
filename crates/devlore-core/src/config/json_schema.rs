@@ -3,7 +3,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::file_shape;
+use super::preset_shape;
 use super::schema::{Field, Shape};
 
 /// The JSON Schema (draft 2020-12) for a devlore config file.
@@ -11,9 +11,11 @@ use super::schema::{Field, Shape};
 /// Any key may be `null`, which removes it from lower layers. Each key's
 /// scope is given as `x-devlore-scope` (`shared` or `personal`); the schema
 /// can't express where a key is set, so shared keys at personal layers are
-/// caught only by devlore itself.
+/// caught only by devlore itself. Likewise `name` is accepted in any file,
+/// since presets and project files share this schema, but the resolver
+/// allows it only in a preset.
 pub fn json_schema() -> Value {
-    let Shape::Object(fields) = file_shape() else {
+    let Shape::Object(fields) = preset_shape() else {
         unreachable!("a config file is an object");
     };
     let mut schema = Map::new();

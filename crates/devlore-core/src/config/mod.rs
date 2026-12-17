@@ -136,9 +136,15 @@ pub struct Resolved {
     pub config: Config,
 }
 
-/// The shape of a config file: every key of [`Config`], plus `name`, which
-/// names a preset and is never part of the resolved config.
-pub fn file_shape() -> Shape {
+/// The shape of a preset file: every key of [`Config`], plus `name`, which
+/// names the preset and is never part of the resolved config. Every other
+/// layer is checked against [`Config`]'s shape alone, so `name` anywhere but
+/// a preset is an unknown key.
+///
+/// The JSON Schema is generated from this shape, because one schema serves
+/// presets and project files alike; it therefore accepts `name` in any file,
+/// and the resolver enforces that only presets may set it.
+pub fn preset_shape() -> Shape {
     let Shape::Object(mut fields) = Config::shape() else {
         unreachable!("Config is an object");
     };
@@ -146,7 +152,7 @@ pub fn file_shape() -> Shape {
         0,
         Field {
             name: "name",
-            doc: "The preset's name. Read only to identify a preset file; never part of the resolved config.".into(),
+            doc: "The preset's name. Allowed only in preset files; never part of the resolved config.".into(),
             scope: Some(Scope::Shared),
             shape: Shape::Str,
         },
@@ -157,13 +163,19 @@ pub fn file_shape() -> Shape {
 /// Resolves config from every layer. Fails with every error found in the
 /// layers, or with the first `extends` error.
 pub fn resolve(inputs: &Inputs, presets: &dyn PresetLoader) -> Result<Resolved, ConfigError> {
-    let shape = file_shape();
+    let shape = Config::shape();
+    let preset_shape = preset_shape();
     let mut errors = Vec::new();
 
     let mut parse_layer = |source: Source| -> Option<Node> {
+        let layer_shape = if source.layer == Layer::Preset {
+            &preset_shape
+        } else {
+            &shape
+        };
         match tree::parse(&Arc::new(source)) {
             Ok(node) => {
-                validate::validate_layer(&node, &shape, &mut errors);
+                validate::validate_layer(&node, layer_shape, &mut errors);
                 Some(node)
             }
             Err(d) => {

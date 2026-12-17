@@ -820,7 +820,6 @@ fn removal_error(
     )
 }
 
-// [#8-AC9]
 #[test]
 fn null_role_in_user_layer_cant_remove_its_shared_extension() {
     let inputs = Inputs {
@@ -844,7 +843,6 @@ fn null_role_in_user_layer_cant_remove_its_shared_extension() {
     );
 }
 
-// [#8-AC9]
 #[test]
 fn null_roles_in_user_layer_cant_remove_shared_extensions() {
     let inputs = Inputs {
@@ -861,7 +859,6 @@ fn null_roles_in_user_layer_cant_remove_shared_extensions() {
     );
 }
 
-// [#8-AC9]
 #[test]
 fn null_role_with_set_or_env_cant_remove_its_shared_extension() {
     let project = file(
@@ -1026,4 +1023,74 @@ fn every_personal_layer_that_removes_a_shared_value_is_reported() {
         err(&inputs, &Presets::default()),
         format!("{user}\n\n{local}")
     );
+}
+
+#[test]
+fn name_in_a_project_file_is_an_unknown_key() {
+    let inputs = Inputs {
+        project: file(PROJECT, "version: 1\nname: content-planner\n"),
+        ..Inputs::default()
+    };
+    assert_eq!(
+        err(&inputs, &Presets::default()),
+        "error: unknown key `name`
+  --> .devlore/config.yaml:2:1
+   |
+ 2 | name: content-planner
+   | ^^^^ not a key devlore knows"
+    );
+}
+
+#[test]
+fn name_in_user_local_env_and_flag_is_an_unknown_key() {
+    let inputs = Inputs {
+        user: file(USER, "launcher: local\nname: mine\n"),
+        ..Inputs::default()
+    };
+    assert_eq!(
+        err(&inputs, &Presets::default()),
+        "error: unknown key `name`
+  --> ~/.config/devlore/config.yaml:2:1
+   |
+ 2 | name: mine
+   | ^^^^ not a key devlore knows"
+    );
+    let inputs = Inputs {
+        local: file(LOCAL, "name: here\n"),
+        ..Inputs::default()
+    };
+    let out = err(&inputs, &Presets::default());
+    assert!(
+        out.starts_with("error: unknown key `name`\n  --> .devlore/config.local.yaml:1:1"),
+        "{out}"
+    );
+    let inputs = Inputs {
+        env: vec![("DEVLORE_CONFIG__NAME".into(), "x".into())],
+        flags: vec!["name=y".into()],
+        ..Inputs::default()
+    };
+    assert_eq!(
+        err(&inputs, &Presets::default()),
+        "error: unknown key `name`
+  --> DEVLORE_CONFIG__NAME
+   = not a key devlore knows
+
+error: unknown key `name`
+  --> --set name=y
+   = not a key devlore knows"
+    );
+}
+
+#[test]
+fn name_in_a_preset_is_accepted_and_not_resolved() {
+    let presets = Presets::default().with(".devlore/presets/studio.yaml", STUDIO_PRESET);
+    let inputs = Inputs {
+        project: file(PROJECT, STUDIO_PROJECT),
+        ..Inputs::default()
+    };
+    assert!(STUDIO_PRESET.contains("name: studio"));
+    assert!(BASE.contains("name: base"));
+    let r = ok(&inputs, &presets);
+    assert_eq!(get(&r, "name"), None);
+    assert!(!flat(&r.tree, false).lines().any(|l| l.starts_with("name:")));
 }

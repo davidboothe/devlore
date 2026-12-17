@@ -91,6 +91,53 @@ fn resolves_as_project(path: &Path) -> bool {
     resolve(&inputs, &EmptyPresets).is_ok()
 }
 
+/// Serves one file as the preset `./preset.yaml`; anything it extends is
+/// empty.
+struct OnePreset(String);
+
+impl PresetLoader for OnePreset {
+    fn load(&self, from: &str, reference: &PresetRef) -> Result<PresetFile, String> {
+        if from == ".devlore/config.yaml" {
+            return Ok(PresetFile {
+                id: "preset".into(),
+                origin: devlore_core::config::PresetOrigin::File {
+                    path: ".devlore/preset.yaml".into(),
+                },
+                text: self.0.clone(),
+            });
+        }
+        EmptyPresets.load(from, reference)
+    }
+}
+
+/// Resolves the file as a preset that a project extends.
+fn resolves_as_preset(path: &Path) -> bool {
+    let inputs = Inputs {
+        project: Some(FileInput {
+            path: ".devlore/config.yaml".into(),
+            id: ".devlore/config.yaml".into(),
+            text: "extends: ./preset.yaml\n".into(),
+        }),
+        ..Inputs::default()
+    };
+    resolve(&inputs, &OnePreset(fs::read_to_string(path).unwrap())).is_ok()
+}
+
+/// Presets (bundled, or a fixture named `*-preset.yaml`) resolve as presets;
+/// every other fixture as a project file.
+fn resolves(path: &Path, preset: bool) -> bool {
+    if preset {
+        resolves_as_preset(path)
+    } else {
+        resolves_as_project(path)
+    }
+}
+
+fn is_preset_fixture(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.to_string_lossy().ends_with("-preset.yaml"))
+}
+
 // [#8-AC14]
 #[test]
 fn bundled_presets_pass_the_schema() {
@@ -102,11 +149,7 @@ fn bundled_presets_pass_the_schema() {
             .map(|e| e.to_string())
             .collect();
         assert!(errors.is_empty(), "{}: {errors:?}", path.display());
-        assert!(
-            resolves_as_project(&path),
-            "{} doesn't resolve",
-            path.display()
-        );
+        assert!(resolves(&path, true), "{} doesn't resolve", path.display());
     }
 }
 
@@ -122,7 +165,7 @@ fn valid_fixtures_pass_the_schema() {
             .collect();
         assert!(errors.is_empty(), "{}: {errors:?}", path.display());
         assert!(
-            resolves_as_project(&path),
+            resolves(&path, is_preset_fixture(&path)),
             "{} doesn't resolve",
             path.display()
         );
@@ -140,7 +183,12 @@ fn invalid_fixtures_fail_the_schema() {
             "{} passed the schema",
             path.display()
         );
-        assert!(!resolves_as_project(&path), "{} resolved", path.display());
+        assert!(!resolves(&path, false), "{} resolved", path.display());
+        assert!(
+            !resolves(&path, true),
+            "{} resolved as a preset",
+            path.display()
+        );
     }
 }
 

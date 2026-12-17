@@ -146,7 +146,8 @@ fn unknown_fields_survive_a_round_trip_and_close_no_comment_early() {
         kind: EventKind::FixCheck,
         fields: object(json!({
             "finding": "R1.1",
-            "added_by_a_newer_binary": { "nested": ["-->", "line\nbreak"] },
+            "added_by_a_newer_binary": { "nested": ["-->", "--!>", "a--!>b-->c", "line\nbreak"] },
+            "also--!>in-a-key": "x",
         })),
         body: "Fix holds.\n".into(),
     };
@@ -157,6 +158,7 @@ fn unknown_fields_survive_a_round_trip_and_close_no_comment_early() {
         "<!-- devlore:v1 {\"id\":\"ev_01JF8ZK3M5N7Q9R1S3T5V7X9Z1\",\"kind\":\"fix_check\","
     ));
     assert_eq!(marker.matches("-->").count(), 1, "{marker}");
+    assert_eq!(marker.matches("--!>").count(), 0, "{marker}");
     assert_eq!(parse(&comment), Parsed::Event(event));
 }
 
@@ -172,6 +174,7 @@ fn json_value() -> impl Strategy<Value = Value> {
             .prop_map(Value::from),
         any::<String>().prop_map(Value::from),
         "[-> <!]{0,8}".prop_map(Value::from),
+        "(-->|--!>|[-!> a]){0,6}".prop_map(Value::from),
     ];
     leaf.prop_recursive(3, 24, 4, |inner| {
         prop_oneof![
@@ -188,11 +191,12 @@ fn event() -> impl Strategy<Value = Event> {
         "ev_[0-9A-HJKMNP-TV-Z]{26}",
         prop::sample::select(EventKind::ALL.to_vec()),
         prop::collection::btree_map(
-            any::<String>().prop_filter("not id or kind", |k| k != "id" && k != "kind"),
+            prop_oneof![any::<String>(), "(--!>|-->|[-!>k]){0,4}"]
+                .prop_filter("not id or kind", |k| k != "id" && k != "kind"),
             json_value(),
             0..6,
         ),
-        any::<String>(),
+        prop_oneof![any::<String>(), "(--!>|-->|[a\n]){0,6}"],
     )
         .prop_map(|(id, kind, fields, body)| Event {
             id,

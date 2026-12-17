@@ -231,7 +231,8 @@ impl Event {
     /// The marker line, without a newline.
     ///
     /// The JSON is one line (serde_json escapes newlines in strings), and any
-    /// `-->` inside a string is written as `--\u003e` so it can't close the
+    /// `-->` or `--!>` inside a string is written as `--\u003e` or
+    /// `--!\u003e` so it can't close the
     /// HTML comment early. Fields are written in key order, after `id` and
     /// `kind`.
     pub fn marker(&self) -> String {
@@ -253,7 +254,11 @@ impl Event {
             json.push(',');
             json.push_str(&rest[1..]);
         }
-        let json = json.replace(MARKER_END, "--\\u003e");
+        // `-->` and `--!>` both close an HTML comment (HTML5); `>` can only
+        // occur inside a JSON string here, where `\u003e` means the same.
+        let json = json
+            .replace(MARKER_END, "--\\u003e")
+            .replace("--!>", "--!\\u003e");
         format!("{MARKER_START}{VERSION} {json} {MARKER_END}")
     }
 

@@ -1,5 +1,4 @@
 # Every key devlore knows, set once.
-name: kitchen-sink
 version: 1
 extends: base
 devlore: ">=0.4"

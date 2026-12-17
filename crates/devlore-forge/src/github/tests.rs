@@ -1063,6 +1063,41 @@ fn merge_that_never_answers_and_did_not_merge_keeps_the_error() {
     script.assert_done();
 }
 
+// [#9-AC9]
+#[test]
+fn merge_refused_for_a_head_that_moved_back_is_head_moved() {
+    // The head moved A -> B, GitHub refused the merge with 409, and the
+    // head moved back to A before the PR was re-read.
+    let script = scripted();
+    let path = format!("{REPO}/pulls/5");
+    script
+        .expect(
+            Method::Get,
+            &path,
+            Reply::json(200, pull_json("abc", json!(true))),
+        )
+        .expect(
+            Method::Put,
+            &format!("{path}/merge"),
+            Reply::json(409, json!({"message": "Head branch was modified"})),
+        )
+        .expect(
+            Method::Get,
+            &path,
+            Reply::json(200, pull_json("abc", json!(true))),
+        );
+    let (gh, _) = forge(&script);
+    let err = gh.merge(5, MergeMethod::Squash, "abc").unwrap_err();
+    assert_eq!(
+        err,
+        ForgeError::HeadMoved {
+            expected: "abc".into(),
+            actual: ForgeError::HEAD_MOVED_BACK.into(),
+        }
+    );
+    script.assert_done();
+}
+
 fn posted_review(id: u64, body: &str) -> Value {
     json!({"id": id, "user": {"login": "devlore-bot"}, "body": body,
            "state": "COMMENTED", "commit_id": "abc"})

@@ -985,6 +985,82 @@ fn review_reply_keeps_the_side_of_the_original_comment() {
 }
 
 #[test]
+fn a_posted_review_whose_comments_cannot_be_read_back_is_still_posted() {
+    let script = Arc::new(ScriptedTransport::new());
+    let body = event_comment();
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, SHA, true)),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, review_json(1, "COMMENT", &body.render(), 1)),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            Reply::json(404, json!({ "message": "not found" })),
+        );
+    let review = forge(&script)
+        .review_submit(
+            3,
+            &NewReview {
+                body: body.clone(),
+                state: ReviewState::Comment,
+                comments: vec![NewInlineComment {
+                    path: "src/a.rs".into(),
+                    line: 4,
+                    body: "one".into(),
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(review.id, 1);
+    // The comments as sent, with id 0: not known until `reviews` reads them.
+    assert_eq!(
+        review.comments,
+        [ReviewComment {
+            id: 0,
+            author: "reviewer".into(),
+            path: "src/a.rs".into(),
+            line: 4,
+            body: "one".into(),
+        }]
+    );
+    // Posted once, and not looked for or re-posted.
+    script.assert_done();
+}
+
+#[test]
+fn review_reply_to_a_comment_without_a_line_fails_before_posting() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            // `position` and `original_position` both 0.
+            Reply::json(200, json!([review_comment_json(8, 0, "x")])),
+        );
+    let err = forge(&script)
+        .review_reply(3, 8, &NewComment::plain("agreed"))
+        .unwrap_err();
+    assert!(matches!(err, ForgeError::Invalid { .. }), "{err:?}");
+    assert!(
+        script.requests().iter().all(|r| r.method != Method::Post),
+        "nothing is posted"
+    );
+    script.assert_done();
+}
+
+#[test]
 fn a_review_post_that_failed_midway_discards_our_pending_review_before_reposting() {
     let body = event_comment();
     let mut ours = review_json(5, "PENDING", "", 1);

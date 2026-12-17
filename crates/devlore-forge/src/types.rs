@@ -255,6 +255,10 @@ pub struct NewReview {
 /// An inline review comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewComment {
+    /// The forge's id for the comment. 0 means not known yet: a review
+    /// whose inline comments could not be read back after it was posted
+    /// returns the comments it sent with id 0, and
+    /// [`Forge::reviews`](crate::Forge::reviews) reads the real ids.
     pub id: u64,
     pub author: String,
     pub path: String,

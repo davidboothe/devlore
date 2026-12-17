@@ -833,6 +833,13 @@ impl Forge for GitHubForge {
                 status: 405,
                 message,
             } => ForgeError::NotMergeable { message },
+            // With `sha` set, 409 means the head did not match it. The head
+            // reads as expected again, so it moved away and back: which head
+            // GitHub saw is not known.
+            ForgeError::Rejected { status: 409, .. } => ForgeError::HeadMoved {
+                expected: expected_head.to_string(),
+                actual: ForgeError::HEAD_MOVED_BACK.to_string(),
+            },
             other => other,
         })
     }

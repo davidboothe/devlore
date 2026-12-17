@@ -40,6 +40,11 @@ pub enum ForgeError {
     /// The issue, PR, comment, label, ... doesn't exist (HTTP 404).
     NotFound { what: String },
     /// `merge` was called with a head that is no longer the PR's head.
+    ///
+    /// `actual` is the head the forge reported. When the forge refused the
+    /// merge because the head did not match but the head read afterwards is
+    /// `expected` again (it moved away and back), the head it saw is not
+    /// known and `actual` is [`ForgeError::HEAD_MOVED_BACK`].
     HeadMoved { expected: String, actual: String },
     /// The forge refused to merge (conflicts, failing protection, closed PR).
     NotMergeable { message: String },
@@ -66,6 +71,11 @@ pub enum ForgeError {
 pub type Result<T, E = ForgeError> = std::result::Result<T, E>;
 
 impl ForgeError {
+    /// The `actual` of a [`ForgeError::HeadMoved`] whose head the forge saw
+    /// is not known: the forge refused the merge for a head mismatch, but
+    /// the head read afterwards matched the expected one again.
+    pub const HEAD_MOVED_BACK: &'static str = "unknown (head changed and moved back)";
+
     /// Whether the server may have acted on the request even though it
     /// failed: a timeout, a connection error or a 5xx. A non-idempotent write
     /// that fails this way must be checked for before it's retried

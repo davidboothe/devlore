@@ -299,8 +299,34 @@ impl GiteaForge {
                     &self.path(&format!("/pulls/{n}/reviews")),
                     body,
                 )?;
-                self.review_with_comments(n, raw)?.ok_or_else(|| {
-                    ForgeError::decode(format!("review on #{n} came back without a state"))
+                let Some(state) = review_state(&raw.state) else {
+                    return Err(ForgeError::decode(format!(
+                        "review on #{n} came back without a state"
+                    )));
+                };
+                // The review is posted: from here on a failed read may not
+                // turn this into a failure, or `create_once` would look for
+                // it and a caller would report a review that exists as
+                // failed.
+                let author = login_of(raw.user.as_ref());
+                let comments = if raw.comments_count == Some(0) {
+                    Vec::new()
+                } else {
+                    match self.review_comments(n, raw.id) {
+                        Ok(comments) => comments,
+                        // Reading the inline comments back failed: return
+                        // the ones we sent, with id 0 (not known yet;
+                        // `reviews` reads them with their ids).
+                        Err(_) => sent_inline_comments(body, &author),
+                    }
+                };
+                Ok(Review {
+                    id: raw.id,
+                    author,
+                    state,
+                    body: raw.body,
+                    commit_sha: raw.commit_id.filter(|s| !s.is_empty()),
+                    comments,
                 })
             },
             |id| {
@@ -812,16 +838,22 @@ impl Forge for GiteaForge {
 
     fn review_reply(&self, n: u64, comment_id: u64, reply: &NewComment) -> Result<ReviewComment> {
         let original = self.raw_review_comment(n, comment_id)?;
-        let head = self.raw_pr(n)?.head.sha;
         let text = reply.render();
         // Same side as the original: Gitea reports a comment on the old
         // side of the diff with `position` 0 and its line in
         // `original_position`, and takes it back as `old_position`.
         let inline = if original.position > 0 {
             json!({ "path": original.path, "body": text, "new_position": original.position })
-        } else {
+        } else if original.original_position > 0 {
             json!({ "path": original.path, "body": text, "old_position": original.original_position })
+        } else {
+            // No line on either side (a file-level comment, or one Gitea
+            // lost the line of): `old_position: 0` would not anchor anywhere.
+            return Err(ForgeError::invalid(format!(
+                "review comment {comment_id} on #{n} has no line to reply at"
+            )));
         };
+        let head = self.raw_pr(n)?.head.sha;
         let body = json!({
             "body": "",
             "event": "COMMENT",
@@ -1179,6 +1211,28 @@ impl RawPr {
     }
 }
 
+/// The inline comments of a review request body (as `post_review` takes
+/// it), as the review comments they become, with id 0: not known yet,
+/// [`Forge::reviews`] reads them with their ids.
+fn sent_inline_comments(body: &Value, author: &str) -> Vec<ReviewComment> {
+    let text = |c: &Value, key: &str| c[key].as_str().unwrap_or_default().to_string();
+    body["comments"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|c| ReviewComment {
+            id: 0,
+            author: author.to_string(),
+            path: text(c, "path"),
+            line: c["new_position"]
+                .as_u64()
+                .or_else(|| c["old_position"].as_u64())
+                .unwrap_or(0),
+            body: text(c, "body"),
+        })
+        .collect()
+}
 #[derive(Debug, Clone, Deserialize)]
 struct RawReview {
     id: u64,

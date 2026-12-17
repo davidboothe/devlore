@@ -9,12 +9,14 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // rust-embed tracks the files it embeds, but not files added later.
+    println!("cargo:rerun-if-changed=../../content");
 
     let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
 
     let info = match (
         in_own_repo(&manifest_dir),
-        git(&manifest_dir, &["rev-parse", "--short", "HEAD"]),
+        git(&manifest_dir, &["rev-parse", "--short=7", "HEAD"]),
         git(&manifest_dir, &["log", "-1", "--format=%cs"]),
     ) {
         (true, Some(sha), Some(date)) => format!("{sha} {date}"),

@@ -55,6 +55,18 @@ fn version_names_crate_version_commit_and_date() {
         .strip_prefix(&prefix)
         .and_then(|rest| rest.strip_suffix(")\n"))
         .unwrap_or_else(|| panic!("unexpected --version output: {stdout:?}"));
+    if inner == "unknown commit" {
+        // Only a build outside this repository's checkout (e.g. a source
+        // archive) may lack the commit.
+        let toplevel =
+            git(&["rev-parse", "--show-toplevel"]).and_then(|t| std::fs::canonicalize(t).ok());
+        assert_ne!(
+            toplevel,
+            std::fs::canonicalize(workspace_root()).ok(),
+            "built in this repository's checkout but no commit was recorded"
+        );
+        return;
+    }
     let (sha, date) = inner
         .split_once(' ')
         .unwrap_or_else(|| panic!("no space in {inner:?}"));
@@ -74,7 +86,7 @@ fn version_names_crate_version_commit_and_date() {
 
     // The commit the binary was built from is the checked-out HEAD.
     if let (Some(head), Some(head_date)) = (
-        git(&["rev-parse", "--short", "HEAD"]),
+        git(&["rev-parse", "--short=7", "HEAD"]),
         git(&["log", "-1", "--format=%cs"]),
     ) {
         assert_eq!(sha, head);

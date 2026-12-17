@@ -45,9 +45,9 @@
 //!   list, one `- [ ] #13` line per child (forge.md). `add_child` appends a
 //!   line when the child isn't listed, sending the body's `content_version`
 //!   so Gitea refuses the write (409) if the body changed since it was read;
-//!   then it re-reads and tries again. Without a `content_version` it
-//!   verifies each write by re-reading instead. `children` reads every task-list
-//!   entry `- [ ] #n` / `- [x] #n` in order.
+//!   then it re-reads and tries again. A Gitea that reports no
+//!   `content_version` gets `Unsupported` rather than an unguarded write.
+//!   `children` reads every task-list entry `- [ ] #n` / `- [x] #n` in order.
 //! - **Milestones** are named by id (`MilestoneRef::Number`) or title.
 //!   `issue_list` filters by milestone id itself rather than through
 //!   Gitea's `milestones=` parameter, which tries titles before ids.
@@ -62,9 +62,12 @@
 //!   side and line (`new_position`, or `old_position` for a comment on the
 //!   old side), which Gitea shows in the same conversation. Gitea stores a
 //!   review's inline comments in a pending review before submitting it, so
-//!   after a review POST fails ambiguously and the lookup doesn't find it,
+//!   after a review POST fails with a 5xx and the lookup doesn't find it,
 //!   the account's own pending review is deleted before the re-post (else
 //!   the re-post would absorb it and carry every inline comment twice).
+//!   After a timeout or a connection error the POST may still be running,
+//!   so a review the lookup doesn't find is not re-posted: the call fails
+//!   with the ambiguous error, and a later retry finds it by event id.
 //! - **Statuses** come from `/commits/{sha}/statuses`; the newest status per
 //!   context wins. Gitea's `warning` counts as `Failure` and `skipped` as
 //!   `Success`.
@@ -289,10 +292,11 @@ impl GiteaForge {
     }
 
     /// Posts a review (a JSON body for `POST /pulls/{n}/reviews`) and reads
-    /// it back with its comments. Idempotent by `event_id` like comments.
+    /// it back with its comments. Idempotent by `event_id`, by the rules of
+    /// [`GiteaForge::review_create_once`].
     fn post_review(&self, n: u64, body: &Value, event_id: Option<&str>) -> Result<Review> {
-        create_once(
-            self.http.policy(),
+        self.review_create_once(
+            n,
             event_id,
             || {
                 let raw: RawReview = self.http.send_json(
@@ -330,13 +334,57 @@ impl GiteaForge {
                     comments,
                 })
             },
+            |id, raw| match raw.iter().find(|r| {
+                review_state(&r.state).is_some()
+                    && crate::comment::event_id(&r.body).as_deref() == Some(id)
+            }) {
+                Some(r) => self.review_with_comments(n, r.clone()),
+                None => Ok(None),
+            },
+        )
+    }
+
+    /// [`create_once`] for a review POST (`post`), with the lookup `find`
+    /// given the PR's reviews as [`GiteaForge::raw_reviews`] reads them.
+    ///
+    /// Which ambiguous failures may be re-posted depends on whether Gitea
+    /// answered:
+    /// - A 5xx is an answer: the request is over. A review it left half
+    ///   made (pending) is ours to delete, and then the review is posted
+    ///   again (see [`GiteaForge::discard_own_pending_reviews`]).
+    /// - A timeout or a connection error is not: the POST may still be
+    ///   running on the server. If the lookup doesn't find the review, the
+    ///   POST's own ambiguous error is returned, without a re-post or a
+    ///   delete, and the caller retries later through the lookup. A
+    ///   duplicated review would show every inline comment twice; an
+    ///   ambiguous error is recoverable.
+    fn review_create_once<T>(
+        &self,
+        n: u64,
+        event_id: Option<&str>,
+        mut post: impl FnMut() -> Result<T>,
+        mut find: impl FnMut(&str, &[RawReview]) -> Result<Option<T>>,
+    ) -> Result<T> {
+        let unanswered = std::cell::Cell::new(false);
+        create_once(
+            self.http.policy(),
+            event_id,
+            || {
+                let result = post();
+                unanswered.set(matches!(result, Err(ForgeError::Network { .. })));
+                result
+            },
             |id| {
-                let mut raw = self.raw_reviews(n)?;
-                if let Some(i) = raw.iter().position(|r| {
-                    review_state(&r.state).is_some()
-                        && crate::comment::event_id(&r.body).as_deref() == Some(id)
-                }) {
-                    return self.review_with_comments(n, raw.swap_remove(i));
+                let raw = self.raw_reviews(n)?;
+                if let Some(found) = find(id, &raw)? {
+                    return Ok(Some(found));
+                }
+                if unanswered.get() {
+                    // A failed lookup makes `create_once` return the POST's
+                    // own ambiguous error instead of posting again.
+                    return Err(ForgeError::invalid(
+                        "review POST went unanswered: not posting it again",
+                    ));
                 }
                 // Not posted: clear a half-made one before the re-post.
                 self.discard_own_pending_reviews(n, &raw)?;
@@ -356,14 +404,14 @@ impl GiteaForge {
     ///
     /// Gitea creates a review by first storing each inline comment in a
     /// pending review, then submitting it. A POST that fails in between
-    /// (a 500, a lost connection) leaves that pending review behind, and
-    /// the next review POST by the same account absorbs it, so a re-post
-    /// would carry every inline comment twice. The review paths call this
-    /// after an ambiguous failure, once the lookup has shown the review
-    /// was not submitted, and before posting again. devlore never leaves a
-    /// review pending on purpose. A POST still running on the server after
-    /// a client timeout can race with this; the lookup's backoff makes
-    /// that unlikely, not impossible.
+    /// with a 500 leaves that pending review behind, and the next review
+    /// POST by the same account absorbs it, so a re-post would carry every
+    /// inline comment twice. The review paths call this only after a 5xx
+    /// (Gitea answered, so the request is over), once the lookup has shown
+    /// the review was not submitted, and before posting again. After a
+    /// timeout or a connection error they don't re-post at all, so this
+    /// never races with a POST still running on the server. devlore never
+    /// leaves a review pending on purpose.
     fn discard_own_pending_reviews(&self, n: u64, reviews: &[RawReview]) -> Result<()> {
         let pending: Vec<&RawReview> = reviews.iter().filter(|r| r.state == "PENDING").collect();
         if pending.is_empty() {
@@ -725,42 +773,40 @@ impl Forge for GiteaForge {
     /// line appended to the new one, up to `BODY_EDIT_ATTEMPTS` times.
     ///
     /// A Gitea that doesn't report `content_version` can't refuse a stale
-    /// write, so each PATCH is verified instead: the body is read again,
-    /// and if the child's line is missing (a concurrent write replaced
-    /// ours) it is appended to that fresh body, within the same attempt
-    /// limit. This leaves a race: an edit that lands between our read and
-    /// our PATCH is overwritten by it and goes unnoticed, because the
-    /// re-read body is then exactly what we wrote.
+    /// write, so an edit made meanwhile could be lost without notice:
+    /// `add_child` fails with [`ForgeError::Unsupported`] instead, before
+    /// writing anything. Gitea 28.x always reports it.
     fn add_child(&self, parent: u64, child: u64) -> Result<()> {
         if parent == child {
             return Err(ForgeError::invalid(format!(
                 "issue #{parent} can't be its own child"
             )));
         }
-        let mut issue = self.raw_issue(parent)?;
         for _ in 0..BODY_EDIT_ATTEMPTS {
+            let issue = self.raw_issue(parent)?;
             let body = issue.body.unwrap_or_default();
             // Also how a PATCH that landed before its answer was lost ends:
             // the client's retry gets 409, and the re-read finds the line.
             if task_list_children(&body).contains(&child) {
                 return Ok(());
             }
-            let mut patch = json!({ "body": append_task_list_child(&body, child) });
-            let versioned = issue.content_version.is_some();
-            if let Some(version) = issue.content_version {
-                patch["content_version"] = json!(version);
-            }
+            let Some(version) = issue.content_version else {
+                return Err(ForgeError::Unsupported {
+                    what: format!(
+                        "Gitea did not return content_version for #{parent}; add_child \
+                         needs Gitea's optimistic lock (Gitea 1.19+/28.x)"
+                    ),
+                });
+            };
+            let patch = json!({
+                "body": append_task_list_child(&body, child),
+                "content_version": version,
+            });
             match self.send_body(Method::Patch, &format!("/issues/{parent}"), &patch) {
-                // Gitea checked the version: the line is in.
-                Ok(()) if versioned => return Ok(()),
-                // Unversioned: the re-read below verifies the write.
-                Ok(()) | Err(ForgeError::Rejected { status: 409, .. }) => {}
+                Ok(()) => return Ok(()),
+                Err(ForgeError::Rejected { status: 409, .. }) => continue,
                 Err(e) => return Err(e),
             }
-            issue = self.raw_issue(parent)?;
-        }
-        if task_list_children(issue.body.as_deref().unwrap_or_default()).contains(&child) {
-            return Ok(());
         }
         Err(ForgeError::Rejected {
             status: 409,
@@ -877,8 +923,8 @@ impl Forge for GiteaForge {
         // Gitea has no reply endpoint: the reply is a one-comment review.
         // Idempotent by the reply's event id, found as the inline comment
         // carrying it (the wrapping review's body is empty).
-        create_once(
-            self.http.policy(),
+        self.review_create_once(
+            n,
             reply.event_id(),
             || {
                 self.post_review(n, &body, None)?
@@ -889,8 +935,7 @@ impl Forge for GiteaForge {
                         ForgeError::decode(format!("reply on #{n} came back without its comment"))
                     })
             },
-            |id| {
-                let raw = self.raw_reviews(n)?;
+            |id, raw| {
                 for r in raw.iter().cloned() {
                     if let Some(review) = self.review_with_comments(n, r)?
                         && let Some(found) = review
@@ -901,8 +946,6 @@ impl Forge for GiteaForge {
                         return Ok(Some(found));
                     }
                 }
-                // Not posted: clear a half-made one before the re-post.
-                self.discard_own_pending_reviews(n, &raw)?;
                 Ok(None)
             },
         )

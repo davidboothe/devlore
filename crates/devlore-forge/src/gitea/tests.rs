@@ -436,64 +436,21 @@ fn add_child_appends_a_task_list_line_to_the_parent_body() {
 
 // [#9-AC7]
 #[test]
-fn add_child_without_a_content_version_verifies_its_write() {
+fn add_child_without_a_content_version_fails_without_writing() {
     let script = Arc::new(ScriptedTransport::new());
-    let path = "/api/v1/repos/o/r/issues/12";
-    script
-        .expect(Method::Get, path, Reply::json(200, issue(12, "Parent.\n")))
-        .expect(
-            Method::Patch,
-            path,
-            Reply::json(201, issue(12, "Parent.\n\n- [ ] #13")),
-        )
-        // A concurrent write replaced ours: #13 is missing.
-        .expect(
-            Method::Get,
-            path,
-            Reply::json(200, issue(12, "Parent, edited.\n")),
-        )
-        .expect(
-            Method::Patch,
-            path,
-            Reply::json(201, issue(12, "Parent, edited.\n\n- [ ] #13")),
-        )
-        .expect(
-            Method::Get,
-            path,
-            Reply::json(200, issue(12, "Parent, edited.\n\n- [ ] #13")),
-        );
-    forge(&script).add_child(12, 13).unwrap();
-    assert_eq!(
-        sent_json(&script, 1),
-        json!({ "body": "Parent.\n\n- [ ] #13" })
+    script.expect(
+        Method::Get,
+        "/api/v1/repos/o/r/issues/12",
+        Reply::json(200, issue(12, "Parent.\n")),
     );
-    // Re-applied on the fresh body, keeping the other edit.
-    assert_eq!(
-        sent_json(&script, 3),
-        json!({ "body": "Parent, edited.\n\n- [ ] #13" })
-    );
-    script.assert_done();
-}
-
-// [#9-AC7]
-#[test]
-fn add_child_without_a_content_version_gives_up_after_the_attempt_limit() {
-    let script = Arc::new(ScriptedTransport::new());
-    let path = "/api/v1/repos/o/r/issues/12";
-    script.expect(Method::Get, path, Reply::json(200, issue(12, "")));
-    for _ in 0..BODY_EDIT_ATTEMPTS {
-        script
-            .expect(
-                Method::Patch,
-                path,
-                Reply::json(201, issue(12, "- [ ] #13")),
-            )
-            .expect(Method::Get, path, Reply::json(200, issue(12, "")));
-    }
     let err = forge(&script).add_child(12, 13).unwrap_err();
+    match &err {
+        ForgeError::Unsupported { what } => assert!(what.contains("content_version"), "{what}"),
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
     assert!(
-        matches!(err, ForgeError::Rejected { status: 409, .. }),
-        "{err:?}"
+        script.requests().iter().all(|r| r.method != Method::Patch),
+        "no PATCH is sent"
     );
     script.assert_done();
 }
@@ -948,7 +905,7 @@ fn review_submit_sends_native_state_and_new_positions() {
     script.assert_done();
 }
 
-// [#9-AC3]
+// [#9-AC3] [#9-AC10]
 #[test]
 fn review_reply_after_lost_response_returns_the_stored_reply() {
     let reply = event_comment();
@@ -1131,6 +1088,139 @@ fn review_reply_to_a_comment_without_a_line_fails_before_posting() {
     script.assert_done();
 }
 
+/// A review to submit: an event body and one inline comment.
+fn one_comment_review() -> NewReview {
+    NewReview {
+        body: event_comment(),
+        state: ReviewState::Comment,
+        comments: vec![NewInlineComment {
+            path: "src/a.rs".into(),
+            line: 1,
+            body: "one".into(),
+        }],
+    }
+}
+
+// [#9-AC10]
+#[test]
+fn a_review_post_that_timed_out_and_is_not_found_is_not_reposted() {
+    // Ours, still pending: the POST may still be running on the server.
+    let mut ours = review_json(5, "PENDING", "", 1);
+    ours["user"] = user("reviewer");
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, SHA, true)),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::timeout(),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([ours])),
+        );
+    let err = forge(&script)
+        .review_submit(3, &one_comment_review())
+        .unwrap_err();
+    assert!(
+        matches!(err, ForgeError::Network { .. }) && err.is_ambiguous(),
+        "{err:?}"
+    );
+    let count = |m: Method| script.requests().iter().filter(|r| r.method == m).count();
+    assert_eq!(count(Method::Post), 1, "not re-posted");
+    assert_eq!(count(Method::Delete), 0, "the pending review is left alone");
+    script.assert_done();
+}
+
+// [#9-AC10]
+#[test]
+fn a_review_post_that_timed_out_but_landed_is_returned() {
+    let review = one_comment_review();
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, SHA, true)),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::timeout(),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(
+                200,
+                json!([review_json(6, "COMMENT", &review.body.render(), 1)]),
+            ),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/6/comments",
+            Reply::json(200, json!([review_comment_json(9, 1, "one")])),
+        );
+    let got = forge(&script).review_submit(3, &review).unwrap();
+    assert_eq!(got.id, 6);
+    assert_eq!(got.comments.len(), 1);
+    script.assert_done();
+}
+
+// [#9-AC10]
+#[test]
+fn a_reply_post_that_timed_out_and_is_not_found_is_not_reposted() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, SHA, true)),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::timeout(),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
+        );
+    let err = forge(&script)
+        .review_reply(3, 8, &event_comment())
+        .unwrap_err();
+    assert!(err.is_ambiguous(), "{err:?}");
+    let posts = script
+        .requests()
+        .iter()
+        .filter(|r| r.method == Method::Post)
+        .count();
+    assert_eq!(posts, 1, "not re-posted");
+    script.assert_done();
+}
+
+// [#9-AC10]
 #[test]
 fn a_review_post_that_failed_midway_discards_our_pending_review_before_reposting() {
     let body = event_comment();
@@ -1201,6 +1291,7 @@ fn a_review_post_that_failed_midway_discards_our_pending_review_before_reposting
     script.assert_done();
 }
 
+// [#9-AC10]
 #[test]
 fn a_reply_post_that_failed_midway_discards_our_pending_review_before_reposting() {
     let reply = event_comment();

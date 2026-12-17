@@ -9,6 +9,9 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+# float_roundtrip: a parsed event must equal the one that was serialized.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+proptest.workspace = true

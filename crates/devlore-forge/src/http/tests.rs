@@ -155,6 +155,30 @@ fn github_secondary_limit_is_a_403_with_retry_after() {
 }
 
 #[test]
+fn secondary_limit_without_retry_after_is_recognized_only_when_configured() {
+    let body = json!({"message": "You have exceeded a secondary rate limit."});
+    // Not configured (Gitea): a bare 403 is Forbidden, not retried.
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(Method::Get, "/api/v1/x", Reply::json(403, body.clone()));
+    let (client, sleeps) = make_client(&script);
+    let err = client.get_json::<serde_json::Value>("/x").unwrap_err();
+    assert!(matches!(err, ForgeError::Forbidden { .. }), "{err:?}");
+    assert!(secs(&sleeps).is_empty());
+
+    // Configured: waited out with the configured wait, on 403 and 429.
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(Method::Get, "/api/v1/x", Reply::json(403, body.clone()))
+        .expect(Method::Get, "/api/v1/x", Reply::json(429, body))
+        .expect(Method::Get, "/api/v1/x", Reply::json(200, json!([])));
+    let (client, sleeps) = make_client(&script);
+    let client = client.with_secondary_rate_limit(Duration::from_secs(60));
+    let _: serde_json::Value = client.get_json("/x").unwrap();
+    assert_eq!(secs(&sleeps), [60, 60]);
+    script.assert_done();
+}
+
+#[test]
 fn primary_limit_waits_until_reset_or_gives_up_when_too_long() {
     let script = Arc::new(ScriptedTransport::new());
     script.expect(
@@ -487,4 +511,64 @@ fn fault_transport_accepts_then_loses_the_response() {
     // The GET is retried after the injected 502 and reaches the inner script,
     // which has nothing left: an out-of-script error.
     assert!(matches!(err, Some(ForgeError::Network { .. })), "{err:?}");
+}
+
+#[test]
+fn get_all_pages_by_total_count_when_there_is_no_link() {
+    // Gitea's labels: `X-Total-Count`, no `Link`.
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/labels?state=all&limit=2",
+            Reply::json(200, json!([1, 2])).with_header("x-total-count", "5"),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/labels?state=all&limit=2&page=2",
+            Reply::json(200, json!([3, 4])).with_header("x-total-count", "5"),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/labels?state=all&limit=2&page=3",
+            Reply::json(200, json!([5])).with_header("x-total-count", "5"),
+        );
+    let (client, _) = make_client(&script);
+    let all: Vec<u32> = client.get_all("/labels?state=all&limit=2").unwrap();
+    assert_eq!(all, [1, 2, 3, 4, 5]);
+    script.assert_done();
+}
+
+#[test]
+fn get_all_stops_at_the_total_or_an_empty_page() {
+    // Everything in one page (Gitea's comments ignore `limit`): no more
+    // requests.
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        "/api/v1/c?limit=2",
+        Reply::json(200, json!([1, 2, 3])).with_header("x-total-count", "3"),
+    );
+    let (client, _) = make_client(&script);
+    let all: Vec<u32> = client.get_all("/c?limit=2").unwrap();
+    assert_eq!(all, [1, 2, 3]);
+    script.assert_done();
+
+    // A count that overstates (items deleted meanwhile): an empty page ends it.
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/c?limit=2",
+            Reply::json(200, json!([1, 2])).with_header("x-total-count", "9"),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/c?limit=2&page=2",
+            Reply::json(200, json!([])).with_header("x-total-count", "9"),
+        );
+    let (client, _) = make_client(&script);
+    let all: Vec<u32> = client.get_all("/c?limit=2").unwrap();
+    assert_eq!(all, [1, 2]);
+    script.assert_done();
 }

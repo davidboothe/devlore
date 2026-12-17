@@ -14,13 +14,17 @@
 //!   read after a write is never stale.
 //! - **Rate limits.** [`HttpClient`] retries 429s and 403s with
 //!   `Retry-After` or `x-ratelimit-remaining: 0`. GitHub can also answer a
-//!   secondary limit with a bare 403 ("You have exceeded a secondary rate
-//!   limit"); this backend waits a minute and retries those itself, as
-//!   GitHub's docs ask.
+//!   secondary limit with a bare 403 or 429 ("You have exceeded a secondary
+//!   rate limit"); this backend turns on
+//!   [`HttpClient::with_secondary_rate_limit`], so the client waits a
+//!   minute for those, as GitHub's docs ask, in its one retry loop.
 //! - **Reviews** by the machine account are always `COMMENT` reviews:
 //!   GitHub doesn't let a PR's author approve or request changes, and the
 //!   machine account authors both ([`Capabilities::native_review_state`] is
 //!   false). Inline comments go on the new side (`side: RIGHT`).
+//!   `review_submit` reads the inline comments back only when it sent some;
+//!   if that read fails after the POST succeeded, it still returns the
+//!   review, with the comments it sent and id 0 (unknown until `reviews`).
 //! - **Parent/child** is native sub-issues ([`Capabilities::native_sub_issues`]).
 //! - **Merges** check the head first and pass it as `sha`, so a push in
 //!   between fails with [`ForgeError::HeadMoved`] instead of merging.
@@ -50,9 +54,9 @@ use crate::forge::Forge;
 use crate::http::{HttpClient, Method, Request, Response};
 use crate::idempotent;
 use crate::types::{
-    Capabilities, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec, LabelsEnsured,
-    MergeMethod, MergeResult, Milestone, MilestoneRef, NewIssue, NewPr, NewReview, Pr, PrState,
-    Review, ReviewComment, User, normalize_color,
+    Capabilities, CheckState, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec,
+    LabelsEnsured, MergeMethod, MergeResult, Milestone, MilestoneRef, NewIssue, NewPr, NewReview,
+    Pr, PrState, Review, ReviewComment, User, normalize_color,
 };
 use etag::{Cached, EtagCache};
 use wire::{
@@ -119,7 +123,8 @@ impl GitHubForge {
         GitHubForge {
             http: http
                 .with_header("Accept", ACCEPT)
-                .with_header("X-GitHub-Api-Version", API_VERSION),
+                .with_header("X-GitHub-Api-Version", API_VERSION)
+                .with_secondary_rate_limit(SECONDARY_LIMIT_WAIT),
             owner: owner.to_string(),
             repo: repo.to_string(),
             etags: EtagCache::new(token_hash),
@@ -157,25 +162,10 @@ impl GitHubForge {
 
     // HTTP
 
-    /// Sends `request`, retrying a bare-403 secondary rate limit (one
-    /// without `Retry-After`, which [`HttpClient`] doesn't see as a limit).
+    /// Sends `request` through the client, which retries rate limits
+    /// (secondary ones included) and ambiguous failures on one budget.
     fn send(&self, request: Request) -> Result<Response> {
-        let policy = self.http.policy();
-        let mut attempt = 0;
-        loop {
-            match self.http.send(request.clone()) {
-                Err(ForgeError::Forbidden { message }) if is_secondary_limit(&message) => {
-                    if attempt >= policy.max_retries || SECONDARY_LIMIT_WAIT > policy.max_wait {
-                        return Err(ForgeError::RateLimited {
-                            retry_after: Some(SECONDARY_LIMIT_WAIT),
-                        });
-                    }
-                    policy.sleep(SECONDARY_LIMIT_WAIT);
-                    attempt += 1;
-                }
-                other => return other,
-            }
-        }
+        self.http.send(request)
     }
 
     /// GETs `path` (or an absolute URL) through the ETag cache: sends
@@ -293,6 +283,13 @@ impl GitHubForge {
         })
     }
 
+    /// The issues of a relationship list that are in this repository.
+    /// Filter before [`GitHubForge::issues_in`]: an issue in another repo
+    /// with the same number must not land in the number → id cache.
+    fn only_this_repo(&self, list: Vec<GhIssue>) -> Vec<GhIssue> {
+        list.into_iter().filter(|i| self.in_this_repo(i)).collect()
+    }
+
     fn label_exists(&self, name: &str) -> Result<()> {
         match self.get(&self.repo_path(&format!("/labels/{}", segment(name)))) {
             Ok(_) => Ok(()),
@@ -338,11 +335,15 @@ impl GitHubForge {
     }
 }
 
-/// Whether a 403's message is GitHub's secondary rate limit.
-fn is_secondary_limit(message: &str) -> bool {
-    message
-        .to_ascii_lowercase()
-        .contains("secondary rate limit")
+/// How bad a CI state is, for merging two results under one name:
+/// error and failure over pending over success.
+fn severity(state: CheckState) -> u8 {
+    match state {
+        CheckState::Success => 0,
+        CheckState::Pending => 1,
+        CheckState::Failure => 2,
+        CheckState::Error => 3,
+    }
 }
 
 /// `text` percent-encoded for one URL path segment or query value: every
@@ -489,9 +490,8 @@ impl Forge for GitHubForge {
         let list: Vec<GhIssue> =
             self.get_all(&self.repo_path(&format!("/issues/{n}/dependencies/blocked_by")))?;
         let mut numbers: Vec<u64> = self
-            .issues_in(list)
+            .issues_in(self.only_this_repo(list))
             .iter()
-            .filter(|i| self.in_this_repo(i))
             .map(|i| i.number)
             .collect();
         numbers.sort_unstable();
@@ -540,9 +540,8 @@ impl Forge for GitHubForge {
         let list: Vec<GhIssue> =
             self.get_all(&self.repo_path(&format!("/issues/{parent}/sub_issues")))?;
         Ok(self
-            .issues_in(list)
+            .issues_in(self.only_this_repo(list))
             .iter()
-            .filter(|i| self.in_this_repo(i))
             .map(|i| i.number)
             .collect())
     }
@@ -696,7 +695,32 @@ impl Forge for GitHubForge {
             review.body.event_id(),
             || {
                 let created: GhReview = self.write_json(Method::Post, &path, &body)?;
-                let inline = self.review_comments(n, created.id)?;
+                // The review is posted: from here on nothing may turn this
+                // into a failure, or `create_once` would look for it and a
+                // caller would report a review that exists as failed.
+                if review.comments.is_empty() {
+                    return Ok(created.into_review(Vec::new()));
+                }
+                let inline = match self.review_comments(n, created.id) {
+                    Ok(inline) => inline,
+                    // Reading the inline comments back failed: return the
+                    // ones we sent, with id 0 (not known yet; `reviews`
+                    // reads them with their ids).
+                    Err(_) => {
+                        let author = wire::login(&created.user);
+                        review
+                            .comments
+                            .iter()
+                            .map(|c| ReviewComment {
+                                id: 0,
+                                author: author.clone(),
+                                path: c.path.clone(),
+                                line: c.line,
+                                body: c.body.clone(),
+                            })
+                            .collect()
+                    }
+                };
                 Ok(created.into_review(inline))
             },
             |id| self.find_review(n, id),
@@ -738,10 +762,21 @@ impl Forge for GitHubForge {
             let runs: GhCheckRuns = self.http.json(&page)?;
             out.extend(runs.check_runs.into_iter().map(|r| r.into_status()));
         }
-        let mut seen = std::collections::HashSet::new();
-        out.retain(|s| seen.insert(s.name.clone()));
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(out)
+        // A commit status and a check run can share a name: keep the worse
+        // state, so a failing check run is never hidden behind a passing
+        // status (or the other way round).
+        let mut by_name: std::collections::BTreeMap<String, CheckStatus> =
+            std::collections::BTreeMap::new();
+        for status in out {
+            match by_name.get_mut(&status.name) {
+                Some(seen) if severity(status.state) > severity(seen.state) => *seen = status,
+                Some(_) => {}
+                None => {
+                    by_name.insert(status.name.clone(), status);
+                }
+            }
+        }
+        Ok(by_name.into_values().collect())
     }
 
     fn merge(&self, n: u64, method: MergeMethod, expected_head: &str) -> Result<MergeResult> {

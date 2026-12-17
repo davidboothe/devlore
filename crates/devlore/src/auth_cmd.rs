@@ -169,9 +169,12 @@ fn configured_user<'a>(config: &'a Config, who: &Principal) -> Option<(&'a str, 
 }
 
 /// `None` when `login` is the account `who` should be, else why not.
+/// Forge logins (GitHub's and Gitea's) are case-insensitive, so `David` and
+/// `david` are the same account.
 fn wrong_account(config: &Config, who: &Principal, login: &str) -> Option<String> {
     let (want, key) = configured_user(config, who)?;
-    (want != login).then(|| format!("signed in as `{login}`, but {key} is `{want}`"))
+    (!want.eq_ignore_ascii_case(login))
+        .then(|| format!("signed in as `{login}`, but {key} is `{want}`"))
 }
 
 /// The token request for `name`: `human` is the human (the `human` key),
@@ -430,6 +433,32 @@ mod tests {
              reviewer  -        env DEVLORE_TOKEN_REVIEWER  401 Unauthorized: token rejected\n\
              human     david    gh auth token               ok\n"
         );
+    }
+
+    #[test]
+    fn wrong_account_ignores_login_case() {
+        use devlore_core::config::model::{Human, Identity};
+        let config = Config {
+            identities: Some(
+                [(
+                    "agent".to_string(),
+                    Identity {
+                        user: Some("Devlore-Bot".into()),
+                    },
+                )]
+                .into(),
+            ),
+            human: Some(Human {
+                user: Some("David".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let agent = Principal::Identity("agent".into());
+        assert_eq!(wrong_account(&config, &agent, "devlore-bot"), None);
+        assert_eq!(wrong_account(&config, &Principal::Human, "DAVID"), None);
+        assert!(wrong_account(&config, &agent, "someone-else").is_some());
+        assert!(wrong_account(&config, &Principal::Human, "davidx").is_some());
     }
 
     #[test]

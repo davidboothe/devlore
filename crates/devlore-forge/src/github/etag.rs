@@ -18,6 +18,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -135,26 +137,44 @@ impl EtagCache {
     }
 }
 
-/// Writes `entry` to `path` atomically (a temp file, then a rename), owner
-/// read/write only on Unix.
+/// Tells concurrent writers in one process apart: each write gets its own
+/// temp file.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A temp file name next to `path` that no other write uses: the process
+/// id, a per-process counter and the clock.
+fn temp_path(path: &Path) -> PathBuf {
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    path.with_extension(format!("json.{}.{n}.{nanos}.tmp", std::process::id()))
+}
+
+/// Writes `entry` to `path` atomically (a temp file of its own, then a
+/// rename), owner read/write only on Unix. The temp file is created with
+/// `create_new`, so two writers never share one, and it is removed if the
+/// write or the rename fails.
 fn write_file(dir: &Path, path: &Path, entry: &Cached) -> std::io::Result<()> {
     create_dir(dir)?;
     let json = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let tmp = temp_path(path);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        file.write_all(&json)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
+    let mut file = options.open(&tmp)?;
+    let written = file.write_all(&json).and_then(|()| file.sync_all());
+    drop(file);
+    written
+        .and_then(|()| fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
 }
 
 fn create_dir(dir: &Path) -> std::io::Result<()> {
@@ -166,4 +186,70 @@ fn create_dir(dir: &Path) -> std::io::Result<()> {
         builder.mode(0o700);
     }
     builder.create(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(body: &str) -> Cached {
+        Cached {
+            url: "https://api.github.com/user".into(),
+            etag: "\"e\"".into(),
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    fn temp_files(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn every_write_gets_its_own_temp_file() {
+        let path = Path::new("/x/abc.json");
+        assert_ne!(temp_path(path), temp_path(path));
+    }
+
+    #[test]
+    fn concurrent_writers_of_one_entry_leave_a_whole_file_and_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("abc.json");
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let dir = dir.path().to_path_buf();
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..20 {
+                        // Bodies of different lengths: a shared temp file
+                        // would interleave or truncate them.
+                        let body = "x".repeat(1 + (i * 20 + j) % 97);
+                        write_file(&dir, &path, &entry(&body)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let cached: Cached = serde_json::from_str(&text).unwrap();
+        assert!(cached.body.chars().all(|c| c == 'x'));
+        assert!(temp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_failed_rename_removes_its_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The target is a non-empty directory: the rename fails.
+        let path = dir.path().join("abc.json");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), b"x").unwrap();
+        assert!(write_file(dir.path(), &path, &entry("b")).is_err());
+        assert!(temp_files(dir.path()).is_empty());
+    }
 }

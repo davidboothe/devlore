@@ -27,6 +27,10 @@ use crate::types::Comment;
 /// `find` runs once more before the error is returned: that last POST may
 /// have landed too. Other failures, and ambiguous failures of a write
 /// without an event id, are returned as they are.
+///
+/// If `find` itself fails, the POST's own ambiguous error is returned, not
+/// the lookup's: what the caller needs to know is that the write may or may
+/// not have landed, not that a list call failed afterwards.
 pub fn create_once<T>(
     policy: &RetryPolicy,
     event_id: Option<&str>,
@@ -49,14 +53,18 @@ pub fn create_once<T>(
             // The last POST may have been stored even though its response
             // was lost: look once more before giving up.
             policy.sleep(policy.backoff(attempt));
-            return match find(id)? {
-                Some(existing) => Ok(existing),
-                None => Err(error),
+            return match find(id) {
+                Ok(Some(existing)) => Ok(existing),
+                Ok(None) | Err(_) => Err(error),
             };
         }
         policy.sleep(policy.backoff(attempt));
-        if let Some(existing) = find(id)? {
-            return Ok(existing);
+        match find(id) {
+            Ok(Some(existing)) => return Ok(existing),
+            Ok(None) => {}
+            // Can't tell whether the POST landed: re-posting could write
+            // the event twice, so stop with the POST's ambiguous error.
+            Err(_) => return Err(error),
         }
         attempt += 1;
     }
@@ -218,6 +226,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got, 9);
+        assert_eq!(*posts.borrow(), 4);
+    }
+
+    #[test]
+    fn a_failing_lookup_returns_the_posts_ambiguous_error() {
+        // The lookup after the first failure errors: no re-post, and the
+        // caller sees the POST's timeout, not the lookup's 403.
+        let posts = RefCell::new(0);
+        let err = create_once(
+            &RetryPolicy::instant(),
+            Some(EV),
+            || {
+                *posts.borrow_mut() += 1;
+                Err::<u32, _>(timeout())
+            },
+            |_| {
+                Err(ForgeError::Forbidden {
+                    message: "lookup".into(),
+                })
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, timeout());
+        assert_eq!(*posts.borrow(), 1);
+
+        // The same for the final lookup, after the retries are used up.
+        let posts = RefCell::new(0);
+        let finds = RefCell::new(0);
+        let err = create_once(
+            &RetryPolicy::instant(),
+            Some(EV),
+            || {
+                *posts.borrow_mut() += 1;
+                Err::<u32, _>(timeout())
+            },
+            |_| {
+                *finds.borrow_mut() += 1;
+                if *finds.borrow() == 4 {
+                    Err(ForgeError::Server {
+                        status: 500,
+                        message: "lookup".into(),
+                    })
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, timeout());
         assert_eq!(*posts.borrow(), 4);
     }
 

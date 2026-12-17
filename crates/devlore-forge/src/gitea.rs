@@ -27,10 +27,14 @@
 //! - **Issues** are `/repos/{o}/{r}/issues`. Gitea serves PRs there too;
 //!   reads filter them out (`pull_request` is set), and `issue_get` on a PR
 //!   number is `NotFound`. Label writes go by id: names are looked up in the
-//!   repo's labels.
-//! - **Comments** are listed with `?limit=50`, following `Link` pages (Gitea
-//!   28.4.0 returns an issue's comments in one page, but the client follows
-//!   `rel="next"` if one comes). `comment_create` goes through
+//!   repo's labels. `issue_labels` adds with the additive
+//!   `POST /issues/{n}/labels` and removes label by label, never replacing
+//!   the whole set, so a concurrent label change is not lost.
+//! - **Lists** are read with `?limit=50`, following `Link` pages, or, where
+//!   Gitea 28.4.0 sends only `X-Total-Count` (labels, milestones, reviews),
+//!   `page=2, 3, …` until the count is reached ([`HttpClient::get_all`]).
+//!   An issue's comments come in one page whatever the limit.
+//! - **Comments**: `comment_create` goes through
 //!   [`create_once`], so a POST whose response is lost is not repeated.
 //! - **Blockers** are Gitea's native issue dependencies:
 //!   `POST`/`DELETE /issues/{n}/dependencies` with body
@@ -39,9 +43,13 @@
 //!   edge or removing a missing one, so both read the current list first.
 //! - **Children** have no native support: the parent's body holds a task
 //!   list, one `- [ ] #13` line per child (forge.md). `add_child` appends a
-//!   line when the child isn't listed; `children` reads every task-list
+//!   line when the child isn't listed, sending the body's `content_version`
+//!   so Gitea refuses the write (409) if the body changed since it was read;
+//!   then it re-reads and tries again. `children` reads every task-list
 //!   entry `- [ ] #n` / `- [x] #n` in order.
 //! - **Milestones** are named by id (`MilestoneRef::Number`) or title.
+//!   `issue_list` filters by milestone id itself rather than through
+//!   Gitea's `milestones=` parameter, which tries titles before ids.
 //! - **PRs**: `pr_get` polls briefly while Gitea hasn't settled `mergeable`
 //!   yet. `merge` reads the head first and fails with `HeadMoved` before
 //!   asking Gitea, and also passes `head_commit_id`, so a push between the
@@ -49,8 +57,13 @@
 //! - **Reviews** keep their native state (`APPROVED`, `REQUEST_CHANGES`,
 //!   `COMMENT`); inline comments are placed with `new_position` (the line in
 //!   the new file). Gitea has no API to reply to an inline comment, so
-//!   `review_reply` posts a one-comment `COMMENT` review on the same file and
-//!   line, which Gitea shows in the same conversation.
+//!   `review_reply` posts a one-comment `COMMENT` review on the same file,
+//!   side and line (`new_position`, or `old_position` for a comment on the
+//!   old side), which Gitea shows in the same conversation. Gitea stores a
+//!   review's inline comments in a pending review before submitting it, so
+//!   after a review POST fails ambiguously and the lookup doesn't find it,
+//!   the account's own pending review is deleted before the re-post (else
+//!   the re-post would absorb it and carry every inline comment twice).
 //! - **Statuses** come from `/commits/{sha}/statuses`; the newest status per
 //!   context wins. Gitea's `warning` counts as `Failure` and `skipped` as
 //!   `Success`.
@@ -81,6 +94,10 @@ const PAGE: &str = "limit=50";
 /// and how long it waits between reads.
 const MERGEABLE_POLLS: u32 = 5;
 const MERGEABLE_WAIT: Duration = Duration::from_millis(400);
+
+/// How many times `add_child` re-reads and re-writes a parent body that
+/// changed under it.
+const BODY_EDIT_ATTEMPTS: u32 = 5;
 
 /// A [`Forge`] on one Gitea repository, acting as the account whose token
 /// the [`HttpClient`] holds. See the module docs.
@@ -233,6 +250,24 @@ impl GiteaForge {
             .collect())
     }
 
+    /// Inline comment `comment_id` on PR `n` as Gitea returns it, with
+    /// both positions (which side of the diff it is on).
+    fn raw_review_comment(&self, n: u64, comment_id: u64) -> Result<RawReviewComment> {
+        for review in self.raw_reviews(n)? {
+            if review_state(&review.state).is_none() || review.comments_count == Some(0) {
+                continue;
+            }
+            let comments: Vec<RawReviewComment> =
+                self.get(&format!("/pulls/{n}/reviews/{}/comments", review.id))?;
+            if let Some(found) = comments.into_iter().find(|c| c.id == comment_id) {
+                return Ok(found);
+            }
+        }
+        Err(ForgeError::not_found(format!(
+            "review comment {comment_id} on #{n}"
+        )))
+    }
+
     fn review_with_comments(&self, n: u64, raw: RawReview) -> Result<Option<Review>> {
         let Some(state) = review_state(&raw.state) else {
             return Ok(None);
@@ -269,12 +304,58 @@ impl GiteaForge {
                 })
             },
             |id| {
-                Ok(self
-                    .reviews(n)?
-                    .into_iter()
-                    .find(|r| crate::comment::event_id(&r.body).as_deref() == Some(id)))
+                let mut raw = self.raw_reviews(n)?;
+                if let Some(i) = raw.iter().position(|r| {
+                    review_state(&r.state).is_some()
+                        && crate::comment::event_id(&r.body).as_deref() == Some(id)
+                }) {
+                    return self.review_with_comments(n, raw.swap_remove(i));
+                }
+                // Not posted: clear a half-made one before the re-post.
+                self.discard_own_pending_reviews(n, &raw)?;
+                Ok(None)
             },
         )
+    }
+
+    /// Every review on PR `n` as Gitea lists it, pending ones included
+    /// (Gitea shows a pending review to its author only).
+    fn raw_reviews(&self, n: u64) -> Result<Vec<RawReview>> {
+        self.get_all(&format!("/pulls/{n}/reviews"))
+    }
+
+    /// Deletes this account's pending reviews on PR `n` (from `reviews`,
+    /// as [`GiteaForge::raw_reviews`] read them).
+    ///
+    /// Gitea creates a review by first storing each inline comment in a
+    /// pending review, then submitting it. A POST that fails in between
+    /// (a 500, a lost connection) leaves that pending review behind, and
+    /// the next review POST by the same account absorbs it, so a re-post
+    /// would carry every inline comment twice. The review paths call this
+    /// after an ambiguous failure, once the lookup has shown the review
+    /// was not submitted, and before posting again. devlore never leaves a
+    /// review pending on purpose. A POST still running on the server after
+    /// a client timeout can race with this; the lookup's backoff makes
+    /// that unlikely, not impossible.
+    fn discard_own_pending_reviews(&self, n: u64, reviews: &[RawReview]) -> Result<()> {
+        let pending: Vec<&RawReview> = reviews.iter().filter(|r| r.state == "PENDING").collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // An admin sees other accounts' pending reviews: only delete ours.
+        let me = self.whoami()?.login;
+        for review in pending {
+            if !login_of(review.user.as_ref()).eq_ignore_ascii_case(&me) {
+                continue;
+            }
+            let path = self.path(&format!("/pulls/{n}/reviews/{}", review.id));
+            match self.http.send(self.http.request(Method::Delete, &path)) {
+                // Gone already: a retried DELETE that had landed.
+                Ok(_) | Err(ForgeError::NotFound { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -436,11 +517,13 @@ impl Forge for GiteaForge {
         wanted.sort();
         wanted.dedup();
         if issue.labels != wanted && !label_ids.is_empty() {
-            self.send_body(
-                Method::Put,
-                &format!("/issues/{n}/labels"),
-                &json!({ "labels": label_ids }),
-            )?;
+            // Additive, like `issue_labels`: never replaces the set.
+            let request = self
+                .http
+                .request(Method::Post, &self.path(&format!("/issues/{n}/labels")))
+                .json(&json!({ "labels": label_ids }))?
+                .idempotent();
+            self.http.send(request)?;
             issue = self.issue_get(n)?;
         }
         if let Some(m) = new.milestone
@@ -472,40 +555,50 @@ impl Forge for GiteaForge {
         )
     }
 
+    /// Adds with `POST /issues/{n}/labels` (additive) and removes with
+    /// one `DELETE /issues/{n}/labels/{id}` per label, so labels someone
+    /// else adds or removes meanwhile are kept: nothing writes the whole
+    /// set from a snapshot.
     fn issue_labels(&self, n: u64, add: &[&str], remove: &[&str]) -> Result<()> {
         if add.is_empty() && remove.is_empty() {
             return Ok(());
         }
         let issue = self.raw_issue(n)?;
+        let current: Vec<&RawLabel> = issue.labels.iter().flatten().collect();
         let add_ids = if add.is_empty() {
             Vec::new()
         } else {
             self.label_ids(&self.repo_labels()?, add)?
         };
-        let mut ids: Vec<u64> = issue
-            .labels
-            .iter()
-            .flatten()
-            .filter(|l| !remove.contains(&l.name.as_str()) || add.contains(&l.name.as_str()))
-            .map(|l| l.id)
+        let mut missing: Vec<u64> = add_ids
+            .into_iter()
+            .filter(|id| !current.iter().any(|l| l.id == *id))
             .collect();
-        for id in add_ids {
-            if !ids.contains(&id) {
-                ids.push(id);
+        missing.sort_unstable();
+        missing.dedup();
+        if !missing.is_empty() {
+            let request = self
+                .http
+                .request(Method::Post, &self.path(&format!("/issues/{n}/labels")))
+                .json(&json!({ "labels": missing }))?
+                // Adding a label twice is harmless: safe to retry.
+                .idempotent();
+            self.http.send(request)?;
+        }
+        // Removing a label the issue doesn't have is a 204 too, so a
+        // retried DELETE is harmless.
+        let mut removed = Vec::new();
+        for label in current {
+            let name = label.name.as_str();
+            if remove.contains(&name) && !add.contains(&name) && !removed.contains(&label.id) {
+                self.http.send(self.http.request(
+                    Method::Delete,
+                    &self.path(&format!("/issues/{n}/labels/{}", label.id)),
+                ))?;
+                removed.push(label.id);
             }
         }
-        let mut current: Vec<u64> = issue.labels.iter().flatten().map(|l| l.id).collect();
-        current.sort_unstable();
-        let mut target = ids.clone();
-        target.sort_unstable();
-        if current == target {
-            return Ok(());
-        }
-        self.send_body(
-            Method::Put,
-            &format!("/issues/{n}/labels"),
-            &json!({ "labels": ids }),
-        )
+        Ok(())
     }
 
     fn issue_list(&self, q: &IssueQuery) -> Result<Vec<Issue>> {
@@ -515,9 +608,9 @@ impl Forge for GiteaForge {
             let names: Vec<String> = q.labels.iter().map(|l| enc(l)).collect();
             rest.push_str(&format!("&labels={}", names.join(",")));
         }
-        if let Some(m) = q.milestone {
-            rest.push_str(&format!("&milestones={m}"));
-        }
+        // No `milestones=` filter: Gitea reads each value as a milestone
+        // title first and only then as an id, so the id 5 would select a
+        // milestone titled "5". The milestone is filtered by id below.
         let raw: Vec<RawIssue> = self.get_all(&rest)?;
         let mut issues = Vec::new();
         for r in raw {
@@ -598,18 +691,44 @@ impl Forge for GiteaForge {
         ))
     }
 
+    /// Appends `- [ ] #child` to the parent's body with Gitea's optimistic
+    /// lock: the PATCH carries the `content_version` that was read, and
+    /// Gitea refuses it (409) if the body changed since (another
+    /// `add_child`, a human's edit). Then the body is read again and the
+    /// line appended to the new one, up to [`BODY_EDIT_ATTEMPTS`] times. A
+    /// Gitea that doesn't report `content_version` gets an unconditional
+    /// PATCH.
     fn add_child(&self, parent: u64, child: u64) -> Result<()> {
         if parent == child {
             return Err(ForgeError::invalid(format!(
                 "issue #{parent} can't be its own child"
             )));
         }
-        let issue = self.raw_issue(parent)?;
-        let body = issue.body.unwrap_or_default();
-        if task_list_children(&body).contains(&child) {
-            return Ok(());
+        for _ in 0..BODY_EDIT_ATTEMPTS {
+            let issue = self.raw_issue(parent)?;
+            let body = issue.body.unwrap_or_default();
+            // Also how a PATCH that landed before its answer was lost ends:
+            // the client's retry gets 409, and the re-read finds the line.
+            if task_list_children(&body).contains(&child) {
+                return Ok(());
+            }
+            let mut patch = json!({ "body": append_task_list_child(&body, child) });
+            if let Some(version) = issue.content_version {
+                patch["content_version"] = json!(version);
+            }
+            match self.send_body(Method::Patch, &format!("/issues/{parent}"), &patch) {
+                Ok(()) => return Ok(()),
+                Err(ForgeError::Rejected { status: 409, .. }) => continue,
+                Err(e) => return Err(e),
+            }
         }
-        self.issue_edit_body(parent, &append_task_list_child(&body, child))
+        Err(ForgeError::Rejected {
+            status: 409,
+            message: format!(
+                "issue #{parent}'s body kept changing: #{child} not added after \
+                 {BODY_EDIT_ATTEMPTS} attempts"
+            ),
+        })
     }
 
     fn milestone_get(&self, m: &MilestoneRef) -> Result<Milestone> {
@@ -664,7 +783,7 @@ impl Forge for GiteaForge {
     }
 
     fn reviews(&self, n: u64) -> Result<Vec<Review>> {
-        let raw: Vec<RawReview> = self.get_all(&format!("/pulls/{n}/reviews"))?;
+        let raw = self.raw_reviews(n)?;
         let mut reviews = Vec::new();
         for r in raw {
             if let Some(review) = self.review_with_comments(n, r)? {
@@ -692,19 +811,22 @@ impl Forge for GiteaForge {
     }
 
     fn review_reply(&self, n: u64, comment_id: u64, reply: &NewComment) -> Result<ReviewComment> {
-        let original = self
-            .reviews(n)?
-            .into_iter()
-            .flat_map(|r| r.comments)
-            .find(|c| c.id == comment_id)
-            .ok_or_else(|| ForgeError::not_found(format!("review comment {comment_id} on #{n}")))?;
+        let original = self.raw_review_comment(n, comment_id)?;
         let head = self.raw_pr(n)?.head.sha;
         let text = reply.render();
+        // Same side as the original: Gitea reports a comment on the old
+        // side of the diff with `position` 0 and its line in
+        // `original_position`, and takes it back as `old_position`.
+        let inline = if original.position > 0 {
+            json!({ "path": original.path, "body": text, "new_position": original.position })
+        } else {
+            json!({ "path": original.path, "body": text, "old_position": original.original_position })
+        };
         let body = json!({
             "body": "",
             "event": "COMMENT",
             "commit_id": head,
-            "comments": [{ "path": original.path, "body": text, "new_position": original.line }],
+            "comments": [inline],
         });
         // Gitea has no reply endpoint: the reply is a one-comment review.
         // Idempotent by the reply's event id, found as the inline comment
@@ -722,11 +844,20 @@ impl Forge for GiteaForge {
                     })
             },
             |id| {
-                Ok(self
-                    .reviews(n)?
-                    .into_iter()
-                    .flat_map(|r| r.comments)
-                    .find(|c| crate::comment::event_id(&c.body).as_deref() == Some(id)))
+                let raw = self.raw_reviews(n)?;
+                for r in raw.iter().cloned() {
+                    if let Some(review) = self.review_with_comments(n, r)?
+                        && let Some(found) = review
+                            .comments
+                            .into_iter()
+                            .find(|c| crate::comment::event_id(&c.body).as_deref() == Some(id))
+                    {
+                        return Ok(Some(found));
+                    }
+                }
+                // Not posted: clear a half-made one before the re-post.
+                self.discard_own_pending_reviews(n, &raw)?;
+                Ok(None)
             },
         )
     }
@@ -806,7 +937,21 @@ impl Forge for GiteaForge {
                         message: format!("{status}: {message}"),
                     });
                 }
-                Err(e) if e.is_ambiguous() && self.raw_pr(n)?.merged => break,
+                Err(e) if e.is_ambiguous() => {
+                    // No answer: the merge may have happened. Only a merge
+                    // of the head we checked counts as ours.
+                    let now = self.raw_pr(n)?;
+                    if !now.merged {
+                        return Err(e);
+                    }
+                    if now.head.sha != expected_head {
+                        return Err(ForgeError::HeadMoved {
+                            expected: expected_head.to_string(),
+                            actual: now.head.sha,
+                        });
+                    }
+                    break;
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -863,7 +1008,7 @@ fn nullable<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::E
     Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct RawUser {
     login: String,
 }
@@ -914,6 +1059,10 @@ struct RawIssue {
     user: Option<RawUser>,
     #[serde(default)]
     pull_request: Option<Value>,
+    /// Bumped on every body edit; a PATCH that sends it is refused with 409
+    /// when the body changed since.
+    #[serde(default)]
+    content_version: Option<u64>,
 }
 
 impl RawIssue {
@@ -1030,7 +1179,7 @@ impl RawPr {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct RawReview {
     id: u64,
     #[serde(default)]

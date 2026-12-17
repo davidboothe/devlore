@@ -388,6 +388,64 @@ fn secondary_rate_limit_that_persists_is_rate_limited() {
 }
 
 #[test]
+fn secondary_limits_and_timeouts_share_one_retry_budget() {
+    let script = scripted();
+    let secondary = || {
+        Reply::json(
+            403,
+            json!({"message": "You have exceeded a secondary rate limit."}),
+        )
+    };
+    script
+        .expect(Method::Get, "/user", Reply::timeout())
+        .expect(Method::Get, "/user", secondary())
+        .expect(Method::Get, "/user", Reply::timeout())
+        .expect(Method::Get, "/user", secondary());
+    let (gh, sleeps) = forge(&script);
+    assert_eq!(
+        gh.whoami().unwrap_err(),
+        ForgeError::RateLimited {
+            retry_after: Some(Duration::from_secs(60))
+        }
+    );
+    // One attempt plus the policy's 3 retries, whatever failed: not a fresh
+    // budget after each secondary limit.
+    assert_eq!(script.requests().len(), 4);
+    assert_eq!(
+        waits(&sleeps),
+        [
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+            Duration::from_secs(4)
+        ]
+    );
+    script.assert_done();
+}
+
+#[test]
+fn a_secondary_limit_429_without_retry_after_waits_a_minute() {
+    let script = scripted();
+    script
+        .expect(
+            Method::Get,
+            "/user",
+            Reply::json(
+                429,
+                json!({"message": "You have exceeded a secondary rate limit."}),
+            ),
+        )
+        .expect(
+            Method::Get,
+            "/user",
+            Reply::json(200, json!({"login": "devlore-bot"})),
+        );
+    let (gh, sleeps) = forge(&script);
+    assert_eq!(gh.whoami().unwrap().login, "devlore-bot");
+    assert_eq!(waits(&sleeps), [Duration::from_secs(60)]);
+    script.assert_done();
+}
+
+#[test]
 fn a_plain_403_is_forbidden_and_not_retried() {
     let script = scripted();
     script.expect(
@@ -715,6 +773,36 @@ fn blockers_from_other_repos_are_left_out() {
     assert_eq!(gh.blockers(42).unwrap(), [41, 43]);
 }
 
+#[test]
+fn a_foreign_issue_with_the_same_number_does_not_poison_the_id_cache() {
+    // Issue 41 in another repo is listed as a blocker and as a child; its
+    // id must not become the id of this repo's #41.
+    let script = scripted();
+    let mut foreign = issue_json(9000041, 41);
+    foreign["repository_url"] = json!("https://api.github.com/repos/octo/elsewhere");
+    script
+        .expect(
+            Method::Get,
+            &format!("{REPO}/issues/42/dependencies/blocked_by"),
+            Reply::json(200, json!([foreign.clone()])),
+        )
+        .expect(
+            Method::Get,
+            &format!("{REPO}/issues/12/sub_issues"),
+            Reply::json(200, json!([foreign])),
+        )
+        .expect(
+            Method::Get,
+            &format!("{REPO}/issues/41"),
+            Reply::json(200, issue_json(2000041, 41)),
+        );
+    let (gh, _) = forge(&script);
+    assert_eq!(gh.blockers(42).unwrap(), Vec::<u64>::new());
+    assert_eq!(gh.children(12).unwrap(), Vec::<u64>::new());
+    assert_eq!(gh.global_id(41).unwrap(), 2000041);
+    script.assert_done();
+}
+
 // [#9-AC7]
 #[test]
 fn children_are_native_sub_issues_by_global_id() {
@@ -975,6 +1063,92 @@ fn merge_that_never_answers_and_did_not_merge_keeps_the_error() {
     script.assert_done();
 }
 
+fn posted_review(id: u64, body: &str) -> Value {
+    json!({"id": id, "user": {"login": "devlore-bot"}, "body": body,
+           "state": "COMMENTED", "commit_id": "abc"})
+}
+
+#[test]
+fn a_review_without_inline_comments_is_not_read_back() {
+    let script = scripted();
+    let body = review_event();
+    script.expect(
+        Method::Post,
+        &format!("{REPO}/pulls/5/reviews"),
+        Reply::json(200, posted_review(81, &body.render())),
+    );
+    let (gh, _) = forge(&script);
+    let review = gh
+        .review_submit(
+            5,
+            &NewReview {
+                body,
+                state: ReviewState::Comment,
+                comments: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(review.id, 81);
+    assert!(review.comments.is_empty());
+    script.assert_done();
+}
+
+#[test]
+fn a_failed_read_back_after_a_posted_review_still_returns_the_review() {
+    let script = scripted();
+    let body = review_event();
+    script.expect(
+        Method::Post,
+        &format!("{REPO}/pulls/5/reviews"),
+        Reply::json(200, posted_review(82, &body.render())),
+    );
+    // Reading the inline comments fails, retries included.
+    for _ in 0..4 {
+        script.expect(
+            Method::Get,
+            &format!("{REPO}/pulls/5/reviews/82/comments"),
+            Reply::status(502),
+        );
+    }
+    let (gh, _) = forge(&script);
+    let review = gh
+        .review_submit(
+            5,
+            &NewReview {
+                body,
+                state: ReviewState::Comment,
+                comments: vec![NewInlineComment {
+                    path: "src/lib.rs".into(),
+                    line: 3,
+                    body: "R1.1".into(),
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(review.id, 82);
+    assert_eq!(
+        review
+            .comments
+            .iter()
+            .map(|c| (
+                c.id,
+                c.author.as_str(),
+                c.path.as_str(),
+                c.line,
+                c.body.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [(0, "devlore-bot", "src/lib.rs", 3, "R1.1")]
+    );
+    let posts = script
+        .requests()
+        .iter()
+        .filter(|r| r.method == Method::Post)
+        .count();
+    assert_eq!(posts, 1, "a posted review is never re-posted");
+    script.assert_done();
+}
+
 // [#9-AC10]
 #[test]
 fn reviews_are_comment_events_with_inline_comments_on_the_right_side() {
@@ -1113,6 +1287,52 @@ fn statuses_combine_commit_statuses_and_check_runs() {
             ("contract/pass".to_string(), CheckState::Success),
             ("lint".to_string(), CheckState::Pending),
             ("test".to_string(), CheckState::Success),
+        ]
+    );
+    script.assert_done();
+}
+
+#[test]
+fn a_status_and_a_check_run_with_one_name_keep_the_worse_state() {
+    let script = scripted();
+    script
+        .expect(
+            Method::Get,
+            &format!("{REPO}/commits/abc/status?per_page=100"),
+            Reply::json(
+                200,
+                json!({"state": "success", "sha": "abc", "statuses": [
+                    {"context": "test", "state": "success"},
+                    {"context": "lint", "state": "failure"},
+                    {"context": "build", "state": "pending"}
+                ]}),
+            ),
+        )
+        .expect(
+            Method::Get,
+            &format!("{REPO}/commits/abc/check-runs?per_page=100"),
+            Reply::json(
+                200,
+                json!({"total_count": 3, "check_runs": [
+                    {"name": "test", "status": "completed", "conclusion": "failure"},
+                    {"name": "lint", "status": "completed", "conclusion": "success"},
+                    {"name": "build", "status": "completed", "conclusion": "success"}
+                ]}),
+            ),
+        );
+    let (gh, _) = forge(&script);
+    let got: Vec<(String, CheckState)> = gh
+        .statuses("abc")
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.name, s.state))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("build".to_string(), CheckState::Pending),
+            ("lint".to_string(), CheckState::Failure),
+            ("test".to_string(), CheckState::Failure),
         ]
     );
     script.assert_done();

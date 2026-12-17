@@ -17,7 +17,7 @@ pub(crate) struct GhUser {
     pub login: String,
 }
 
-fn login(user: &Option<GhUser>) -> String {
+pub(crate) fn login(user: &Option<GhUser>) -> String {
     user.as_ref()
         .map_or_else(|| GHOST.to_string(), |u| u.login.clone())
 }

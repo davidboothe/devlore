@@ -101,11 +101,22 @@ impl GitHubFixture {
             HttpClient::new(faults.clone(), API_URL).with_token("Bearer", Token::new(agent_token));
         let reviewer_http =
             HttpClient::new(network, API_URL).with_token("Bearer", Token::new(reviewer_token));
+        let agent = GitHubForge::new(agent_http, owner, repo);
+        let reviewer = GitHubForge::new(reviewer_http, owner, repo);
+        // Two different tokens can still belong to one account: compare the
+        // accounts themselves (logins are case-insensitive on GitHub).
+        let agent_login = agent.whoami().expect("whoami as the agent").login;
+        let reviewer_login = reviewer.whoami().expect("whoami as the reviewer").login;
+        assert!(
+            !agent_login.eq_ignore_ascii_case(&reviewer_login),
+            "DEVLORE_LIVE_GITHUB_REVIEWER_TOKEN belongs to `{reviewer_login}`, the agent's \
+             account: the reviewer must be a second GitHub account"
+        );
         GitHubFixture {
             owner: owner.to_string(),
             repo: repo.to_string(),
-            agent: GitHubForge::new(agent_http, owner, repo),
-            reviewer: GitHubForge::new(reviewer_http, owner, repo),
+            agent,
+            reviewer,
             faults,
         }
     }

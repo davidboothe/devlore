@@ -170,20 +170,98 @@ fn issue_create_sends_label_ids_and_milestone() {
 }
 
 #[test]
-fn issue_labels_replaces_the_set_by_id() {
+fn issue_labels_adds_with_post_and_removes_one_by_one() {
     let script = Arc::new(ScriptedTransport::new());
     let mut current = issue(7, "");
     current["labels"] = json!([{ "id": 4, "name": "a" }, { "id": 5, "name": "b" }]);
     script
-        .expect(Method::Get, "/api/v1/repos/o/r/issues/7", Reply::json(200, current))
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/issues/7",
+            Reply::json(200, current),
+        )
+        // The repo has more labels than one page holds: Gitea pages labels
+        // with `X-Total-Count` and no `Link`.
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/labels?limit=50",
+            Reply::json(
+                200,
+                json!([{ "id": 4, "name": "a" }, { "id": 5, "name": "b" }]),
+            )
+            .with_header("x-total-count", "3"),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/labels?limit=50&page=2",
+            Reply::json(200, json!([{ "id": 6, "name": "c" }])).with_header("x-total-count", "3"),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/issues/7/labels",
+            Reply::json(200, json!([])),
+        )
+        .expect(
+            Method::Delete,
+            "/api/v1/repos/o/r/issues/7/labels/4",
+            Reply::status(204),
+        );
+    // `b` is already there: not sent again.
+    forge(&script).issue_labels(7, &["c", "b"], &["a"]).unwrap();
+    // Only the label to add: the set others may have changed is not sent.
+    assert_eq!(sent_json(&script, 3), json!({ "labels": [6] }));
+    assert!(
+        script.requests()[3].retry_ambiguous,
+        "adding is safe to retry"
+    );
+    script.assert_done();
+}
+
+#[test]
+fn issue_labels_that_change_nothing_write_nothing() {
+    let script = Arc::new(ScriptedTransport::new());
+    let mut current = issue(7, "");
+    current["labels"] = json!([{ "id": 4, "name": "a" }]);
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/issues/7",
+            Reply::json(200, current),
+        )
         .expect(
             Method::Get,
             "/api/v1/repos/o/r/labels",
-            Reply::json(200, json!([{ "id": 4, "name": "a" }, { "id": 5, "name": "b" }, { "id": 6, "name": "c" }])),
-        )
-        .expect(Method::Put, "/api/v1/repos/o/r/issues/7/labels", Reply::json(200, json!([])));
-    forge(&script).issue_labels(7, &["c"], &["a"]).unwrap();
-    assert_eq!(sent_json(&script, 2), json!({ "labels": [5, 6] }));
+            Reply::json(
+                200,
+                json!([{ "id": 4, "name": "a" }, { "id": 5, "name": "b" }]),
+            ),
+        );
+    forge(&script).issue_labels(7, &["a"], &["b"]).unwrap();
+    script.assert_done();
+}
+
+#[test]
+fn issue_list_by_milestone_id_filters_locally_not_by_title() {
+    // Milestone 5 is titled "M"; another milestone (id 9) is titled "5".
+    // Gitea's `milestones=5` would pick the one titled "5": not sent.
+    let mut in_5 = issue(1, "");
+    in_5["milestone"] = json!({ "id": 5, "title": "M", "state": "open" });
+    let mut in_9 = issue(2, "");
+    in_9["milestone"] = json!({ "id": 9, "title": "5", "state": "open" });
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        "/api/v1/repos/o/r/issues?type=issues&state=open&limit=50",
+        Reply::json(200, json!([in_5, in_9, issue(3, "")])),
+    );
+    let got = forge(&script)
+        .issue_list(&IssueQuery {
+            state: Some(IssueState::Open),
+            milestone: Some(5),
+            ..IssueQuery::default()
+        })
+        .unwrap();
+    assert_eq!(got.iter().map(|i| i.number).collect::<Vec<_>>(), [1]);
     script.assert_done();
 }
 
@@ -346,6 +424,87 @@ fn add_child_appends_a_task_list_line_to_the_parent_body() {
         sent_json(&script, 3),
         json!({ "body": "Parent spec.\n\n- [ ] #13\n- [ ] #14" })
     );
+    script.assert_done();
+}
+
+// [#9-AC7]
+#[test]
+fn add_child_sends_the_content_version_and_retries_on_a_concurrent_edit() {
+    let with_version = |body: &str, version: u64| {
+        let mut v = issue(12, body);
+        v["content_version"] = json!(version);
+        v
+    };
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/issues/12",
+            Reply::json(200, with_version("Parent.\n\n- [ ] #13", 3)),
+        )
+        // Someone else added #14 meanwhile: version 3 is stale.
+        .expect(
+            Method::Patch,
+            "/api/v1/repos/o/r/issues/12",
+            Reply::json(409, json!({ "message": "the issue is already changed" })),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/issues/12",
+            Reply::json(200, with_version("Parent.\n\n- [ ] #13\n- [ ] #14", 4)),
+        )
+        .expect(
+            Method::Patch,
+            "/api/v1/repos/o/r/issues/12",
+            Reply::json(
+                201,
+                with_version("Parent.\n\n- [ ] #13\n- [ ] #14\n- [ ] #15", 5),
+            ),
+        );
+    forge(&script).add_child(12, 15).unwrap();
+    assert_eq!(
+        sent_json(&script, 1),
+        json!({ "body": "Parent.\n\n- [ ] #13\n- [ ] #15", "content_version": 3 })
+    );
+    // The other writer's #14 is kept.
+    assert_eq!(
+        sent_json(&script, 3),
+        json!({ "body": "Parent.\n\n- [ ] #13\n- [ ] #14\n- [ ] #15", "content_version": 4 })
+    );
+    script.assert_done();
+}
+
+// [#9-AC7]
+#[test]
+fn add_child_whose_patch_landed_before_a_lost_answer_is_done() {
+    let mut before = issue(12, "");
+    before["content_version"] = json!(1);
+    let mut after = issue(12, "- [ ] #13");
+    after["content_version"] = json!(2);
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/issues/12",
+            Reply::json(200, before),
+        )
+        .expect(
+            Method::Patch,
+            "/api/v1/repos/o/r/issues/12",
+            Reply::timeout(),
+        )
+        // The client's retry: the first PATCH had landed.
+        .expect(
+            Method::Patch,
+            "/api/v1/repos/o/r/issues/12",
+            Reply::json(409, json!({ "message": "the issue is already changed" })),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/issues/12",
+            Reply::json(200, after),
+        );
+    forge(&script).add_child(12, 13).unwrap();
     script.assert_done();
 }
 
@@ -539,6 +698,98 @@ fn merge_refused_after_a_push_is_head_moved() {
     );
 }
 
+#[test]
+fn merge_with_a_lost_answer_counts_only_a_merge_of_the_expected_head() {
+    let merged_pr = |head: &str| {
+        let mut merged = pr(3, head, false);
+        merged["merged"] = json!(true);
+        merged["state"] = json!("closed");
+        merged["merge_commit_sha"] = json!("fff");
+        merged
+    };
+    // Merged, at the head we checked: ours.
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, "abc", true)),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/merge",
+            Reply::timeout(),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, merged_pr("abc")),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, merged_pr("abc")),
+        );
+    let result = forge(&script).merge(3, MergeMethod::Merge, "abc").unwrap();
+    assert_eq!(result.sha.as_deref(), Some("fff"));
+    script.assert_done();
+
+    // Merged, but at another head (pushed and merged by someone else): not
+    // ours.
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, "abc", true)),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/merge",
+            Reply::reset(),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, merged_pr("new")),
+        );
+    let err = forge(&script)
+        .merge(3, MergeMethod::Merge, "abc")
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ForgeError::HeadMoved {
+            expected: "abc".into(),
+            actual: "new".into()
+        }
+    );
+    script.assert_done();
+
+    // Not merged: the original error.
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, "abc", true)),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/merge",
+            Reply::timeout(),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, "abc", true)),
+        );
+    let err = forge(&script)
+        .merge(3, MergeMethod::Merge, "abc")
+        .unwrap_err();
+    assert!(err.is_ambiguous(), "{err:?}");
+    script.assert_done();
+}
+
 fn review_json(id: u64, state: &str, body: &str, count: u64) -> Value {
     json!({
         "id": id, "user": user("reviewer"), "state": state, "body": body,
@@ -685,6 +936,189 @@ fn review_reply_after_lost_response_returns_the_stored_reply() {
         .filter(|r| r.method == Method::Post)
         .count();
     assert_eq!(posts, 1, "the reply is not posted twice");
+}
+
+#[test]
+fn review_reply_keeps_the_side_of_the_original_comment() {
+    for (position, original_position, field, line) in
+        [(0, 20, "old_position", 20), (7, 0, "new_position", 7)]
+    {
+        let reply = NewComment::plain("agreed");
+        let mut original = review_comment_json(8, position, "x");
+        original["original_position"] = json!(original_position);
+        let script = Arc::new(ScriptedTransport::new());
+        script
+            .expect(
+                Method::Get,
+                "/api/v1/repos/o/r/pulls/3/reviews",
+                Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
+            )
+            .expect(
+                Method::Get,
+                "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+                Reply::json(200, json!([original])),
+            )
+            .expect(
+                Method::Get,
+                "/api/v1/repos/o/r/pulls/3",
+                Reply::json(200, pr(3, SHA, true)),
+            )
+            .expect(
+                Method::Post,
+                "/api/v1/repos/o/r/pulls/3/reviews",
+                Reply::json(200, review_json(2, "COMMENT", "", 1)),
+            )
+            .expect(
+                Method::Get,
+                "/api/v1/repos/o/r/pulls/3/reviews/2/comments",
+                Reply::json(200, json!([review_comment_json(9, line, "agreed")])),
+            );
+        let got = forge(&script).review_reply(3, 8, &reply).unwrap();
+        assert_eq!(got.id, 9);
+        assert_eq!(
+            sent_json(&script, 3)["comments"],
+            json!([{ "path": "src/a.rs", "body": "agreed", field: line }]),
+            "{field}"
+        );
+        script.assert_done();
+    }
+}
+
+#[test]
+fn a_review_post_that_failed_midway_discards_our_pending_review_before_reposting() {
+    let body = event_comment();
+    let mut ours = review_json(5, "PENDING", "", 1);
+    ours["user"] = user("reviewer");
+    // An admin sees other accounts' pending reviews: never touched.
+    let mut theirs = review_json(4, "PENDING", "", 1);
+    theirs["user"] = user("someone");
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, SHA, true)),
+        )
+        // Gitea stored the inline comment in a pending review, then failed
+        // to submit it.
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::status(500),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([theirs, ours])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/user",
+            Reply::json(200, user("reviewer")),
+        )
+        .expect(
+            Method::Delete,
+            "/api/v1/repos/o/r/pulls/3/reviews/5",
+            Reply::status(204),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, review_json(6, "COMMENT", &body.render(), 1)),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/6/comments",
+            Reply::json(200, json!([review_comment_json(9, 1, "one")])),
+        );
+    let review = forge(&script)
+        .review_submit(
+            3,
+            &NewReview {
+                body: body.clone(),
+                state: ReviewState::Comment,
+                comments: vec![NewInlineComment {
+                    path: "src/a.rs".into(),
+                    line: 1,
+                    body: "one".into(),
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(review.id, 6);
+    assert_eq!(
+        review.comments.len(),
+        1,
+        "the inline comment is not doubled"
+    );
+    script.assert_done();
+}
+
+#[test]
+fn a_reply_post_that_failed_midway_discards_our_pending_review_before_reposting() {
+    let reply = event_comment();
+    let rendered = reply.render();
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, SHA, true)),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::status(500),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(
+                200,
+                json!([
+                    review_json(1, "COMMENT", "note", 1),
+                    review_json(2, "PENDING", "", 1),
+                ]),
+            ),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/user",
+            Reply::json(200, user("reviewer")),
+        )
+        .expect(
+            Method::Delete,
+            "/api/v1/repos/o/r/pulls/3/reviews/2",
+            Reply::status(204),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, review_json(3, "COMMENT", "", 1)),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/3/comments",
+            Reply::json(200, json!([review_comment_json(10, 4, &rendered)])),
+        );
+    let got = forge(&script).review_reply(3, 8, &reply).unwrap();
+    assert_eq!(got.id, 10);
+    script.assert_done();
 }
 
 #[test]

@@ -403,6 +403,10 @@ pub struct HttpClient {
     headers: Vec<(String, String)>,
     policy: RetryPolicy,
     logger: Option<Logger>,
+    /// The wait for a secondary rate limit that names none
+    /// ([`HttpClient::with_secondary_rate_limit`]); `None` when this forge
+    /// has no such limit.
+    secondary_limit_wait: Option<Duration>,
 }
 
 impl fmt::Debug for HttpClient {
@@ -431,6 +435,7 @@ impl HttpClient {
             headers: Vec::new(),
             policy: RetryPolicy::default(),
             logger: None,
+            secondary_limit_wait: None,
         }
     }
 
@@ -447,6 +452,16 @@ impl HttpClient {
     /// `X-GitHub-Api-Version`, ...).
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Recognizes GitHub's secondary rate limit: a 403 or 429 whose message
+    /// says "secondary rate limit". With a `Retry-After` it is waited out
+    /// like any limit; without one, `wait` is (GitHub's docs ask for at
+    /// least a minute). It is retried in [`HttpClient::send`]'s one loop,
+    /// so it shares the retry budget with timeouts and other limits.
+    pub fn with_secondary_rate_limit(mut self, wait: Duration) -> Self {
+        self.secondary_limit_wait = Some(wait);
         self
     }
 
@@ -517,6 +532,12 @@ impl HttpClient {
     ///   (GitHub's primary and secondary limits): wait `Retry-After` (or
     ///   until `x-ratelimit-reset`, or the backoff) and retry, whatever the
     ///   method, unless the wait exceeds `max_wait`.
+    /// - With [`HttpClient::with_secondary_rate_limit`], a 403 or 429 that
+    ///   says "secondary rate limit" without `Retry-After`: wait the
+    ///   configured time and retry, the same way.
+    ///
+    /// Every retry, whatever its cause, counts against the one
+    /// `max_retries` budget.
     /// - Timeouts, connection errors and 5xx: back off and retry only when
     ///   [`Request::retry_ambiguous`] is set.
     /// - Any other 4xx: never retried.
@@ -601,19 +622,34 @@ impl HttpClient {
         self.json(&self.send(self.request(method, path).json(body)?)?)
     }
 
-    /// GETs `path` and every following page (`Link: rel="next"`), and
-    /// concatenates the JSON arrays. Put the page size in `path`
-    /// (`?per_page=100`, `?limit=50`).
+    /// GETs `path` and every following page, and concatenates the JSON
+    /// arrays. Put the page size in `path` (`?per_page=100`, `?limit=50`).
+    ///
+    /// The next page is the `Link: rel="next"` one. Without a `Link`, a
+    /// response whose `X-Total-Count` is more than the items read so far
+    /// (Gitea 28.4.0 paginates labels, milestones and reviews this way,
+    /// with no `Link`) is followed by the same URL with `page` one higher,
+    /// until the count is reached or a page comes back empty.
     pub fn get_all<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
         let mut items = Vec::new();
         let mut url = self.url(path);
         for _ in 0..MAX_PAGES {
-            let response = self.send(Request::new(Method::Get, url))?;
+            let response = self.send(Request::new(Method::Get, url.clone()))?;
             let mut page: Vec<T> = self.json(&response)?;
+            let page_len = page.len();
             items.append(&mut page);
-            match response.next_link() {
-                Some(next) => url = self.next_page_url(&next)?,
-                None => return Ok(items),
+            if let Some(next) = response.next_link() {
+                url = self.next_page_url(&next)?;
+                continue;
+            }
+            let total = response
+                .header("x-total-count")
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            match total {
+                Some(total) if page_len > 0 && items.len() < total => {
+                    url = next_page_number(&url)?;
+                }
+                _ => return Ok(items),
             }
         }
         Err(ForgeError::decode(format!(
@@ -641,7 +677,7 @@ impl HttpClient {
         if (200..300).contains(&status) || status == 304 {
             return Ok(response);
         }
-        if let Some(retry_after) = rate_limit(&response) {
+        if let Some(retry_after) = rate_limit(&response, self.secondary_limit_wait) {
             return Err(ForgeError::RateLimited { retry_after });
         }
         // Scrub before shortening, so a token cut in half by the shortening
@@ -658,21 +694,28 @@ impl HttpClient {
 }
 
 /// `Some(wait)` when the response is a rate limit: 429, or a 403 carrying
-/// `Retry-After` or `x-ratelimit-remaining: 0`. The wait is `None` when the
-/// forge didn't say how long.
-fn rate_limit(response: &Response) -> Option<Option<Duration>> {
+/// `Retry-After` or `x-ratelimit-remaining: 0`, or (when `secondary_wait`
+/// is set) a 403 that is GitHub's secondary limit. The wait is `None` when
+/// the forge didn't say how long.
+fn rate_limit(response: &Response, secondary_wait: Option<Duration>) -> Option<Option<Duration>> {
     let retry_after = response
         .header("retry-after")
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(Duration::from_secs);
     let exhausted = response.header("x-ratelimit-remaining").map(str::trim) == Some("0");
+    let secondary = secondary_wait
+        .filter(|_| matches!(response.status, 403 | 429) && is_secondary_limit(response));
     let limited = response.status == 429
-        || (response.status == 403 && (response.header("retry-after").is_some() || exhausted));
+        || (response.status == 403
+            && (response.header("retry-after").is_some() || exhausted || secondary.is_some()));
     if !limited {
         return None;
     }
     if retry_after.is_some() {
         return Some(retry_after);
+    }
+    if secondary.is_some() {
+        return Some(secondary);
     }
     let until_reset = exhausted
         .then(|| response.header("x-ratelimit-reset"))
@@ -686,6 +729,33 @@ fn rate_limit(response: &Response) -> Option<Option<Duration>> {
             Duration::from_secs(reset.saturating_sub(now))
         });
     Some(until_reset)
+}
+
+/// `url` with its `page` query parameter one higher (a missing `page` is
+/// page 1), every other parameter kept.
+fn next_page_number(url: &str) -> Result<String> {
+    let mut parsed = url::Url::parse(url)
+        .map_err(|e| ForgeError::decode(format!("can't page through {url}: {e}")))?;
+    let mut page: u64 = 1;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (name, value) in parsed.query_pairs() {
+        if name == "page" {
+            page = value.parse().unwrap_or(1);
+        } else {
+            pairs.push((name.into_owned(), value.into_owned()));
+        }
+    }
+    pairs.push(("page".to_string(), (page + 1).to_string()));
+    parsed.query_pairs_mut().clear().extend_pairs(pairs);
+    Ok(parsed.into())
+}
+
+/// Whether `response` is GitHub's secondary rate limit: its message says
+/// so ("You have exceeded a secondary rate limit").
+fn is_secondary_limit(response: &Response) -> bool {
+    error_message(response)
+        .to_ascii_lowercase()
+        .contains("secondary rate limit")
 }
 
 /// `scheme://host:port` of `url` (with the scheme's default port filled

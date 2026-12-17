@@ -62,6 +62,8 @@ fn shape_schema(shape: &Shape, nullable: bool) -> Value {
         Shape::Str => json!({ "type": typed("string", nullable) }),
         Shape::Int => json!({ "type": typed("integer", nullable) }),
         Shape::Bool => json!({ "type": typed("boolean", nullable) }),
+        Shape::IntConst(n) if nullable => json!({ "anyOf": [{ "const": n }, { "type": "null" }] }),
+        Shape::IntConst(n) => json!({ "const": n }),
         Shape::Enum(values) => {
             let mut values: Vec<Value> = values.iter().map(|v| json!(v)).collect();
             if nullable {

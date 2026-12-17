@@ -233,6 +233,7 @@ fn env_var_sets_a_key() {
     assert_eq!(stderr(&out), "");
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(stdout(&out), "codex\n");
+    insta::assert_snapshot!("env_get_roles_reviewer_agent", stdout(&out));
 }
 
 // [#8-AC15]
@@ -251,6 +252,7 @@ fn show_origin_names_the_env_var() {
     let out = run(&["config", "show", "--origin"]);
     assert_eq!(stderr(&out), "");
     let text = stdout(&out);
+    insta::assert_snapshot!("env_show_origin", text);
     let roles = text.split("\nroles:\n").nth(1).unwrap();
     let reviewer = roles.split("\n  reviewer:\n").nth(1).unwrap();
     assert_eq!(
@@ -265,7 +267,6 @@ fn show_origin_names_the_env_var() {
     );
 }
 
-// [#8-AC9]
 #[test]
 fn loosening_attempt_fails_as_in_the_visuals() {
     let scene = Scene::new();
@@ -289,7 +290,6 @@ fn loosening_attempt_fails_as_in_the_visuals() {
     );
 }
 
-// [#8-AC10]
 #[test]
 fn validate_reports_a_typo_as_in_the_visuals() {
     let scene = Scene::new();
@@ -320,7 +320,6 @@ fn validate_accepts_a_valid_config() {
     assert_eq!(stdout(&out), "config is valid\n");
 }
 
-// [#8-AC12]
 #[test]
 fn extends_cycle_between_local_presets() {
     let scene = Scene::new();
@@ -406,7 +405,6 @@ fn unknown_bundled_preset_is_an_error() {
     );
 }
 
-// [#8-AC14]
 #[test]
 fn schema_prints_the_generated_json_schema() {
     let scene = Scene::new();

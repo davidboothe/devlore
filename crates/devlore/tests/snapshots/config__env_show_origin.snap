@@ -1,0 +1,114 @@
+---
+source: crates/devlore/tests/config.rs
+expression: text
+---
+version: 1                                                                # project (.devlore/config.yaml:1)
+extends: base                                                             # project (.devlore/config.yaml:2)
+project:
+  name: Content Campaign Studio                                           # project (.devlore/config.yaml:3)
+forge:
+  kind: gitea                                                             # project (.devlore/config.yaml:6)
+  url: http://fynix-dev:3000                                              # project (.devlore/config.yaml:7)
+  repo: Fynix/content-planner                                             # project (.devlore/config.yaml:8)
+identities:
+  agent:
+    user: agent                                                           # project (.devlore/config.yaml:11)
+  reviewer:
+    user: reviewer                                                        # project (.devlore/config.yaml:12)
+workflow:
+  brainstorm: true                                                        # preset base
+  drift_check: true                                                       # preset base
+  qa: true                                                                # preset base
+spec:
+  ai_review: required                                                     # preset base
+  ac:
+    levels: [unit, route, story, qa]                                      # preset base
+    test_id_pattern: "\\[#{issue}-AC{n}\\]"                               # preset base
+  lint:
+    code_references: warn                                                 # preset base
+  types:
+    feature:
+      sections:
+        - id: goal                                                        # preset base
+          heading: Goal                                                   # preset base
+          required: true                                                  # preset base
+        - id: decisions                                                   # preset base
+          heading: Decisions                                              # preset base
+          required: true                                                  # preset base
+        - id: constraints                                                 # preset base
+          heading: Constraints                                            # preset base
+          required: true                                                  # preset base
+        - id: visuals                                                     # preset base
+          heading: Visuals                                                # preset base
+          required: when_ui                                               # preset base
+        - id: diagrams                                                    # preset base
+          heading: Diagrams                                               # preset base
+          required: true                                                  # preset base
+          must_contain: mermaid                                           # preset base
+        - id: acs                                                         # preset base
+          heading: Behavior and acceptance criteria                       # preset base
+          required: true                                                  # preset base
+          kind: acceptance_criteria                                       # preset base
+        - id: data                                                        # preset base
+          heading: Data scenarios                                         # preset base
+          required: true                                                  # preset base
+        - id: out_of_scope                                                # preset base
+          heading: Out of scope and deferred                              # preset base
+          required: true                                                  # preset base
+    bug:
+      sections:
+        - id: goal                                                        # preset base
+          heading: Goal                                                   # preset base
+          required: true                                                  # preset base
+        - id: repro                                                       # preset base
+          heading: Steps to reproduce                                     # preset base
+          required: true                                                  # preset base
+        - id: expected                                                    # preset base
+          heading: Expected vs actual                                     # preset base
+          required: true                                                  # preset base
+        - id: acs                                                         # preset base
+          heading: Acceptance criteria                                    # preset base
+          required: true                                                  # preset base
+          kind: acceptance_criteria                                       # preset base
+          min: 1                                                          # preset base
+        - id: visuals                                                     # preset base
+          heading: Visuals                                                # preset base
+          required: when_ui                                               # preset base
+        - id: out_of_scope                                                # preset base
+          heading: Out of scope                                           # preset base
+          required: false                                                 # preset base
+merge:
+  method: squash                                                          # preset base
+  rules:
+    - target: milestone/*                                                 # preset base
+      merger: agent                                                       # preset base
+    - target: main                                                        # preset base
+      merger: human                                                       # preset base
+      allow_agent_when: []                                                # preset base
+    - target: "*"                                                         # preset base
+      merger: human                                                       # preset base
+  required_checks: []                                                     # preset base
+  milestone_branches:
+    enabled: true                                                         # preset base
+    prefix: milestone/                                                    # preset base
+assets:
+  branch: devlore-assets                                                  # default
+docs:
+  always_read: [wiki:Scope]                                               # project (.devlore/config.yaml:15)
+  read_when_relevant: [wiki:Architecture, wiki:Data-Layer, wiki:Roadmap]  # project (.devlore/config.yaml:16)
+roles:
+  spec-reviewer:
+    agent: claude                                                         # user (~/.config/devlore/config.yaml:2)
+    via: subagent                                                         # user (~/.config/devlore/config.yaml:2)
+  reviewer:
+    agent: gemini                                                         # env (DEVLORE_CONFIG__ROLES__REVIEWER__AGENT)
+    via: launcher                                                         # user (~/.config/devlore/config.yaml:3)
+launcher: auto                                                            # default
+presence: auto                                                            # default
+docker:
+  compose_prefix: cp-                                                     # project (.devlore/config.yaml:18)
+auth:
+  gitea/agent:
+    keychain: devlore-fynix-agent                                         # user (~/.config/devlore/config.yaml:5)
+  gitea/reviewer:
+    keychain: devlore-fynix-reviewer                                      # user (~/.config/devlore/config.yaml:6)

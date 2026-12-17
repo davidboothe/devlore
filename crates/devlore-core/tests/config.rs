@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use devlore_core::config::model::{Launcher, Via};
 use devlore_core::config::render::{flat, get_output, lookup, to_json, yaml};
 use devlore_core::config::{
-    FileInput, Inputs, Layer, PresetFile, PresetLoader, PresetOrigin, Resolved, resolve,
+    FileInput, Inputs, Layer, PresetFile, PresetLoader, PresetOrigin, PresetRef, Resolved, resolve,
 };
 
 const BASE: &str = include_str!("../../../content/presets/base.yaml");
@@ -48,28 +48,31 @@ fn normalize(path: &str) -> String {
 }
 
 impl PresetLoader for Presets {
-    fn load(&self, from: &str, reference: &str) -> Result<PresetFile, String> {
-        if !reference.contains('/') {
-            return match reference {
-                "base" => Ok(PresetFile {
-                    id: "bundled:base".into(),
-                    origin: PresetOrigin::Bundled {
-                        name: "base".into(),
-                        path: "content/presets/base.yaml".into(),
-                    },
-                    text: BASE.into(),
-                }),
-                _ => Err("no bundled preset with that name".into()),
-            };
+    fn load(&self, from: &str, reference: &PresetRef) -> Result<PresetFile, String> {
+        let bundled = |name: &str, text: &str| PresetFile {
+            id: format!("bundled:{name}"),
+            origin: PresetOrigin::Bundled {
+                name: name.into(),
+                path: format!("content/presets/{name}.yaml"),
+            },
+            text: text.into(),
+        };
+        match reference {
+            PresetRef::Bundled(name) if name == "base" => Ok(bundled(name, BASE)),
+            // A bundled preset that (wrongly) names a local file.
+            PresetRef::Bundled(name) if name == "rogue" => Ok(bundled(name, "extends: ./x.yaml\n")),
+            PresetRef::Bundled(_) => Err("no bundled preset with that name".into()),
+            PresetRef::Path(rel) => {
+                let dir = from.rsplit_once('/').map_or("", |(d, _)| d);
+                let path = normalize(&format!("{dir}/{rel}"));
+                let text = self.files.get(&path).ok_or("no such file")?;
+                Ok(PresetFile {
+                    id: path.clone(),
+                    origin: PresetOrigin::File { path },
+                    text: text.clone(),
+                })
+            }
         }
-        let dir = from.rsplit_once('/').map_or("", |(d, _)| d);
-        let path = normalize(&format!("{dir}/{reference}"));
-        let text = self.files.get(&path).ok_or("no such file")?;
-        Ok(PresetFile {
-            id: path.clone(),
-            origin: PresetOrigin::File { path },
-            text: text.clone(),
-        })
     }
 }
 
@@ -670,7 +673,7 @@ fn content_planner_resolves_to_the_typed_struct() {
     };
     let r = ok(&inputs, &Presets::default());
     let c = &r.config;
-    assert_eq!(c.version, Some(1));
+    assert_eq!(c.version, Some(devlore_core::config::model::ConfigVersion));
     assert_eq!(
         c.forge.as_ref().unwrap().repo.as_deref(),
         Some("Fynix/content-planner")
@@ -686,47 +689,61 @@ fn content_planner_resolves_to_the_typed_struct() {
 }
 
 #[test]
-fn env_underscores_match_hyphenated_keys_from_lower_layers() {
+fn env_underscores_are_hyphens_in_map_keys_only() {
+    // No lower layer defines `spec-reviewer`: the mapping doesn't depend on it.
     let inputs = Inputs {
-        user: file(USER, PERSONAL_OVERRIDE),
         env: vec![
             (
                 "DEVLORE_CONFIG__ROLES__SPEC_REVIEWER__AGENT".into(),
                 "codex".into(),
             ),
             (
-                "DEVLORE_CONFIG__FORGE__DEFAULT_BRANCH".into(),
-                "trunk".into(),
-            ),
-            (
-                "DEVLORE_CONFIG__ROLES__NEW_ROLE__VIA".into(),
-                "launcher".into(),
+                "DEVLORE_CONFIG__AGENTS__MY_AGENT__ORCA_ID".into(),
+                "x".into(),
             ),
         ],
         ..Inputs::default()
-    };
-    // `forge.default_branch` is shared, so drop that one and check the rest.
-    let out = err(&inputs, &Presets::default());
-    assert!(out.contains("shared key `forge.default_branch`"), "{out}");
-
-    let inputs = Inputs {
-        env: inputs.env[..1]
-            .iter()
-            .chain(&inputs.env[2..])
-            .cloned()
-            .collect(),
-        ..inputs
     };
     let r = ok(&inputs, &Presets::default());
     assert_eq!(
         get(&r, "roles.spec-reviewer.agent").as_deref(),
         Some("codex")
     );
+    assert_eq!(get(&r, "roles.spec_reviewer"), None);
     assert_eq!(
         origin(&r, "roles.spec-reviewer.agent"),
         "env (DEVLORE_CONFIG__ROLES__SPEC_REVIEWER__AGENT)"
     );
-    assert_eq!(get(&r, "roles.new_role.via").as_deref(), Some("launcher"));
+    // Fixed keys keep their underscores (`orca_id`); map keys get hyphens.
+    assert_eq!(get(&r, "agents.my-agent.orca_id").as_deref(), Some("x"));
+
+    // Over a user file that defines the role, the same key is set.
+    let r = ok(
+        &Inputs {
+            user: file(USER, PERSONAL_OVERRIDE),
+            ..inputs
+        },
+        &Presets::default(),
+    );
+    assert_eq!(
+        get(&r, "roles.spec-reviewer.agent").as_deref(),
+        Some("codex")
+    );
+    assert_eq!(
+        get(&r, "roles.spec-reviewer.via").as_deref(),
+        Some("subagent")
+    );
+
+    // A fixed shared key with an underscore is matched, and refused.
+    let inputs = Inputs {
+        env: vec![(
+            "DEVLORE_CONFIG__FORGE__DEFAULT_BRANCH".into(),
+            "trunk".into(),
+        )],
+        ..Inputs::default()
+    };
+    let out = err(&inputs, &Presets::default());
+    assert!(out.contains("shared key `forge.default_branch`"), "{out}");
 }
 
 #[test]
@@ -735,7 +752,7 @@ fn set_values_are_yaml_and_empty_removes() {
         user: file(USER, PERSONAL_OVERRIDE),
         flags: vec![
             "agents.claude={command: claude -p, subagents: true}".into(),
-            "roles.reviewer=".into(),
+            "roles.reviewer.via=".into(),
         ],
         ..Inputs::default()
     };
@@ -744,7 +761,8 @@ fn set_values_are_yaml_and_empty_removes() {
         get(&r, "agents.claude").as_deref(),
         Some(r#"{"command":"claude -p","subagents":true}"#)
     );
-    assert_eq!(get(&r, "roles.reviewer"), None);
+    assert_eq!(get(&r, "roles.reviewer.via"), None);
+    assert_eq!(get(&r, "roles.reviewer.agent").as_deref(), Some("codex"));
     assert!(get(&r, "roles.spec-reviewer").is_some());
 }
 
@@ -782,4 +800,171 @@ fn show_yaml_reads_back_as_the_same_config() {
     );
     assert_eq!(to_json(&again.tree), to_json(&r.tree), "{printed}");
     assert_eq!(again.config, r.config);
+}
+
+fn removal_error(
+    path: &str,
+    line: usize,
+    key: &str,
+    col: usize,
+    shared: &str,
+    text: &str,
+) -> String {
+    format!(
+        "error: shared key `{shared}` can't be removed in the user layer
+  --> {path}:{line}:{col}
+   |
+ {line} | {text}
+   | {indent}{carets} shared keys are team policy: set them in .devlore/config.yaml",
+        indent = " ".repeat(col - 1),
+        carets = "^".repeat(key.len()),
+    )
+}
+
+// [#8-AC9]
+#[test]
+fn null_role_in_user_layer_cant_remove_its_shared_extension() {
+    let inputs = Inputs {
+        project: file(
+            PROJECT,
+            "roles:\n  designer: { extension: roles/designer.md }\n",
+        ),
+        user: file(USER, "roles:\n  designer: null\n"),
+        ..Inputs::default()
+    };
+    assert_eq!(
+        err(&inputs, &Presets::default()),
+        removal_error(
+            USER,
+            2,
+            "designer",
+            3,
+            "roles.designer.extension",
+            "  designer: null"
+        )
+    );
+}
+
+// [#8-AC9]
+#[test]
+fn null_roles_in_user_layer_cant_remove_shared_extensions() {
+    let inputs = Inputs {
+        project: file(
+            PROJECT,
+            "roles:\n  designer: { extension: roles/designer.md }\n",
+        ),
+        user: file(USER, "roles: ~\n"),
+        ..Inputs::default()
+    };
+    assert_eq!(
+        err(&inputs, &Presets::default()),
+        removal_error(USER, 1, "roles", 1, "roles.*.extension", "roles: ~")
+    );
+}
+
+// [#8-AC9]
+#[test]
+fn null_role_with_set_or_env_cant_remove_its_shared_extension() {
+    let project = file(
+        PROJECT,
+        "roles:\n  designer: { extension: roles/designer.md }\n",
+    );
+    let inputs = Inputs {
+        project: project.clone(),
+        flags: vec!["roles.designer=".into()],
+        ..Inputs::default()
+    };
+    assert_eq!(
+        err(&inputs, &Presets::default()),
+        "error: shared key `roles.designer.extension` can't be removed in the flag layer
+  --> --set roles.designer=
+   = shared keys are team policy: set them in .devlore/config.yaml"
+    );
+    let inputs = Inputs {
+        project,
+        env: vec![("DEVLORE_CONFIG__ROLES".into(), String::new())],
+        ..Inputs::default()
+    };
+    assert_eq!(
+        err(&inputs, &Presets::default()),
+        "error: shared key `roles.*.extension` can't be removed in the env layer
+  --> DEVLORE_CONFIG__ROLES
+   = shared keys are team policy: set them in .devlore/config.yaml"
+    );
+}
+
+// [#8-AC9]
+#[test]
+fn null_personal_leaf_in_user_layer_is_allowed() {
+    let inputs = Inputs {
+        project: file(
+            PROJECT,
+            "roles:\n  designer: { agent: claude, extension: x.md }\n",
+        ),
+        user: file(USER, "roles:\n  designer: { agent: null }\nlauncher: ~\n"),
+        ..Inputs::default()
+    };
+    let r = ok(&inputs, &Presets::default());
+    assert_eq!(get(&r, "roles.designer.agent"), None);
+    assert_eq!(get(&r, "roles.designer.extension").as_deref(), Some("x.md"));
+    assert_eq!(get(&r, "launcher"), None);
+}
+
+// [#8-AC10]
+#[test]
+fn version_other_than_1_is_an_error() {
+    let inputs = Inputs {
+        project: file(
+            PROJECT,
+            include_str!("fixtures/config/invalid/unsupported-version.yaml"),
+        ),
+        ..Inputs::default()
+    };
+    assert_eq!(
+        err(&inputs, &Presets::default()),
+        "error: invalid value for `version`: expected `1`, found `2`
+  --> .devlore/config.yaml:1:10
+   |
+ 1 | version: 2
+   |          ^ expected `1`"
+    );
+}
+
+// [#8-AC12]
+#[test]
+fn bundled_preset_cant_extend_a_local_file() {
+    let inputs = Inputs {
+        project: file(PROJECT, "extends: rogue\n"),
+        ..Inputs::default()
+    };
+    assert_eq!(
+        err(&inputs, &Presets::default()),
+        "error: can't load preset `./x.yaml`: a bundled preset can only extend bundled presets
+  --> content/presets/rogue.yaml:1:10
+   |
+ 1 | extends: ./x.yaml
+   |          ^^^^^^^^ named by `extends` here"
+    );
+}
+
+#[test]
+fn extends_values_are_classified_in_core() {
+    assert_eq!(PresetRef::parse("base"), PresetRef::Bundled("base".into()));
+    assert_eq!(
+        PresetRef::parse("webapp-nuxt"),
+        PresetRef::Bundled("webapp-nuxt".into())
+    );
+    for path in [
+        "./a.yaml",
+        "../shared/p.yaml",
+        "presets/x",
+        "studio.yml",
+        "/abs/p.yaml",
+    ] {
+        assert_eq!(
+            PresetRef::parse(path),
+            PresetRef::Path(path.into()),
+            "{path}"
+        );
+    }
 }

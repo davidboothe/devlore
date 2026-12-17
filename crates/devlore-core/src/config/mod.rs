@@ -16,12 +16,15 @@
 //!
 //! `DEVLORE_CONFIG__ROLES__REVIEWER__AGENT=codex` sets `roles.reviewer.agent`:
 //! the name after the prefix is split on `__` and each segment is lowercased.
-//! Because variable names can't hold `-`, an `_` in a segment also matches a
-//! `-` in a key already present in a lower layer, so
+//! Segments that name a fixed key are used as written
+//! (`DEVLORE_CONFIG__FORGE__DEFAULT_BRANCH` is `forge.default_branch`).
+//! Segments that are keys of a free map (a role, an agent, a port, an auth
+//! entry, ...) have every `_` turned into `-`, because variable names can't
+//! hold `-` and ids like `spec-reviewer` use it:
 //! `DEVLORE_CONFIG__ROLES__SPEC_REVIEWER__AGENT` sets
-//! `roles.spec-reviewer.agent` when some layer below defines the
-//! `spec-reviewer` role. Known keys (`default_branch`) match as written.
-//! Otherwise the segment is used as written. `--set` takes keys exactly
+//! `roles.spec-reviewer.agent`, whatever the lower layers hold. A map key
+//! that really contains `_` (or `/`, `.`) can't be set from the environment;
+//! use `--set`, which takes keys exactly
 //! (`--set roles.spec-reviewer.agent=claude`). Values of both are parsed as
 //! YAML, so `true` is a boolean, `[a, b]` a list and an empty value `null`.
 
@@ -95,12 +98,33 @@ pub struct PresetFile {
     pub text: String,
 }
 
+/// What an `extends` value names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PresetRef {
+    /// A preset bundled with devlore, by name (`base`).
+    Bundled(String),
+    /// A file, relative to the file that extends it (`./presets/studio.yaml`).
+    Path(String),
+}
+
+impl PresetRef {
+    /// Classifies an `extends` value: a value with a `/` or ending in
+    /// `.yaml` or `.yml` is a path, anything else a bundled preset's name.
+    pub fn parse(reference: &str) -> Self {
+        if reference.contains('/') || reference.ends_with(".yaml") || reference.ends_with(".yml") {
+            Self::Path(reference.to_string())
+        } else {
+            Self::Bundled(reference.to_string())
+        }
+    }
+}
+
 /// Fetches presets named by `extends`. Implemented by the binary, which owns
-/// all file access.
+/// all file access; which references are allowed is decided here, in core.
 pub trait PresetLoader {
-    /// Loads `reference` (a bundled preset name or a relative path), named
-    /// by the file whose handle is `from`.
-    fn load(&self, from: &str, reference: &str) -> Result<PresetFile, String>;
+    /// Loads `reference`. For a [`PresetRef::Path`], `from` is the handle of
+    /// the (non-bundled) file that names it.
+    fn load(&self, from: &str, reference: &PresetRef) -> Result<PresetFile, String>;
 }
 
 /// The resolved config.
@@ -228,7 +252,7 @@ pub fn resolve(inputs: &Inputs, presets: &dyn PresetLoader) -> Result<Resolved, 
             ));
             continue;
         }
-        let keys = env_keys(&segments, shape_ref, Some(&merged));
+        let keys = env_keys(&segments, shape_ref);
         apply_override(&mut merged, &source, &keys, value, shape_ref, &mut errors);
     }
     for arg in &inputs.flags {
@@ -293,9 +317,19 @@ fn load_chain(
     let mut names = vec![project.path.clone()];
     let mut chain = Vec::new();
     let mut from = project.id.clone();
+    let mut from_bundled = false;
     let mut next = extends_of(project_node);
     while let Some((reference, at)) = next {
-        let preset = loader.load(&from, &reference).map_err(|msg| {
+        let preset_ref = PresetRef::parse(&reference);
+        if from_bundled && matches!(preset_ref, PresetRef::Path(_)) {
+            return Err(Diagnostic::at(
+                format!("can't load preset `{reference}`: a bundled preset can only extend bundled presets"),
+                &at,
+                "named by `extends` here",
+            )
+            .into());
+        }
+        let preset = loader.load(&from, &preset_ref).map_err(|msg| {
             Diagnostic::at(
                 format!("can't load preset `{reference}`: {msg}"),
                 &at,
@@ -327,6 +361,7 @@ fn load_chain(
             break;
         };
         next = extends_of(&node);
+        from_bundled = matches!(preset.origin, PresetOrigin::Bundled { .. });
         from = preset.id;
         chain.push(node);
     }
@@ -410,32 +445,22 @@ fn merge(lower: Option<Node>, upper: Node) -> Option<Node> {
 }
 
 /// Maps environment variable segments to keys (see the module docs).
-fn env_keys(segments: &[String], shape: &Shape, tree: Option<&Node>) -> Vec<String> {
+fn env_keys(segments: &[String], shape: &Shape) -> Vec<String> {
     let mut keys = Vec::new();
     let mut shape = Some(shape);
-    let mut tree = tree;
     for seg in segments {
-        let key = match shape {
-            Some(Shape::Object(fields)) => fields
-                .iter()
-                .find(|f| f.name == seg)
-                .map_or_else(|| seg.clone(), |f| f.name.to_string()),
-            _ => match tree.map(|t| &t.value) {
-                Some(Value::Map(entries)) => entries
-                    .iter()
-                    .map(|e| &e.key)
-                    .find(|k| *k == seg || k.replace('-', "_") == *seg)
-                    .cloned()
-                    .unwrap_or_else(|| seg.clone()),
-                _ => seg.clone(),
-            },
+        let (key, next) = match shape {
+            // A known key: as written (`default_branch`); an unknown one is
+            // kept as written so the validator reports it.
+            Some(Shape::Object(_)) => (
+                seg.clone(),
+                shape.and_then(|s| s.field(seg)).map(|f| &f.shape),
+            ),
+            // A free map key, such as a role id: `_` stands for `-`.
+            Some(Shape::Map(inner)) => (seg.replace('_', "-"), Some(&**inner)),
+            _ => (seg.clone(), None),
         };
-        shape = match shape {
-            Some(Shape::Object(_)) => shape.and_then(|s| s.field(&key)).map(|f| &f.shape),
-            Some(Shape::Map(inner)) => Some(inner),
-            _ => None,
-        };
-        tree = tree.and_then(|t| t.get(&key));
+        shape = next;
         keys.push(key);
     }
     keys

@@ -19,7 +19,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use devlore_core::config::{
-    self, ENV_PREFIX, FileInput, Inputs, PresetFile, PresetLoader, PresetOrigin, Resolved, render,
+    self, ENV_PREFIX, FileInput, Inputs, PresetFile, PresetLoader, PresetOrigin, PresetRef,
+    Resolved, render,
 };
 
 use crate::content::{ContentError, Source};
@@ -145,12 +146,6 @@ pub struct FsPresets {
     content: Source,
 }
 
-const BUNDLED_ID: &str = "bundled:";
-
-fn is_path(reference: &str) -> bool {
-    reference.contains('/') || reference.ends_with(".yaml") || reference.ends_with(".yml")
-}
-
 /// Joins `rel` onto `dir` and folds `.` and `..` without touching the disk.
 fn join_clean(dir: &Path, rel: &str) -> PathBuf {
     let mut out = PathBuf::new();
@@ -167,36 +162,41 @@ fn join_clean(dir: &Path, rel: &str) -> PathBuf {
 }
 
 impl PresetLoader for FsPresets {
-    fn load(&self, from: &str, reference: &str) -> Result<PresetFile, String> {
-        if is_path(reference) {
-            if from.starts_with(BUNDLED_ID) {
-                return Err("a bundled preset can only extend bundled presets".into());
-            }
-            let dir = Path::new(from).parent().unwrap_or(Path::new(""));
-            let path = join_clean(dir, reference);
-            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let id = file_id(&path);
-            let shown = Path::new(&id)
-                .strip_prefix(&self.root)
-                .map_or_else(|_| id.clone(), slashed);
-            return Ok(PresetFile {
-                id,
-                origin: PresetOrigin::File { path: shown },
-                text,
-            });
-        }
-        let rel = format!("presets/{reference}.yaml");
+    fn load(&self, from: &str, reference: &PresetRef) -> Result<PresetFile, String> {
+        let name = match reference {
+            PresetRef::Path(rel) => return self.load_file(from, rel),
+            PresetRef::Bundled(name) => name,
+        };
+        let rel = format!("presets/{name}.yaml");
         let bytes = self.content.read(&rel).map_err(|err| match err {
             ContentError::NotFound { .. } => "no bundled preset with that name".to_string(),
             other => other.to_string(),
         })?;
         let text = String::from_utf8(bytes).map_err(|_| format!("{rel} is not UTF-8"))?;
         Ok(PresetFile {
-            id: format!("{BUNDLED_ID}{reference}"),
+            id: format!("bundled:{name}"),
             origin: PresetOrigin::Bundled {
-                name: reference.into(),
+                name: name.clone(),
                 path: format!("content/{rel}"),
             },
+            text,
+        })
+    }
+}
+
+impl FsPresets {
+    /// Reads the preset file at `rel`, relative to the file `from`.
+    fn load_file(&self, from: &str, rel: &str) -> Result<PresetFile, String> {
+        let dir = Path::new(from).parent().unwrap_or(Path::new(""));
+        let path = join_clean(dir, rel);
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let id = file_id(&path);
+        let shown = Path::new(&id)
+            .strip_prefix(&self.root)
+            .map_or_else(|_| id.clone(), slashed);
+        Ok(PresetFile {
+            id,
+            origin: PresetOrigin::File { path: shown },
             text,
         })
     }

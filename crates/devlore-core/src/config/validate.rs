@@ -3,7 +3,7 @@
 
 use super::diagnostic::Diagnostic;
 use super::schema::{Scope, Shape};
-use super::tree::{Node, Value};
+use super::tree::{Entry, Node, Value};
 
 /// The hint under a shared key set at a personal layer (issue #8, Visuals).
 pub const SHARED_HINT: &str = "shared keys are team policy: set them in .devlore/config.yaml";
@@ -52,6 +52,10 @@ fn check(node: &Node, shape: &Shape, path: &str, scope: Scope, out: &mut Vec<Dia
                     continue;
                 };
                 let field_scope = field.scope.unwrap_or(scope);
+                if let Some(d) = shared_removal(entry, &key_path, &field.shape, field_scope) {
+                    out.push(d);
+                    continue;
+                }
                 if field_scope == Scope::Shared && !layer.allows_shared() {
                     out.push(Diagnostic::at(
                         format!(
@@ -69,7 +73,12 @@ fn check(node: &Node, shape: &Shape, path: &str, scope: Scope, out: &mut Vec<Dia
         }
         (Shape::Map(inner), Value::Map(entries)) => {
             for entry in entries {
-                check(&entry.node, inner, &join(path, &entry.key), scope, out);
+                let key_path = join(path, &entry.key);
+                if let Some(d) = shared_removal(entry, &key_path, inner, scope) {
+                    out.push(d);
+                    continue;
+                }
+                check(&entry.node, inner, &key_path, scope, out);
             }
         }
         (Shape::List(inner), Value::List(items)) => {
@@ -79,6 +88,15 @@ fn check(node: &Node, shape: &Shape, path: &str, scope: Scope, out: &mut Vec<Dia
                 } else {
                     check(item, inner, &format!("{path}[{i}]"), scope, out);
                 }
+            }
+        }
+        (Shape::IntConst(want), Value::Int(got)) => {
+            if got != want {
+                out.push(Diagnostic::at(
+                    format!("invalid value for `{path}`: expected `{want}`, found `{got}`"),
+                    &node.origin,
+                    &format!("expected `{want}`"),
+                ));
             }
         }
         (Shape::Str, Value::Str(_))
@@ -110,6 +128,48 @@ fn check(node: &Node, shape: &Shape, path: &str, scope: Scope, out: &mut Vec<Dia
             }
         }
         _ => out.push(wrong_type(path, shape, node)),
+    }
+}
+
+/// A `null` at a personal layer that would remove a shared key below it:
+/// `roles: ~` or `roles.designer: null` drops `roles.*.extension`.
+fn shared_removal(
+    entry: &Entry,
+    key_path: &str,
+    shape: &Shape,
+    scope: Scope,
+) -> Option<Diagnostic> {
+    let layer = entry.node.origin.layer();
+    if !matches!(entry.node.value, Value::Null) || layer.allows_shared() || scope == Scope::Shared {
+        return None;
+    }
+    let below = shared_descendant(shape, scope)?;
+    Some(Diagnostic::at(
+        format!(
+            "shared key `{key_path}.{below}` can't be removed in the {} layer",
+            layer.name()
+        ),
+        &entry.key_origin,
+        SHARED_HINT,
+    ))
+}
+
+/// The path, relative to a value of `shape`, of the first shared key inside
+/// it; `*` stands for any key of a free map.
+fn shared_descendant(shape: &Shape, scope: Scope) -> Option<String> {
+    match shape {
+        Shape::Object(fields) => fields.iter().find_map(|f| {
+            let s = f.scope.unwrap_or(scope);
+            if s == Scope::Shared {
+                Some(f.name.to_string())
+            } else {
+                shared_descendant(&f.shape, s).map(|rest| format!("{}.{rest}", f.name))
+            }
+        }),
+        Shape::Map(inner) => shared_descendant(inner, scope).map(|rest| format!("*.{rest}")),
+        Shape::List(inner) => shared_descendant(inner, scope).map(|rest| format!("[*].{rest}")),
+        Shape::AnyOf(shapes) => shapes.iter().find_map(|s| shared_descendant(s, scope)),
+        _ => None,
     }
 }
 

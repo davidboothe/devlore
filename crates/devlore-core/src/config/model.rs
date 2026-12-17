@@ -18,7 +18,7 @@ config_object! {
     /// The resolved config: what devlore uses after merging every layer.
     pub struct Config {
         /// Config schema version. Currently `1`.
-        [shared] version: i64,
+        [shared] version: ConfigVersion,
         /// Preset to build on: a bundled preset's name (`base`) or a path relative to this file (`./presets/studio.yaml`).
         [shared] extends: String,
         /// Required devlore version range, e.g. `>=0.4`.
@@ -65,6 +65,38 @@ config_object! {
         [shared] docker: Docker,
         /// Token sources per identity (never the token itself).
         [personal] auth: BTreeMap<String, AuthSource>,
+    }
+}
+
+/// The config schema version this binary reads.
+pub const CONFIG_VERSION: i64 = 1;
+
+/// `version`: always [`CONFIG_VERSION`]; any other value is an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigVersion;
+
+impl serde::Serialize for ConfigVersion {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_i64(CONFIG_VERSION)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ConfigVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = <i64 as serde::Deserialize>::deserialize(d)?;
+        if v == CONFIG_VERSION {
+            Ok(ConfigVersion)
+        } else {
+            Err(serde::de::Error::custom(format!(
+                "unsupported config version {v}, expected {CONFIG_VERSION}"
+            )))
+        }
+    }
+}
+
+impl crate::config::schema::Describe for ConfigVersion {
+    fn shape() -> crate::config::schema::Shape {
+        crate::config::schema::Shape::IntConst(CONFIG_VERSION)
     }
 }
 

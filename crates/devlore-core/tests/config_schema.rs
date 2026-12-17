@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use devlore_core::config::json_schema::json_schema;
-use devlore_core::config::{FileInput, Inputs, PresetFile, PresetLoader, resolve};
+use devlore_core::config::{FileInput, Inputs, PresetFile, PresetLoader, PresetRef, resolve};
 use saphyr::{LoadableYamlNode, ScalarOwned, YamlOwned};
 use serde_json::Value;
 
@@ -69,12 +69,11 @@ fn validator() -> jsonschema::Validator {
 struct EmptyPresets;
 
 impl PresetLoader for EmptyPresets {
-    fn load(&self, _from: &str, reference: &str) -> Result<PresetFile, String> {
+    fn load(&self, _from: &str, reference: &PresetRef) -> Result<PresetFile, String> {
+        let (PresetRef::Bundled(name) | PresetRef::Path(name)) = reference;
         Ok(PresetFile {
-            id: reference.into(),
-            origin: devlore_core::config::PresetOrigin::File {
-                path: reference.into(),
-            },
+            id: name.clone(),
+            origin: devlore_core::config::PresetOrigin::File { path: name.clone() },
             text: String::new(),
         })
     }
@@ -150,6 +149,10 @@ fn schema_marks_scopes_and_allows_null() {
     let schema = json_schema();
     let props = &schema["properties"];
     assert_eq!(props["merge"]["x-devlore-scope"], "shared");
+    assert_eq!(
+        props["version"]["anyOf"][0],
+        serde_json::json!({ "const": 1 })
+    );
     assert_eq!(props["roles"]["x-devlore-scope"], "personal");
     let role = &props["roles"]["additionalProperties"]["properties"];
     assert_eq!(role["extension"]["x-devlore-scope"], "shared");

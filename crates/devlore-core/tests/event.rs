@@ -218,3 +218,27 @@ fn every_known_kind_round_trips_by_name() {
     }
     assert_eq!(EventKind::from_name("from_the_future"), None);
 }
+
+#[test]
+fn kind_names_match_the_documented_list() {
+    let names: Vec<&str> = EventKind::ALL.iter().map(|k| k.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "review_request",
+            "change_request",
+            "spec_approval",
+            "drift",
+            "escalation",
+            "review",
+            "response",
+            "ruling",
+            "fix_check",
+            "qa",
+            "merge_approval",
+            "decision",
+        ]
+    );
+    // The old name is no longer a kind.
+    assert_eq!(EventKind::from_name("approval"), None);
+}

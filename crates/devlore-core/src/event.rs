@@ -39,7 +39,7 @@ pub enum EventKind {
     /// Numbered change requests on a spec.
     ChangeRequest,
     /// A human approves a spec at a body hash.
-    Approval,
+    SpecApproval,
     /// A drift check of the build against the approved spec.
     Drift,
     /// Something is escalated to a human.
@@ -56,14 +56,16 @@ pub enum EventKind {
     Qa,
     /// A human approves a merge at a head.
     MergeApproval,
+    /// A human's answer to a question devlore asked (`ask-human`).
+    Decision,
 }
 
 impl EventKind {
     /// Every known kind.
-    pub const ALL: [EventKind; 11] = [
+    pub const ALL: [EventKind; 12] = [
         EventKind::ReviewRequest,
         EventKind::ChangeRequest,
-        EventKind::Approval,
+        EventKind::SpecApproval,
         EventKind::Drift,
         EventKind::Escalation,
         EventKind::Review,
@@ -72,6 +74,7 @@ impl EventKind {
         EventKind::FixCheck,
         EventKind::Qa,
         EventKind::MergeApproval,
+        EventKind::Decision,
     ];
 
     /// The `kind` value in the marker JSON.
@@ -79,7 +82,7 @@ impl EventKind {
         match self {
             EventKind::ReviewRequest => "review_request",
             EventKind::ChangeRequest => "change_request",
-            EventKind::Approval => "approval",
+            EventKind::SpecApproval => "spec_approval",
             EventKind::Drift => "drift",
             EventKind::Escalation => "escalation",
             EventKind::Review => "review",
@@ -88,6 +91,7 @@ impl EventKind {
             EventKind::FixCheck => "fix_check",
             EventKind::Qa => "qa",
             EventKind::MergeApproval => "merge_approval",
+            EventKind::Decision => "decision",
         }
     }
 

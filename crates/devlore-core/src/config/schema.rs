@@ -36,6 +36,8 @@ pub enum Shape {
     Str,
     /// An integer.
     Int,
+    /// Exactly this integer.
+    IntConst(i64),
     /// A boolean.
     Bool,
     /// One of these strings.
@@ -64,6 +66,7 @@ impl Shape {
         match self {
             Self::Str => "a string".into(),
             Self::Int => "an integer".into(),
+            Self::IntConst(n) => format!("`{n}`"),
             Self::Bool => "a boolean".into(),
             Self::Enum(values) => {
                 let quoted: Vec<String> = values.iter().map(|v| format!("`{v}`")).collect();

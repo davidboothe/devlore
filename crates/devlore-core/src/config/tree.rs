@@ -288,14 +288,8 @@ fn convert(source: &Arc<Source>, node: &MarkedYamlOwned) -> Result<Node, Diagnos
             Value::Map(entries)
         }
         YamlDataOwned::Tagged(_, inner) => return convert(source, inner),
-        YamlDataOwned::Alias(_) => {
-            return Err(Diagnostic::at(
-                "YAML aliases are not supported in config".into(),
-                &origin,
-                "alias",
-            ));
-        }
-        YamlDataOwned::BadValue => {
+        // The loader resolves aliases, so `Alias` never reaches here.
+        YamlDataOwned::Alias(_) | YamlDataOwned::BadValue => {
             return Err(Diagnostic::at(
                 "invalid YAML value".into(),
                 &origin,

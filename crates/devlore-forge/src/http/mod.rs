@@ -538,11 +538,12 @@ impl HttpClient {
     ///   `x-ratelimit-remaining` is 0 and the reset is later, and retry,
     ///   the same way.
     ///
-    /// Every retry, whatever its cause, counts against the one
-    /// `max_retries` budget.
     /// - Timeouts, connection errors and 5xx: back off and retry only when
     ///   [`Request::retry_ambiguous`] is set.
     /// - Any other 4xx: never retried.
+    ///
+    /// Every retry, whatever its cause, counts against the one
+    /// `max_retries` budget.
     ///
     /// Returns the response for 2xx and 304; maps every other status to a
     /// [`ForgeError`].
@@ -631,17 +632,28 @@ impl HttpClient {
     /// response whose `X-Total-Count` is more than the items read so far
     /// (Gitea 28.4.0 paginates labels, milestones and reviews this way,
     /// with no `Link`) is followed by the same URL with `page` one higher,
-    /// until the count is reached or a page comes back empty.
+    /// until the count is reached or a page comes back empty. A server that
+    /// ignores `page` would answer page 1 again and again: a page whose
+    /// body repeats the previous page's fails with a decode error instead
+    /// of returning duplicates.
     pub fn get_all<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
         let mut items = Vec::new();
         let mut url = self.url(path);
+        // The previous page's body, when this page was reached by `page`.
+        let mut previous: Option<Vec<u8>> = None;
         for _ in 0..MAX_PAGES {
             let response = self.send(Request::new(Method::Get, url.clone()))?;
+            if previous.as_deref() == Some(&response.body[..]) {
+                return Err(ForgeError::decode(format!(
+                    "the server ignored pagination at {path}: page repeated"
+                )));
+            }
             let mut page: Vec<T> = self.json(&response)?;
             let page_len = page.len();
             items.append(&mut page);
             if let Some(next) = response.next_link() {
                 url = self.next_page_url(&next)?;
+                previous = None;
                 continue;
             }
             let total = response
@@ -650,6 +662,7 @@ impl HttpClient {
             match total {
                 Some(total) if page_len > 0 && items.len() < total => {
                     url = next_page_number(&url)?;
+                    previous = Some(response.body.to_vec());
                 }
                 _ => return Ok(items),
             }

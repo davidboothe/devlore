@@ -842,6 +842,12 @@ fn review_submit_sends_native_state_and_new_positions() {
             "/api/v1/repos/o/r/pulls/3",
             Reply::json(200, pr(3, SHA, true)),
         )
+        // The event id is looked up before posting: not there.
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([])),
+        )
         .expect(
             Method::Post,
             "/api/v1/repos/o/r/pulls/3/reviews",
@@ -891,7 +897,7 @@ fn review_submit_sends_native_state_and_new_positions() {
         [(1, "one"), (2, "two")]
     );
     assert_eq!(
-        sent_json(&script, 1),
+        sent_json(&script, 2),
         json!({
             "body": body.render(),
             "event": "REQUEST_CHANGES",
@@ -928,6 +934,17 @@ fn review_reply_after_lost_response_returns_the_stored_reply() {
             Reply::json(200, pr(3, SHA, true)),
         )
         // Gitea stores the reply review, but the response is lost.
+        // The event id is looked up before posting: not there.
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
+        )
         .expect(
             Method::Post,
             "/api/v1/repos/o/r/pulls/3/reviews",
@@ -1022,6 +1039,12 @@ fn a_posted_review_whose_comments_cannot_be_read_back_is_still_posted() {
             "/api/v1/repos/o/r/pulls/3",
             Reply::json(200, pr(3, SHA, true)),
         )
+        // The event id is looked up before posting: not there.
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([])),
+        )
         .expect(
             Method::Post,
             "/api/v1/repos/o/r/pulls/3/reviews",
@@ -1103,6 +1126,103 @@ fn one_comment_review() -> NewReview {
 
 // [#9-AC10]
 #[test]
+fn a_review_that_is_already_posted_is_found_without_posting() {
+    let review = one_comment_review();
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, SHA, true)),
+        )
+        // An earlier call posted it, but its answer was lost.
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(
+                200,
+                json!([review_json(6, "COMMENT", &review.body.render(), 1)]),
+            ),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/6/comments",
+            Reply::json(200, json!([review_comment_json(9, 1, "one")])),
+        );
+    let got = forge(&script).review_submit(3, &review).unwrap();
+    assert_eq!(got.id, 6);
+    assert!(
+        script.requests().iter().all(|r| r.method != Method::Post),
+        "nothing is posted"
+    );
+    script.assert_done();
+}
+
+/// A review POST answered with 504, then the event-id lookup answered with
+/// `after`.
+fn review_after_a_504(after: Value) -> Arc<ScriptedTransport> {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, SHA, true)),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([])),
+        )
+        // The gateway gave up; Gitea may still be working on it.
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::status(504),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, after),
+        );
+    script
+}
+
+// [#9-AC10]
+#[test]
+fn a_review_post_answered_504_and_not_found_is_not_reposted() {
+    let mut ours = review_json(5, "PENDING", "", 1);
+    ours["user"] = user("reviewer");
+    let script = review_after_a_504(json!([ours]));
+    let err = forge(&script)
+        .review_submit(3, &one_comment_review())
+        .unwrap_err();
+    assert!(
+        matches!(err, ForgeError::Server { status: 504, .. }),
+        "{err:?}"
+    );
+    let count = |m: Method| script.requests().iter().filter(|r| r.method == m).count();
+    assert_eq!(count(Method::Post), 1, "not re-posted");
+    assert_eq!(count(Method::Delete), 0, "the pending review is left alone");
+    script.assert_done();
+}
+
+// [#9-AC10]
+#[test]
+fn a_review_post_answered_504_that_landed_is_returned() {
+    let review = one_comment_review();
+    let script = review_after_a_504(json!([review_json(6, "COMMENT", &review.body.render(), 1)]));
+    script.expect(
+        Method::Get,
+        "/api/v1/repos/o/r/pulls/3/reviews/6/comments",
+        Reply::json(200, json!([review_comment_json(9, 1, "one")])),
+    );
+    let got = forge(&script).review_submit(3, &review).unwrap();
+    assert_eq!(got.id, 6);
+    script.assert_done();
+}
+
+// [#9-AC10]
+#[test]
 fn a_review_post_that_timed_out_and_is_not_found_is_not_reposted() {
     // Ours, still pending: the POST may still be running on the server.
     let mut ours = review_json(5, "PENDING", "", 1);
@@ -1113,6 +1233,12 @@ fn a_review_post_that_timed_out_and_is_not_found_is_not_reposted() {
             Method::Get,
             "/api/v1/repos/o/r/pulls/3",
             Reply::json(200, pr(3, SHA, true)),
+        )
+        // The event id is looked up before posting: not there.
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([])),
         )
         .expect(
             Method::Post,
@@ -1147,6 +1273,12 @@ fn a_review_post_that_timed_out_but_landed_is_returned() {
             Method::Get,
             "/api/v1/repos/o/r/pulls/3",
             Reply::json(200, pr(3, SHA, true)),
+        )
+        // The event id is looked up before posting: not there.
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([])),
         )
         .expect(
             Method::Post,
@@ -1192,6 +1324,17 @@ fn a_reply_post_that_timed_out_and_is_not_found_is_not_reposted() {
             "/api/v1/repos/o/r/pulls/3",
             Reply::json(200, pr(3, SHA, true)),
         )
+        // The event id is looked up before posting: not there.
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
+        )
         .expect(
             Method::Post,
             "/api/v1/repos/o/r/pulls/3/reviews",
@@ -1229,6 +1372,10 @@ fn a_review_post_that_failed_midway_discards_our_pending_review_before_reposting
     // An admin sees other accounts' pending reviews: never touched.
     let mut theirs = review_json(4, "PENDING", "", 1);
     theirs["user"] = user("someone");
+    // Ours too, but not from this POST (another process's review in
+    // flight): its comments aren't ours, so it is left alone.
+    let mut other = review_json(7, "PENDING", "", 1);
+    other["user"] = user("reviewer");
     let script = Arc::new(ScriptedTransport::new());
     script
         .expect(
@@ -1238,6 +1385,12 @@ fn a_review_post_that_failed_midway_discards_our_pending_review_before_reposting
         )
         // Gitea stored the inline comment in a pending review, then failed
         // to submit it.
+        // The event id is looked up before posting: not there.
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([])),
+        )
         .expect(
             Method::Post,
             "/api/v1/repos/o/r/pulls/3/reviews",
@@ -1246,17 +1399,28 @@ fn a_review_post_that_failed_midway_discards_our_pending_review_before_reposting
         .expect(
             Method::Get,
             "/api/v1/repos/o/r/pulls/3/reviews",
-            Reply::json(200, json!([theirs, ours])),
+            Reply::json(200, json!([theirs, ours, other])),
         )
         .expect(
             Method::Get,
             "/api/v1/user",
             Reply::json(200, user("reviewer")),
         )
+        // Its body is empty: it is ours by its inline comment.
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/5/comments",
+            Reply::json(200, json!([review_comment_json(20, 1, "one")])),
+        )
         .expect(
             Method::Delete,
             "/api/v1/repos/o/r/pulls/3/reviews/5",
             Reply::status(204),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/7/comments",
+            Reply::json(200, json!([review_comment_json(21, 3, "not ours")])),
         )
         .expect(
             Method::Post,
@@ -1288,6 +1452,12 @@ fn a_review_post_that_failed_midway_discards_our_pending_review_before_reposting
         1,
         "the inline comment is not doubled"
     );
+    let deletes = script
+        .requests()
+        .iter()
+        .filter(|r| r.method == Method::Delete)
+        .count();
+    assert_eq!(deletes, 1, "only the review our POST left is deleted");
     script.assert_done();
 }
 
@@ -1312,6 +1482,17 @@ fn a_reply_post_that_failed_midway_discards_our_pending_review_before_reposting(
             Method::Get,
             "/api/v1/repos/o/r/pulls/3",
             Reply::json(200, pr(3, SHA, true)),
+        )
+        // The event id is looked up before posting: not there.
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            Reply::json(200, json!([review_json(1, "COMMENT", "note", 1)])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/1/comments",
+            Reply::json(200, json!([review_comment_json(8, 4, "x")])),
         )
         .expect(
             Method::Post,
@@ -1338,6 +1519,11 @@ fn a_reply_post_that_failed_midway_discards_our_pending_review_before_reposting(
             Method::Get,
             "/api/v1/user",
             Reply::json(200, user("reviewer")),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/2/comments",
+            Reply::json(200, json!([review_comment_json(11, 4, &rendered)])),
         )
         .expect(
             Method::Delete,

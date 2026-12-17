@@ -589,6 +589,30 @@ fn get_all_pages_by_total_count_when_there_is_no_link() {
 }
 
 #[test]
+fn get_all_fails_when_the_server_ignores_the_page_number() {
+    // Every page is page 1 again: duplicates, never the total.
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/labels?limit=2",
+            Reply::json(200, json!([1, 2])).with_header("x-total-count", "5"),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/labels?limit=2&page=2",
+            Reply::json(200, json!([1, 2])).with_header("x-total-count", "5"),
+        );
+    let (client, _) = make_client(&script);
+    let err = client.get_all::<u32>("/labels?limit=2").unwrap_err();
+    assert!(
+        matches!(&err, ForgeError::Decode { message } if message.contains("pagination")),
+        "{err:?}"
+    );
+    script.assert_done();
+}
+
+#[test]
 fn get_all_stops_at_the_total_or_an_empty_page() {
     // Everything in one page (Gitea's comments ignore `limit`): no more
     // requests.

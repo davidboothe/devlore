@@ -1,0 +1,361 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::json;
+
+use super::*;
+
+const SECRET: &str = "ghp_supersecretvalue123";
+
+fn make_client(script: &Arc<ScriptedTransport>) -> (HttpClient, SleepLog) {
+    let (policy, sleeps) = RetryPolicy::recording();
+    let client = HttpClient::new(script.clone(), "https://api.example.test/api/v1/")
+        .with_token("Bearer", Token::new(SECRET))
+        .with_header("Accept", "application/json")
+        .with_policy(policy);
+    (client, sleeps)
+}
+
+fn secs(list: &SleepLog) -> Vec<u64> {
+    list.lock().unwrap().iter().map(Duration::as_secs).collect()
+}
+
+#[test]
+fn token_never_prints() {
+    let token = Token::new(format!("  {SECRET}\n"));
+    assert_eq!(token.expose(), SECRET);
+    assert_eq!(format!("{token}"), "***");
+    assert_eq!(format!("{token:?}"), "Token(***)");
+    let script = Arc::new(ScriptedTransport::new());
+    let (client, _) = make_client(&script);
+    assert!(!format!("{client:?}").contains(SECRET));
+    let request = Request::new(Method::Get, "https://x.test/")
+        .header("Authorization", format!("token {SECRET}"))
+        .header("X-Api-Token", SECRET);
+    assert!(!format!("{request:?}").contains(SECRET));
+    assert!(!request.describe().contains(SECRET));
+}
+
+#[test]
+fn token_hash_is_stable_and_not_the_token() {
+    let token = Token::new(SECRET);
+    assert_eq!(token.sha256_hex().len(), 64);
+    assert_eq!(token.sha256_hex(), Token::new(SECRET).sha256_hex());
+    assert!(!token.sha256_hex().contains(SECRET));
+}
+
+#[test]
+fn sends_token_and_default_headers() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        "/api/v1/user",
+        Reply::json(200, json!({"login": "a"})),
+    );
+    let (client, _) = make_client(&script);
+    let _: serde_json::Value = client.get_json("user").unwrap();
+    let sent = &script.requests()[0];
+    assert_eq!(sent.url, "https://api.example.test/api/v1/user");
+    assert_eq!(sent.auth.as_ref().unwrap().token.expose(), SECRET);
+    assert_eq!(sent.auth.as_ref().unwrap().scheme, "Bearer");
+    assert_eq!(sent.header_value("accept"), Some("application/json"));
+}
+
+#[test]
+fn get_retries_5xx_and_timeouts_with_exponential_backoff() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(Method::Get, "/api/v1/user", Reply::status(502))
+        .expect(Method::Get, "/api/v1/user", Reply::timeout())
+        .expect(Method::Get, "/api/v1/user", Reply::reset())
+        .expect(Method::Get, "/api/v1/user", Reply::json(200, json!({})));
+    let (client, sleeps) = make_client(&script);
+    let _: serde_json::Value = client.get_json("/user").unwrap();
+    script.assert_done();
+    assert_eq!(secs(&sleeps), [1, 2, 4]);
+}
+
+#[test]
+fn gives_up_after_three_retries() {
+    let script = Arc::new(ScriptedTransport::new());
+    for _ in 0..4 {
+        script.expect(Method::Get, "/api/v1/user", Reply::status(503));
+    }
+    let (client, sleeps) = make_client(&script);
+    let err = client.get_json::<serde_json::Value>("/user").unwrap_err();
+    assert!(
+        matches!(err, ForgeError::Server { status: 503, .. }),
+        "{err:?}"
+    );
+    script.assert_done();
+    assert_eq!(sleeps.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn other_4xx_are_never_retried() {
+    for (status, check) in [
+        (400u16, "rejected"),
+        (401, "unauthorized"),
+        (403, "forbidden"),
+        (404, "not found"),
+        (409, "rejected"),
+        (422, "rejected"),
+    ] {
+        let script = Arc::new(ScriptedTransport::new());
+        script.expect(
+            Method::Get,
+            "/api/v1/x",
+            Reply::json(status, json!({"message": "nope"})),
+        );
+        let (client, sleeps) = make_client(&script);
+        let err = client.get_json::<serde_json::Value>("/x").unwrap_err();
+        let kind = match err {
+            ForgeError::Rejected { .. } => "rejected",
+            ForgeError::Unauthorized { .. } => "unauthorized",
+            ForgeError::Forbidden { .. } => "forbidden",
+            ForgeError::NotFound { .. } => "not found",
+            other => panic!("{status}: {other:?}"),
+        };
+        assert_eq!(kind, check, "status {status}");
+        assert!(sleeps.lock().unwrap().is_empty(), "status {status} slept");
+        script.assert_done();
+    }
+}
+
+#[test]
+fn rate_limit_429_honours_retry_after() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/x",
+            Reply::status(429).with_header("Retry-After", "7"),
+        )
+        .expect(Method::Get, "/api/v1/x", Reply::json(200, json!([])));
+    let (client, sleeps) = make_client(&script);
+    let _: serde_json::Value = client.get_json("/x").unwrap();
+    assert_eq!(secs(&sleeps), [7]);
+}
+
+#[test]
+fn github_secondary_limit_is_a_403_with_retry_after() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Post,
+            "/api/v1/x",
+            Reply::json(403, json!({"message": "secondary rate limit"}))
+                .with_header("retry-after", "3"),
+        )
+        .expect(Method::Post, "/api/v1/x", Reply::json(201, json!({})));
+    let (client, sleeps) = make_client(&script);
+    // A POST is retried on a rate limit: the forge didn't act on it.
+    let _: serde_json::Value = client.send_json(Method::Post, "/x", &json!({})).unwrap();
+    assert_eq!(secs(&sleeps), [3]);
+}
+
+#[test]
+fn primary_limit_waits_until_reset_or_gives_up_when_too_long() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        "/api/v1/x",
+        Reply::status(403)
+            .with_header("x-ratelimit-remaining", "0")
+            .with_header("x-ratelimit-reset", "99999999999"),
+    );
+    let (client, sleeps) = make_client(&script);
+    let err = client.get_json::<serde_json::Value>("/x").unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ForgeError::RateLimited {
+                retry_after: Some(_)
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(sleeps.lock().unwrap().is_empty());
+}
+
+#[test]
+fn post_is_not_retried_after_an_ambiguous_failure() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(Method::Post, "/api/v1/x", Reply::status(502));
+    let (client, sleeps) = make_client(&script);
+    let err = client
+        .send_json::<serde_json::Value>(Method::Post, "/x", &json!({}))
+        .unwrap_err();
+    assert!(err.is_ambiguous());
+    assert!(sleeps.lock().unwrap().is_empty());
+
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(Method::Post, "/api/v1/x", Reply::status(502))
+        .expect(Method::Post, "/api/v1/x", Reply::status(204));
+    let (client, _) = make_client(&script);
+    client
+        .send(client.request(Method::Post, "/x").idempotent())
+        .unwrap();
+    script.assert_done();
+}
+
+#[test]
+fn not_modified_is_returned_to_the_caller() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(Method::Get, "/api/v1/x", Reply::status(304));
+    let (client, _) = make_client(&script);
+    let response = client
+        .send(
+            client
+                .request(Method::Get, "/x")
+                .header("If-None-Match", "\"e\""),
+        )
+        .unwrap();
+    assert_eq!(response.status, 304);
+}
+
+#[test]
+fn get_all_follows_link_headers() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/items?limit=2",
+            Reply::json(200, json!([1, 2])).with_header(
+                "Link",
+                "<https://api.example.test/api/v1/items?limit=2&page=2>; rel=\"next\", \
+                 <https://api.example.test/api/v1/items?limit=2&page=3>; rel=\"last\"",
+            ),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/items?limit=2&page=2",
+            Reply::json(200, json!([3, 4])).with_header(
+                "link",
+                "<https://api.example.test/api/v1/items?limit=2&page=3>; rel=\"next\"",
+            ),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/items?limit=2&page=3",
+            Reply::json(200, json!([5])),
+        );
+    let (client, _) = make_client(&script);
+    let items: Vec<u32> = client.get_all("/items?limit=2").unwrap();
+    assert_eq!(items, [1, 2, 3, 4, 5]);
+    script.assert_done();
+}
+
+#[test]
+fn next_link_parsing() {
+    assert_eq!(
+        next_link("<https://a/x?page=1>; rel=\"prev\", <https://a/x?page=3>; rel=\"next\""),
+        Some("https://a/x?page=3".to_string())
+    );
+    assert_eq!(next_link("<https://a/x?page=1>; rel=\"last\""), None);
+    assert_eq!(next_link(""), None);
+}
+
+#[test]
+fn logs_are_redacted_and_errors_scrubbed() {
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = lines.clone();
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/x",
+            Reply::json(401, json!({"message": format!("bad token {SECRET}")})),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/y",
+            Reply::Fail(TransportError::timeout(format!("timed out {SECRET}"))),
+        );
+    let (client, _) = make_client(&script);
+    let client = client
+        .with_logger(Arc::new(move |l: &str| sink.lock().unwrap().push(l.into())))
+        .with_policy(RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::instant()
+        });
+    let err = client.get_json::<serde_json::Value>("/x").unwrap_err();
+    assert_eq!(err.to_string(), "401 Unauthorized: bad token ***");
+    let err = client.get_json::<serde_json::Value>("/y").unwrap_err();
+    assert!(!err.to_string().contains(SECRET));
+    assert!(!format!("{err:?}").contains(SECRET));
+    let lines = lines.lock().unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("authorization: Bearer ***"))
+    );
+    for line in lines.iter() {
+        assert!(!line.contains(SECRET), "leaked in {line}");
+    }
+}
+
+#[test]
+fn recordings_load() {
+    let script = ScriptedTransport::from_recording(
+        r#"[
+          {"method": "GET", "path": "/api/v1/x", "status": 200, "headers": {"ETag": "\"e1\""}, "body": {"a": 1}},
+          {"method": "POST", "path": "/api/v1/y", "error": "timeout"}
+        ]"#,
+    )
+    .unwrap();
+    let script = Arc::new(script);
+    let (client, _) = make_client(&script);
+    let response = client.send(client.request(Method::Get, "/x")).unwrap();
+    assert_eq!(response.header("etag"), Some("\"e1\""));
+    let err = client.send(client.request(Method::Post, "/y")).unwrap_err();
+    assert!(err.is_ambiguous());
+    script.assert_done();
+}
+
+#[test]
+fn out_of_script_requests_fail_without_retry() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(Method::Get, "/api/v1/x", Reply::status(200));
+    let (client, sleeps) = make_client(&script);
+    let err = client
+        .send(client.request(Method::Get, "/other"))
+        .unwrap_err();
+    assert!(err.to_string().contains("expected GET /api/v1/x"), "{err}");
+    assert!(sleeps.lock().unwrap().is_empty());
+}
+
+#[test]
+fn fault_transport_accepts_then_loses_the_response() {
+    let inner = Arc::new(ScriptedTransport::new());
+    inner
+        .expect(
+            Method::Post,
+            "/api/v1/c",
+            Reply::json(201, json!({"id": 1})),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/c",
+            Reply::json(201, json!({"id": 2})),
+        );
+    let fault = Arc::new(FaultTransport::new(inner.clone()));
+    fault.accept_then_timeout(Method::Post, "/c");
+    let client =
+        HttpClient::new(fault.clone(), "https://x.test/api/v1").with_policy(RetryPolicy::instant());
+    let err = client.send(client.request(Method::Post, "/c")).unwrap_err();
+    assert!(err.is_ambiguous());
+    assert_eq!(inner.remaining(), 1, "the server got the first POST");
+    assert_eq!(fault.armed(), 0);
+    let ok = client.send(client.request(Method::Post, "/c")).unwrap();
+    assert_eq!(ok.status, 201);
+
+    fault.fail_with_status(Method::Get, "/z", 502);
+    let err = client
+        .send(Request::new(Method::Get, "https://x.test/api/v1/z").idempotent())
+        .err();
+    // The GET is retried after the injected 502 and reaches the inner script,
+    // which has nothing left: an out-of-script error.
+    assert!(matches!(err, Some(ForgeError::Network { .. })), "{err:?}");
+}

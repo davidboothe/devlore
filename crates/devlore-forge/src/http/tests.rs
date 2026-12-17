@@ -248,6 +248,56 @@ fn get_all_follows_link_headers() {
 }
 
 #[test]
+fn get_all_refuses_a_next_link_on_another_origin() {
+    // Another host, another port, another scheme: each is a foreign origin,
+    // and no request (so no token) goes there.
+    for foreign in [
+        "https://evil.example.test/api/v1/items?page=2",
+        "https://api.example.test:8443/api/v1/items?page=2",
+        "http://api.example.test/api/v1/items?page=2",
+    ] {
+        let script = Arc::new(ScriptedTransport::new());
+        script.expect(
+            Method::Get,
+            "/api/v1/items",
+            Reply::json(200, json!([1])).with_header("Link", &format!("<{foreign}>; rel=\"next\"")),
+        );
+        let (client, _) = make_client(&script);
+        let err = client.get_all::<u32>("/items").unwrap_err();
+        assert!(matches!(err, ForgeError::Decode { .. }), "{err:?}");
+        assert!(err.to_string().contains("refusing to follow"), "{err}");
+        let seen = script.requests();
+        assert_eq!(seen.len(), 1, "{foreign}: {seen:?}");
+        for request in &seen {
+            assert!(
+                request.url.starts_with("https://api.example.test/"),
+                "{foreign}: a request went to {}",
+                request.url
+            );
+        }
+        script.assert_done();
+    }
+}
+
+#[test]
+fn next_page_url_allows_the_same_origin_with_an_explicit_default_port() {
+    let script = Arc::new(ScriptedTransport::new());
+    let (client, _) = make_client(&script);
+    assert_eq!(
+        client
+            .next_page_url("https://api.example.test:443/api/v1/items?page=2")
+            .unwrap(),
+        "https://api.example.test:443/api/v1/items?page=2"
+    );
+    assert!(
+        client
+            .next_page_url("https://api.example.test.evil/x")
+            .is_err()
+    );
+    assert!(client.next_page_url("https://user@evil.test/x").is_err());
+}
+
+#[test]
 fn next_link_parsing() {
     assert_eq!(
         next_link("<https://a/x?page=1>; rel=\"prev\", <https://a/x?page=3>; rel=\"next\""),
@@ -293,6 +343,41 @@ fn logs_are_redacted_and_errors_scrubbed() {
     );
     for line in lines.iter() {
         assert!(!line.contains(SECRET), "leaked in {line}");
+    }
+}
+
+#[test]
+fn error_messages_are_scrubbed_before_they_are_shortened() {
+    // A token straddling the 300-character cut of an error message: scrubbed
+    // first, so no part of it survives the cut.
+    for pad in [280, 290, 295, 299] {
+        let message = format!("{}{SECRET} and more", "x".repeat(pad));
+        for body in [
+            json!({ "message": message }),
+            serde_json::Value::String(message.clone()),
+        ] {
+            let reply = match &body {
+                serde_json::Value::String(text) => Reply::text(422, text),
+                other => Reply::json(422, other.clone()),
+            };
+            let script = Arc::new(ScriptedTransport::new());
+            script.expect(Method::Get, "/api/v1/x", reply);
+            let (client, _) = make_client(&script);
+            let err = client.get_json::<serde_json::Value>("/x").unwrap_err();
+            let text = format!("{err} {err:?}");
+            assert!(
+                matches!(err, ForgeError::Rejected { status: 422, .. }),
+                "{err:?}"
+            );
+            for piece in SECRET.as_bytes().windows(4) {
+                let piece = std::str::from_utf8(piece).unwrap();
+                assert!(
+                    !text.contains(piece),
+                    "pad {pad}: `{piece}` leaked in {text}"
+                );
+            }
+            script.assert_done();
+        }
     }
 }
 

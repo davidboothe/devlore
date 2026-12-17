@@ -2,7 +2,9 @@
 //! the built binary run against a stub Gitea on a local port.
 //!
 //! The stub answers `GET /api/v1/user` with `{"login":"agent"}` for the
-//! agent's token and 401 for anything else. Tokens reach the binary through
+//! agent's token, `{"login":"david"}` for the human's, and 401 for anything
+//! else. The human (the personal `human` key, not an identity) is
+//! configured in `.devlore/config.local.yaml` where a test needs it. Tokens reach the binary through
 //! `DEVLORE_TOKEN_<IDENTITY>` or stdin, and `DEVLORE_TEST_KEYCHAIN_DIR`
 //! points the keychain at a directory in the scene, so no test touches the
 //! real OS keychain.
@@ -27,6 +29,8 @@ use assert_cmd::Command;
 const AGENT_TOKEN: &str = "Zq8Xw3Vk7Jp2Rt5Y";
 /// The reviewer's token: the stub rejects it.
 const REVIEWER_TOKEN: &str = "Hm4Gd9Ns6Bf1Lc8W";
+/// The human's token: the stub signs it in as `david`.
+const HUMAN_TOKEN: &str = "Pv3Kt7Ex2Wa9Qj5D";
 
 /// What the stub shows instead of its random port.
 const SHOWN_URL: &str = "http://fynix-dev:3000";
@@ -67,6 +71,8 @@ fn stub() -> Stub {
             let is_user = request_line.starts_with("GET /api/v1/user ");
             let (status, body) = if is_user && auth == format!("token {AGENT_TOKEN}") {
                 ("200 OK", r#"{"id":1,"login":"agent"}"#)
+            } else if is_user && auth == format!("token {HUMAN_TOKEN}") {
+                ("200 OK", r#"{"id":3,"login":"david"}"#)
             } else {
                 // What Gitea says for a bad token.
                 (
@@ -110,6 +116,16 @@ impl Scene {
         scene
     }
 
+    /// Configures the human, `david`, in the local (personal) layer.
+    fn with_human(self) -> Self {
+        fs::write(
+            self.project().join(".devlore/config.local.yaml"),
+            "human: { user: david }\n",
+        )
+        .unwrap();
+        self
+    }
+
     fn project(&self) -> PathBuf {
         self.dir.path().join("project")
     }
@@ -141,13 +157,14 @@ impl Scene {
         cmd
     }
 
-    /// `devlore auth check` with both tokens in the environment.
+    /// `devlore auth check` with every token in the environment.
     fn check(&self, extra: &[&str]) -> Output {
         self.devlore()
             .args(["auth", "check"])
             .args(extra)
             .env("DEVLORE_TOKEN_AGENT", AGENT_TOKEN)
             .env("DEVLORE_TOKEN_REVIEWER", REVIEWER_TOKEN)
+            .env("DEVLORE_TOKEN_HUMAN", HUMAN_TOKEN)
             .output()
             .unwrap()
     }
@@ -185,7 +202,7 @@ impl Scene {
     fn session(&self, command: &str, out: &Output) -> String {
         let err = stderr(out);
         let (prompt, rest) = match err.split_once('\n') {
-            Some((first, rest)) if first.starts_with("Token for identity") => {
+            Some((first, rest)) if first.starts_with("Token for ") => {
                 (format!("{first}\n"), rest.to_string())
             }
             _ => (String::new(), err.clone()),
@@ -224,14 +241,18 @@ fn assert_no_part_of(token: &str, text: &str) {
 #[test]
 fn check_prints_the_table_and_exits_1_when_an_identity_fails() {
     // The Visuals rows: the agent's token in the keychain, the reviewer's
-    // (rejected) token in the environment.
-    let scene = Scene::new();
+    // (rejected) token in the environment, and the human after the
+    // identities. The Visuals' human comes from `gh auth token`, which is
+    // GitHub-only; on this Gitea stub the human's token is in the
+    // environment.
+    let scene = Scene::new().with_human();
     let set = scene.set("agent", AGENT_TOKEN);
     assert_eq!(set.status.code(), Some(0), "{}", stderr(&set));
     let out = scene
         .devlore()
         .args(["auth", "check"])
         .env("DEVLORE_TOKEN_REVIEWER", REVIEWER_TOKEN)
+        .env("DEVLORE_TOKEN_HUMAN", HUMAN_TOKEN)
         .output()
         .unwrap();
     assert_eq!(stderr(&out), "");
@@ -240,7 +261,8 @@ fn check_prints_the_table_and_exits_1_when_an_identity_fails() {
         stdout(&out),
         "IDENTITY  ACCOUNT  SOURCE                      STATUS\n\
          agent     agent    keychain                    ok\n\
-         reviewer  -        env DEVLORE_TOKEN_REVIEWER  401 Unauthorized: token rejected\n"
+         reviewer  -        env DEVLORE_TOKEN_REVIEWER  401 Unauthorized: token rejected\n\
+         human     david    env DEVLORE_TOKEN_HUMAN     ok\n"
     );
     insta::assert_snapshot!(
         "check_one_failing",
@@ -253,12 +275,13 @@ fn check_prints_the_table_and_exits_1_when_an_identity_fails() {
         seen.contains(&format!("token {REVIEWER_TOKEN}")),
         "{seen:?}"
     );
+    assert!(seen.contains(&format!("token {HUMAN_TOKEN}")), "{seen:?}");
 }
 
 // [#9-AC13]
 #[test]
 fn check_verbose_logs_requests_without_any_part_of_a_token() {
-    let scene = Scene::new();
+    let scene = Scene::new().with_human();
     let out = scene.check(&["--verbose"]);
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
@@ -270,8 +293,10 @@ fn check_verbose_logs_requests_without_any_part_of_a_token() {
     assert!(err.contains("authorization: token ***"), "{err}");
     assert!(err.contains("<- 401 GET"), "{err}");
     let all = format!("{}{err}", stdout(&out));
-    assert_no_part_of(AGENT_TOKEN, &all);
-    assert_no_part_of(REVIEWER_TOKEN, &all);
+    assert!(all.contains("human     david"), "{all}");
+    for token in [AGENT_TOKEN, REVIEWER_TOKEN, HUMAN_TOKEN] {
+        assert_no_part_of(token, &all);
+    }
 }
 
 #[test]
@@ -388,6 +413,90 @@ fn set_with_another_accounts_token_stores_nothing() {
         stderr(&out)
     );
     assert_eq!(scene.stored(), Vec::new());
+}
+
+#[test]
+fn set_human_stores_the_humans_token_under_its_own_entry() {
+    let scene = Scene::new().with_human();
+    let out = scene.set("human", HUMAN_TOKEN);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        scene.session("devlore auth set human", &out),
+        format!(
+            "$ devlore auth set human\n\
+             Token for the human on gitea {SHOWN_URL} (input hidden):\n\
+             Checking… authenticated as `david`.\n\
+             Stored in the test keychain <keychain> as `devlore-fynix-human`.\n\
+             $ echo $?\n0\n"
+        )
+    );
+    assert_eq!(
+        scene.stored(),
+        vec![(
+            "devlore-fynix-human@human".to_string(),
+            HUMAN_TOKEN.to_string()
+        )]
+    );
+    assert_no_part_of(HUMAN_TOKEN, &format!("{}{}", stdout(&out), stderr(&out)));
+
+    // `auth check` finds it; an agent's token is not the human's account.
+    let out = scene
+        .devlore()
+        .args(["auth", "check"])
+        .env("DEVLORE_TOKEN_AGENT", AGENT_TOKEN)
+        .env("DEVLORE_TOKEN_REVIEWER", AGENT_TOKEN)
+        .output()
+        .unwrap();
+    assert!(
+        stdout(&out).contains("human     david    keychain                    ok\n"),
+        "{}",
+        stdout(&out)
+    );
+    let out = scene.set("human", AGENT_TOKEN);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).ends_with(
+            "error: signed in as `agent`, but human.user is `david`; nothing was stored\n"
+        ),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn set_human_without_the_human_key_says_how_to_add_it() {
+    let scene = Scene::new();
+    let out = scene.set("human", HUMAN_TOKEN);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        "error: no `human` in the config: set `human.user` to your forge login \
+         in your user config (~/.config/devlore/config.yaml)\n"
+    );
+    assert_eq!(scene.stored(), Vec::new());
+}
+
+#[test]
+fn an_identity_cant_be_called_human() {
+    let scene = Scene::new();
+    fs::write(
+        scene.project().join(".devlore/config.yaml"),
+        format!(
+            "version: 1\nforge:\n  kind: gitea\n  url: {}\n  repo: Fynix/content-planner\n\
+             identities:\n  agent: {{ user: agent }}\n  human: {{ user: david }}\n",
+            scene.stub.url
+        ),
+    )
+    .unwrap();
+    let out = scene.check(&[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("the name `human` is reserved for the human"),
+        "{}",
+        stderr(&out)
+    );
+    // No token went anywhere.
+    assert!(scene.stub.seen.lock().unwrap().is_empty());
 }
 
 #[test]

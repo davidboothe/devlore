@@ -281,6 +281,38 @@ fn paginated_lists_cache_each_page_with_its_link() {
     script.assert_done();
 }
 
+#[test]
+fn a_next_link_off_the_api_origin_is_not_followed() {
+    // A `Link: rel="next"` pointing at another host: the token must not
+    // follow it. The list fails instead.
+    let script = scripted();
+    let page1 = format!("{REPO}/issues/9/comments?per_page=100");
+    let comment = json!({"id": 1, "body": "c1", "user": {"login": "devlore-bot"},
+        "created_at": "2026-01-02T03:04:05Z", "updated_at": "2026-01-02T03:04:05Z"});
+    script.expect(
+        Method::Get,
+        &page1,
+        Reply::json(200, json!([comment])).with_header(
+            "link",
+            &format!("<https://evil.example.test{REPO}/issues/9/comments?page=2>; rel=\"next\""),
+        ),
+    );
+    let (gh, _) = forge(&script);
+    let err = gh.comments(9).unwrap_err();
+    assert!(matches!(err, ForgeError::Decode { .. }), "{err:?}");
+    assert!(err.to_string().contains("refusing to follow"), "{err}");
+    let seen = script.requests();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    for request in &seen {
+        assert!(
+            request.url.starts_with("https://api.github.com/"),
+            "a request went to {}",
+            request.url
+        );
+    }
+    script.assert_done();
+}
+
 // Rate limits
 
 #[test]

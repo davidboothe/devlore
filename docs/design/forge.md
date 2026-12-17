@@ -72,10 +72,10 @@ Both backends call the REST API directly with `reqwest`. There is no dependency 
 | --- | --- | --- |
 | Base URL | From config (`forge.url`), e.g. `http://fynix-dev:3000` | `https://api.github.com` (GHES configurable later) |
 | API | `/api/v1`, matches the instance's `swagger.v1.json` | REST, versioned with the `X-GitHub-Api-Version` header |
-| Token lookup | env `DEVLORE_TOKEN_<IDENTITY>`, then OS keychain, then a token file path from local config | Same, then `gh auth token` for the human identity |
+| Token lookup | env `DEVLORE_TOKEN_<IDENTITY>`, then OS keychain, then a token file path from local config | Same, then `gh auth token --hostname github.com` for [the human](#the-human) only, never for an identity |
 | Rate limits | Not a concern on a local instance | 5,000 requests/hour per token. Use ETag conditional requests (a 304 doesn't count toward the limit) |
 
-Tokens never go in committed config. `devlore auth set <identity>` stores one in the keychain, and `devlore auth check` runs `whoami` for every configured identity.
+Tokens never go in committed config. `devlore auth set <identity>` stores one in the keychain (`devlore auth set human` stores yours), and `devlore auth check` runs `whoami` for every configured identity, then for the human when `human` is configured.
 
 ## Identities
 
@@ -94,6 +94,23 @@ identities:
 | GitHub | One **machine account** acts for every identity. GitHub's terms allow one machine account alongside a person's account. Each comment's visible header names the actor and the agent, e.g. **reviewer · codex**. |
 
 **Why GitHub still needs one account separate from the human's.** If agents post with your own token, devlore can't tell your comments from theirs. A human approval pasted on GitHub would be indistinguishable from an agent faking one. A single machine account keeps "human or agent" decidable from the comment's author, which every approval rule depends on.
+
+### The human
+
+The human is **not an identity**. Identities are the accounts agents act as; the human is the person whose approvals and decisions agents can't fake, so nothing about the human lives under `identities.*`, and no identity name gets special treatment. Each developer names their own account with the personal `human` key, in their user file:
+
+```yaml
+# ~/.config/devlore/config.yaml (personal)
+human:
+  user: david              # your forge login
+  # optional, as for auth.<id>: env, keychain, file
+```
+
+- **Token lookup** for the human: `DEVLORE_TOKEN_HUMAN`, then `human.env`, then the keychain (`human.keychain`, default `devlore-<owner>-human`), then `human.file`, then, on GitHub only, `gh auth token --hostname github.com`. Identities never fall back to `gh`, and agents never use the human's token.
+- **`auth check`** prints a `human` row after the identity rows, and flags a token that signs in as someone other than `human.user`. `devlore auth set human` checks and stores the human's token.
+- **The name `human` is reserved:** an identity called `human` would share the human's token sources, so it's an error.
+
+The human's login isn't what the trust rules below check: a human event is one from any non-identity account.
 
 **GitHub reviews by the machine account are `COMMENT` reviews.** GitHub doesn't let a PR's author approve or request changes on it, and the machine account authors both the PR and the review. So the verdict lives in the devlore event, not in GitHub's review state. On Gitea, devlore also sets the native state (approve / request changes) because it's readable in the UI, but the event is authoritative on both forges.
 

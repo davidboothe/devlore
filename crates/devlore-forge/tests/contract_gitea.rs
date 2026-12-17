@@ -1,5 +1,10 @@
 //! The forge contract suite live against Gitea (issue #9, AC15): one test
-//! per AC1–AC11, each skipped unless `DEVLORE_LIVE_GITEA=1`.
+//! per AC1–AC11.
+//!
+//! Every test is `#[ignore]`d, so a plain `cargo test` lists them as
+//! ignored and sends nothing. Run them with `--ignored` and
+//! `DEVLORE_LIVE_GITEA=1`; `--ignored` without the variable fails each test
+//! at once, before any request, rather than passing untested.
 //!
 //! # Setting up the Gitea
 //!
@@ -47,12 +52,13 @@
 //! ```text
 //! DEVLORE_LIVE_GITEA=1 \
 //! DEVLORE_LIVE_GITEA_AGENT_TOKEN=… DEVLORE_LIVE_GITEA_REVIEWER_TOKEN=… \
-//!   cargo test -p devlore-forge --test contract_gitea
+//! DEVLORE_LIVE_GITEA_ADMIN_TOKEN=… \
+//!   cargo test -p devlore-forge --test contract_gitea -- --ignored
 //! ```
 //!
 //! | Variable | Default | |
 //! | --- | --- | --- |
-//! | `DEVLORE_LIVE_GITEA` | unset | `1` runs the suite |
+//! | `DEVLORE_LIVE_GITEA` | unset | must be `1` when run with `--ignored` |
 //! | `DEVLORE_LIVE_GITEA_URL` | `http://localhost:3000` | the Gitea, without `/api/v1` |
 //! | `DEVLORE_LIVE_GITEA_REPO` | `test/devlore-contract` | `owner/repo` |
 //! | `DEVLORE_LIVE_GITEA_AGENT_TOKEN` | required | the `agent` account |
@@ -113,7 +119,7 @@ fn client(transport: Arc<dyn Transport>, api: &str, token: Token) -> HttpClient 
 
 impl GiteaFixture {
     /// The fixture for the live Gitea named by the environment. Tests call
-    /// it only after `contract::live_enabled`.
+    /// it only after `contract::require_live`.
     fn live() -> Self {
         let api = GiteaForge::api_url(&env_or("DEVLORE_LIVE_GITEA_URL", "http://localhost:3000"));
         let full = env_or("DEVLORE_LIVE_GITEA_REPO", "test/devlore-contract");
@@ -270,30 +276,27 @@ impl ContractFixture for GiteaFixture {
 
 // [#9-AC15] [#9-AC1]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
 fn gitea_ac1_issue_round_trip() {
-    if !contract::live_enabled(LIVE) {
-        return;
-    }
+    contract::require_live(LIVE);
     let fx = GiteaFixture::live();
     contract::ac1_issue_round_trip(&fx);
 }
 
 // [#9-AC15] [#9-AC2]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
 fn gitea_ac2_comments_with_authors_and_edits() {
-    if !contract::live_enabled(LIVE) {
-        return;
-    }
+    contract::require_live(LIVE);
     let fx = GiteaFixture::live();
     contract::ac2_comments_with_authors_and_edits(&fx);
 }
 
 // [#9-AC15] [#9-AC3]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
 fn gitea_ac3_comment_create_is_idempotent() {
-    if !contract::live_enabled(LIVE) {
-        return;
-    }
+    contract::require_live(LIVE);
     let fx = GiteaFixture::live();
     contract::ac3_comment_create_is_idempotent(&fx);
     assert_eq!(fx.faults.armed(), 0, "every armed fault was hit");
@@ -301,80 +304,72 @@ fn gitea_ac3_comment_create_is_idempotent() {
 
 // [#9-AC15] [#9-AC4]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
 fn gitea_ac4_labels() {
-    if !contract::live_enabled(LIVE) {
-        return;
-    }
+    contract::require_live(LIVE);
     let fx = GiteaFixture::live();
     contract::ac4_labels(&fx);
 }
 
 // [#9-AC15] [#9-AC5]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
 fn gitea_ac5_comments_paginate() {
-    if !contract::live_enabled(LIVE) {
-        return;
-    }
+    contract::require_live(LIVE);
     let fx = GiteaFixture::live();
     contract::ac5_comments_paginate(&fx);
 }
 
 // [#9-AC15] [#9-AC6]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
 fn gitea_ac6_blockers() {
-    if !contract::live_enabled(LIVE) {
-        return;
-    }
+    contract::require_live(LIVE);
     let fx = GiteaFixture::live();
     contract::ac6_blockers(&fx);
 }
 
 // [#9-AC15] [#9-AC7]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
 fn gitea_ac7_children() {
-    if !contract::live_enabled(LIVE) {
-        return;
-    }
+    contract::require_live(LIVE);
     let fx = GiteaFixture::live();
     contract::ac7_children(&fx);
 }
 
 // [#9-AC15] [#9-AC8]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
 fn gitea_ac8_pr_create_and_get() {
-    if !contract::live_enabled(LIVE) {
-        return;
-    }
+    contract::require_live(LIVE);
     let fx = GiteaFixture::live();
     contract::ac8_pr_create_and_get(&fx);
 }
 
 // [#9-AC15] [#9-AC9]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
 fn gitea_ac9_merge_checks_the_head() {
-    if !contract::live_enabled(LIVE) {
-        return;
-    }
+    contract::require_live(LIVE);
     let fx = GiteaFixture::live();
     contract::ac9_merge_checks_the_head(&fx);
 }
 
 // [#9-AC15] [#9-AC10]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
 fn gitea_ac10_review_with_inline_comments() {
-    if !contract::live_enabled(LIVE) {
-        return;
-    }
+    contract::require_live(LIVE);
     let fx = GiteaFixture::live();
     contract::ac10_review_with_inline_comments(&fx);
 }
 
 // [#9-AC15] [#9-AC11]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
 fn gitea_ac11_statuses() {
-    if !contract::live_enabled(LIVE) {
-        return;
-    }
+    contract::require_live(LIVE);
     let fx = GiteaFixture::live();
     contract::ac11_statuses(&fx);
 }

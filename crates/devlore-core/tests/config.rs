@@ -888,6 +888,26 @@ fn null_role_with_set_or_env_cant_remove_its_shared_extension() {
 }
 
 #[test]
+fn human_is_a_personal_key_set_in_the_user_and_local_layers() {
+    // The human is not an identity: `human` is its own personal key, so a
+    // developer sets their own login and token source outside the committed
+    // file, and a local file can override the user file.
+    let inputs = Inputs {
+        project: file(PROJECT, "identities:\n  agent: { user: agent }\n"),
+        user: file(USER, "human: { user: david, keychain: my-gitea-token }\n"),
+        local: file(LOCAL, "human: { file: ~/.david.token }\n"),
+        ..Inputs::default()
+    };
+    let r = ok(&inputs, &Presets::default());
+    assert_eq!(get(&r, "human.user").as_deref(), Some("david"));
+    assert_eq!(origin(&r, "human.user"), format!("user ({USER}:1)"));
+    assert_eq!(get(&r, "human.file").as_deref(), Some("~/.david.token"));
+    let human = r.config.human.as_ref().unwrap();
+    assert_eq!(human.keychain.as_deref(), Some("my-gitea-token"));
+    assert!(r.config.identities.as_ref().unwrap().get("human").is_none());
+}
+
+#[test]
 fn null_personal_leaf_in_user_layer_is_allowed() {
     let inputs = Inputs {
         project: file(

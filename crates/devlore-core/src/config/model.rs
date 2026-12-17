@@ -65,6 +65,8 @@ config_object! {
         [shared] docker: Docker,
         /// Token sources per identity (never the token itself).
         [personal] auth: BTreeMap<String, AuthSource>,
+        /// You, the human: your own forge login and where your token comes from. Not an identity: agents never act as the human.
+        [personal] human: Human,
     }
 }
 
@@ -491,6 +493,21 @@ config_object! {
     pub struct Docker {
         /// Prefix for compose project names.
         compose_prefix: String,
+    }
+}
+
+config_object! {
+    /// The human using devlore: their own forge account, kept apart from
+    /// the identities agents act as (ADR 0006).
+    pub struct Human {
+        /// Your forge login, e.g. `david`.
+        user: String,
+        /// An environment variable holding your token (after `DEVLORE_TOKEN_HUMAN`).
+        env: String,
+        /// An OS keychain entry for your token.
+        keychain: String,
+        /// A token file path.
+        file: String,
     }
 }
 

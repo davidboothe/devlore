@@ -1,19 +1,28 @@
-//! Finding an identity's token (forge.md, "Backends and auth"; issue #9
-//! AC12).
+//! Finding a token (forge.md, "Backends and auth"; issue #9 AC12).
+//!
+//! Tokens belong either to an **identity** (an agent handle under
+//! `identities.*`) or to **the human** (the personal `human` key, which is
+//! not an identity: ADR 0006, and #10's "human account, not an identity").
 //!
 //! The first source that has a token wins:
 //!
-//! 1. the environment: `DEVLORE_TOKEN_<IDENTITY>`, then the variable named
-//!    by `auth.<id>.env` if set;
-//! 2. the OS keychain: the entry named by `auth.<id>.keychain`, or by
-//!    default `devlore-<owner>-<identity>` (the repo owner lowercased, so
-//!    `Fynix/content-planner`'s reviewer is `devlore-fynix-reviewer`);
-//! 3. the token file named by `auth.<id>.file`; a file that can't be read
-//!    doesn't stop the lookup, it is noted and the next source is tried;
-//! 4. on GitHub, for the human identity only: `gh auth token`.
+//! 1. the environment: `DEVLORE_TOKEN_<IDENTITY>` (`DEVLORE_TOKEN_HUMAN` for
+//!    the human), then the variable named by `auth.<id>.env` (`human.env`)
+//!    if set;
+//! 2. the OS keychain: the entry named by `auth.<id>.keychain`
+//!    (`human.keychain`), or by default `devlore-<owner>-<identity>` (the
+//!    repo owner lowercased, so `Fynix/content-planner`'s reviewer is
+//!    `devlore-fynix-reviewer`, and the human is `devlore-fynix-human`);
+//! 3. the token file named by `auth.<id>.file` (`human.file`); a file that
+//!    can't be read doesn't stop the lookup, it is noted and the next
+//!    source is tried;
+//! 4. on GitHub, for the human only: `gh auth token --hostname github.com`.
+//!    Identities never get it, whatever they are called: agents never use
+//!    the human's token (ADR 0006).
 //!
-//! `<id>` is looked up in `auth` as `<forge kind>/<identity>` first
-//! (`gitea/reviewer`, as in config.md's example), then as `<identity>`.
+//! For an identity, `<id>` is looked up in `auth` as
+//! `<forge kind>/<identity>` first (`gitea/reviewer`, as in config.md's
+//! example), then as `<identity>`.
 //!
 //! [`lookup`] is pure: every source is read through [`TokenSources`], which
 //! tests fake and [`SystemTokenSources`] implements for real.
@@ -25,9 +34,44 @@ use devlore_core::config::model::{AuthSource, ForgeKind};
 
 use crate::http::Token;
 
-/// The identity `gh auth token` may stand in for on GitHub. Agents never
-/// use the human's token (ADR 0006).
-pub const HUMAN_IDENTITY: &str = "human";
+/// The name the human goes by in `DEVLORE_TOKEN_HUMAN`, the default
+/// keychain entry, `devlore auth set human` and `auth check`'s IDENTITY
+/// column. No identity may use it, so an agent handle can never share the
+/// human's token sources.
+pub const HUMAN: &str = "human";
+
+/// Whose token is looked up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Principal {
+    /// An identity under `identities.*`: an agent handle.
+    Identity(String),
+    /// The human, configured under the personal `human` key.
+    Human,
+}
+
+impl Principal {
+    /// The identity's name, or `human`.
+    pub fn name(&self) -> &str {
+        match self {
+            Principal::Identity(name) => name,
+            Principal::Human => HUMAN,
+        }
+    }
+
+    pub fn is_human(&self) -> bool {
+        matches!(self, Principal::Human)
+    }
+}
+
+impl fmt::Display for Principal {
+    /// `identity `reviewer`` or `the human`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Principal::Identity(name) => write!(f, "identity `{name}`"),
+            Principal::Human => f.write_str("the human"),
+        }
+    }
+}
 
 /// Where a token was found: the `SOURCE` column of `devlore auth check`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +82,7 @@ pub enum TokenSource {
     Keychain { entry: String },
     /// A token file.
     File { path: String },
-    /// `gh auth token`.
+    /// `gh auth token --hostname github.com`.
     GhCli,
 }
 
@@ -67,7 +111,7 @@ pub struct FoundToken {
 pub enum TokenError {
     /// No source had a token.
     NotFound {
-        identity: String,
+        who: Principal,
         /// The sources looked at, as `auth check` would name them; a token
         /// file that couldn't be read carries the reason
         /// (`token file <path> (unreadable: <why>)`).
@@ -76,20 +120,21 @@ pub enum TokenError {
 }
 
 impl TokenError {
-    /// The command that fixes it: `devlore auth set <identity>`.
-    pub fn hint(identity: &str) -> String {
-        format!("devlore auth set {identity}")
+    /// The command that fixes it: `devlore auth set <identity>`, or
+    /// `devlore auth set human`.
+    pub fn hint(name: &str) -> String {
+        format!("devlore auth set {name}")
     }
 }
 
 impl fmt::Display for TokenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TokenError::NotFound { identity, tried } => write!(
+            TokenError::NotFound { who, tried } => write!(
                 f,
-                "no token for identity `{identity}` (looked in {}); run `{}`",
+                "no token for {who} (looked in {}); run `{}`",
                 tried.join(", "),
-                TokenError::hint(identity)
+                TokenError::hint(who.name())
             ),
         }
     }
@@ -97,67 +142,111 @@ impl fmt::Display for TokenError {
 
 impl std::error::Error for TokenError {}
 
-/// What to look up: an identity on a forge, with its `auth` config.
+/// What to look up: an identity's or the human's token on a forge, with
+/// its token-source config.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenRequest {
-    pub identity: String,
+    pub who: Principal,
     pub forge: ForgeKind,
     /// `owner/name`, for the default keychain entry.
     pub repo: String,
-    /// `auth.<forge kind>/<identity>` or `auth.<identity>`, or empty.
+    /// For an identity, `auth.<forge kind>/<identity>` or `auth.<identity>`;
+    /// for the human, `human.env`, `human.keychain` and `human.file`. Empty
+    /// when not configured.
     pub auth: AuthSource,
 }
 
 impl TokenRequest {
-    /// The request for `identity` under `config`'s forge and `auth` keys.
-    /// Fails when `forge.kind` is not set.
+    /// The request for identity `identity` under `config`'s forge and
+    /// `auth` keys. Fails when `forge.kind` is not set, or when the
+    /// identity is called `human`: that name's token sources are the
+    /// human's.
     pub fn from_config(config: &Config, identity: &str) -> Result<Self, String> {
-        let forge = config.forge.as_ref();
-        let kind = forge
-            .and_then(|f| f.kind)
-            .ok_or_else(|| "forge.kind is not set".to_string())?;
-        let repo = forge.and_then(|f| f.repo.clone()).unwrap_or_default();
+        if identity == HUMAN {
+            return Err(format!(
+                "`identities.{HUMAN}`: the name `{HUMAN}` is reserved for the human \
+                 (the personal `{HUMAN}` key) and can't be an identity; rename the identity"
+            ));
+        }
+        let (forge, repo) = forge_of(config)?;
         let auth = config
             .auth
             .as_ref()
             .and_then(|a| {
-                a.get(&format!("{}/{identity}", kind.as_str()))
+                a.get(&format!("{}/{identity}", forge.as_str()))
                     .or_else(|| a.get(identity))
             })
             .cloned()
             .unwrap_or_default();
         Ok(TokenRequest {
-            identity: identity.to_string(),
-            forge: kind,
+            who: Principal::Identity(identity.to_string()),
+            forge,
             repo,
             auth,
         })
     }
 
-    /// `DEVLORE_TOKEN_<IDENTITY>`: uppercased, anything but letters and
-    /// digits as `_` (`spec-reviewer` → `DEVLORE_TOKEN_SPEC_REVIEWER`).
-    pub fn env_var(&self) -> String {
-        env_var(&self.identity)
+    /// The request for the human, from the personal `human` key. `Ok(None)`
+    /// when `human` is not configured; fails when `forge.kind` is not set.
+    pub fn human_from_config(config: &Config) -> Result<Option<Self>, String> {
+        let Some(human) = config.human.as_ref() else {
+            return Ok(None);
+        };
+        let (forge, repo) = forge_of(config)?;
+        Ok(Some(TokenRequest {
+            who: Principal::Human,
+            forge,
+            repo,
+            auth: AuthSource {
+                env: human.env.clone(),
+                keychain: human.keychain.clone(),
+                file: human.file.clone(),
+            },
+        }))
     }
 
-    /// The keychain entry: `auth.<id>.keychain`, or
-    /// `devlore-<owner>-<identity>`.
+    /// `DEVLORE_TOKEN_<IDENTITY>`: uppercased, anything but letters and
+    /// digits as `_` (`spec-reviewer` → `DEVLORE_TOKEN_SPEC_REVIEWER`);
+    /// `DEVLORE_TOKEN_HUMAN` for the human.
+    pub fn env_var(&self) -> String {
+        env_var(self.who.name())
+    }
+
+    /// The keychain account: the identity's name, or `human`.
+    pub fn keychain_account(&self) -> &str {
+        self.who.name()
+    }
+
+    /// The keychain entry: the configured one, or
+    /// `devlore-<owner>-<identity>` (`devlore-<owner>-human`).
     pub fn keychain_entry(&self) -> String {
         if let Some(entry) = self.auth.keychain.as_ref().filter(|e| !e.is_empty()) {
             return entry.clone();
         }
+        let name = self.who.name();
         let owner = self.repo.split('/').next().unwrap_or_default();
         if owner.is_empty() {
-            format!("devlore-{}", self.identity)
+            format!("devlore-{name}")
         } else {
-            format!("devlore-{}-{}", owner.to_lowercase(), self.identity)
+            format!("devlore-{}-{name}", owner.to_lowercase())
         }
     }
 
-    /// Whether `gh auth token` is a source: GitHub and the human identity.
+    /// Whether `gh auth token` is a source: the human on GitHub, never an
+    /// identity.
     pub fn may_use_gh(&self) -> bool {
-        self.forge == ForgeKind::Github && self.identity == HUMAN_IDENTITY
+        self.forge == ForgeKind::Github && self.who.is_human()
     }
+}
+
+/// `forge.kind` and `forge.repo` (empty when unset).
+fn forge_of(config: &Config) -> Result<(ForgeKind, String), String> {
+    let forge = config.forge.as_ref();
+    let kind = forge
+        .and_then(|f| f.kind)
+        .ok_or_else(|| "forge.kind is not set".to_string())?;
+    let repo = forge.and_then(|f| f.repo.clone()).unwrap_or_default();
+    Ok((kind, repo))
 }
 
 /// `DEVLORE_TOKEN_<IDENTITY>` for `identity`.
@@ -184,7 +273,8 @@ pub trait TokenSources {
     fn keychain(&self, entry: &str, identity: &str) -> Option<String>;
     /// The file's contents. An error means the file can't be read.
     fn read_file(&self, path: &str) -> Result<String, String>;
-    /// `gh auth token`'s output, or `None` when it fails or `gh` is missing.
+    /// `gh auth token --hostname github.com`'s output, or `None` when it
+    /// fails or `gh` is missing.
     fn gh_auth_token(&self) -> Option<String>;
 }
 
@@ -220,14 +310,17 @@ pub fn lookup(
     }
 
     let entry = request.keychain_entry();
-    if let Some(hit) = sources.keychain(&entry, &request.identity).and_then(|v| {
-        found(
-            v,
-            TokenSource::Keychain {
-                entry: entry.clone(),
-            },
-        )
-    }) {
+    if let Some(hit) = sources
+        .keychain(&entry, request.keychain_account())
+        .and_then(|v| {
+            found(
+                v,
+                TokenSource::Keychain {
+                    entry: entry.clone(),
+                },
+            )
+        })
+    {
         return Ok(hit);
     }
     tried.push(format!("keychain {entry}"));
@@ -257,7 +350,7 @@ pub fn lookup(
     }
 
     Err(TokenError::NotFound {
-        identity: request.identity.clone(),
+        who: request.who.clone(),
         tried,
     })
 }
@@ -282,7 +375,7 @@ impl TokenSources for SystemTokenSources {
 
     fn gh_auth_token(&self) -> Option<String> {
         let output = std::process::Command::new("gh")
-            .args(["auth", "token"])
+            .args(GH_AUTH_TOKEN_ARGS)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()
@@ -293,6 +386,12 @@ impl TokenSources for SystemTokenSources {
         String::from_utf8(output.stdout).ok()
     }
 }
+
+/// `gh`'s arguments for the human's GitHub token. The host is pinned to
+/// github.com: `gh auth token` alone answers for `gh`'s default host, which
+/// may be a GitHub Enterprise Server whose token must never be sent to
+/// api.github.com.
+pub const GH_AUTH_TOKEN_ARGS: [&str; 4] = ["auth", "token", "--hostname", "github.com"];
 
 /// `~/x` → `$HOME/x`; anything else unchanged.
 pub fn expand_home(path: &str) -> std::path::PathBuf {
@@ -359,9 +458,13 @@ mod tests {
         }
     }
 
-    fn request(identity: &str, forge: ForgeKind, file: bool) -> TokenRequest {
+    fn identity(name: &str) -> Principal {
+        Principal::Identity(name.into())
+    }
+
+    fn request(who: Principal, forge: ForgeKind, file: bool) -> TokenRequest {
         TokenRequest {
-            identity: identity.into(),
+            who,
             forge,
             repo: "Fynix/content-planner".into(),
             auth: AuthSource {
@@ -375,21 +478,24 @@ mod tests {
     // [#9-AC12]
     #[test]
     fn every_combination_of_sources_picks_the_first_in_order() {
+        // The human and identities, including an identity that happens to be
+        // called `human` (only the human key gets `gh auth token`), on both
+        // forges, with every subset of the four sources.
+        let whos = [identity("agent"), identity("human"), Principal::Human];
         for forge in [ForgeKind::Gitea, ForgeKind::Github] {
-            for identity in ["agent", "human"] {
+            for who in &whos {
+                let name = who.name();
                 for mask in 0u8..16 {
                     let (env, key, file, gh) =
                         (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
                     let mut fake = Fake::default();
-                    let var = env_var(identity);
+                    let var = env_var(name);
                     if env {
                         fake.env.insert(var.clone(), "t-env".into());
                     }
                     if key {
-                        fake.keychain.insert(
-                            format!("devlore-fynix-{identity}/{identity}"),
-                            "t-key".into(),
-                        );
+                        fake.keychain
+                            .insert(format!("devlore-fynix-{name}/{name}"), "t-key".into());
                     }
                     if file {
                         fake.files
@@ -398,8 +504,9 @@ mod tests {
                     if gh {
                         fake.gh = Some("t-gh\n".into());
                     }
-                    let req = request(identity, forge, file);
-                    let gh_allowed = forge == ForgeKind::Github && identity == "human";
+                    let req = request(who.clone(), forge, file);
+                    let gh_allowed = forge == ForgeKind::Github && *who == Principal::Human;
+                    assert_eq!(req.may_use_gh(), gh_allowed);
                     let expected = if env {
                         Some(("t-env", format!("env {var}")))
                     } else if key {
@@ -411,7 +518,7 @@ mod tests {
                     } else {
                         None
                     };
-                    let what = format!("{forge:?} {identity} mask {mask:04b}");
+                    let what = format!("{forge:?} {who:?} mask {mask:04b}");
                     let got = lookup(&req, &fake);
                     match (expected, got) {
                         (Some((token, source)), Ok(found)) => {
@@ -421,12 +528,16 @@ mod tests {
                         (
                             None,
                             Err(TokenError::NotFound {
-                                identity: id,
+                                who: got_who,
                                 tried,
                             }),
                         ) => {
-                            assert_eq!(id, identity, "{what}");
-                            assert_eq!(tried.contains(&"gh auth token".to_string()), gh_allowed);
+                            assert_eq!(&got_who, who, "{what}");
+                            assert_eq!(
+                                tried.contains(&"gh auth token".to_string()),
+                                gh_allowed,
+                                "{what}"
+                            );
                         }
                         (expected, got) => panic!("{what}: expected {expected:?}, got {got:?}"),
                     }
@@ -439,7 +550,7 @@ mod tests {
     #[test]
     fn no_source_fails_with_the_auth_set_hint() {
         let err = lookup(
-            &request("reviewer", ForgeKind::Gitea, false),
+            &request(identity("reviewer"), ForgeKind::Gitea, false),
             &Fake::default(),
         )
         .unwrap_err();
@@ -447,6 +558,16 @@ mod tests {
             err.to_string(),
             "no token for identity `reviewer` (looked in env DEVLORE_TOKEN_REVIEWER, \
              keychain devlore-fynix-reviewer); run `devlore auth set reviewer`"
+        );
+        let err = lookup(
+            &request(Principal::Human, ForgeKind::Github, false),
+            &Fake::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no token for the human (looked in env DEVLORE_TOKEN_HUMAN, \
+             keychain devlore-fynix-human, gh auth token); run `devlore auth set human`"
         );
     }
 
@@ -457,10 +578,28 @@ mod tests {
             gh: Some("t-gh".into()),
             ..Fake::default()
         };
-        assert!(lookup(&request("agent", ForgeKind::Github, false), &fake).is_err());
-        assert!(lookup(&request("human", ForgeKind::Gitea, false), &fake).is_err());
-        let found = lookup(&request("human", ForgeKind::Github, false), &fake).unwrap();
+        // Identities never get it, on either forge, whatever their name.
+        for name in ["agent", "reviewer", "human"] {
+            for forge in [ForgeKind::Gitea, ForgeKind::Github] {
+                assert!(
+                    lookup(&request(identity(name), forge, false), &fake).is_err(),
+                    "{name} on {forge:?}"
+                );
+            }
+        }
+        // The human only on GitHub.
+        assert!(lookup(&request(Principal::Human, ForgeKind::Gitea, false), &fake).is_err());
+        let found = lookup(&request(Principal::Human, ForgeKind::Github, false), &fake).unwrap();
         assert_eq!(found.source, TokenSource::GhCli);
+    }
+
+    // [#9-AC12]
+    #[test]
+    fn gh_is_asked_for_github_com_only() {
+        assert_eq!(
+            GH_AUTH_TOKEN_ARGS,
+            ["auth", "token", "--hostname", "github.com"]
+        );
     }
 
     // [#9-AC12]
@@ -471,7 +610,7 @@ mod tests {
             .insert("MY_REVIEWER_TOKEN".into(), "t-custom".into());
         fake.keychain
             .insert("custom-entry/reviewer".into(), "t-key".into());
-        let mut req = request("reviewer", ForgeKind::Gitea, false);
+        let mut req = request(identity("reviewer"), ForgeKind::Gitea, false);
         req.auth.env = Some("MY_REVIEWER_TOKEN".into());
         req.auth.keychain = Some("custom-entry".into());
         let found = lookup(&req, &fake).unwrap();
@@ -497,7 +636,7 @@ mod tests {
         fake.env.insert("DEVLORE_TOKEN_AGENT".into(), "  \n".into());
         fake.keychain
             .insert("devlore-fynix-agent/agent".into(), "t-key".into());
-        let found = lookup(&request("agent", ForgeKind::Gitea, false), &fake).unwrap();
+        let found = lookup(&request(identity("agent"), ForgeKind::Gitea, false), &fake).unwrap();
         assert_eq!(found.token.expose(), "t-key");
     }
 
@@ -505,7 +644,11 @@ mod tests {
     #[test]
     fn an_unreadable_configured_file_is_noted_and_the_lookup_goes_on() {
         // Nothing after the file: not found, naming the file and why.
-        let err = lookup(&request("agent", ForgeKind::Gitea, true), &Fake::default()).unwrap_err();
+        let err = lookup(
+            &request(identity("agent"), ForgeKind::Gitea, true),
+            &Fake::default(),
+        )
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "no token for identity `agent` (looked in env DEVLORE_TOKEN_AGENT, \
@@ -522,7 +665,7 @@ mod tests {
             "/home/u/.devlore/token".into(),
             Err("Permission denied (os error 13)".into()),
         );
-        let found = lookup(&request("human", ForgeKind::Github, true), &fake).unwrap();
+        let found = lookup(&request(Principal::Human, ForgeKind::Github, true), &fake).unwrap();
         assert_eq!(found.source, TokenSource::GhCli);
         assert_eq!(found.token.expose(), "t-gh");
     }
@@ -533,19 +676,24 @@ mod tests {
         let mut fake = Fake::default();
         fake.env
             .insert("DEVLORE_TOKEN_AGENT".into(), "s3cr3t-value".into());
-        let found = lookup(&request("agent", ForgeKind::Gitea, false), &fake).unwrap();
+        let found = lookup(&request(identity("agent"), ForgeKind::Gitea, false), &fake).unwrap();
         assert!(!format!("{found:?}").contains("s3cr3t"));
     }
 
-    #[test]
-    fn request_from_config_reads_forge_and_auth() {
+    fn config(kind: ForgeKind) -> Config {
         let mut config = Config::default();
         config.forge = Some(devlore_core::config::model::Forge {
-            kind: Some(ForgeKind::Gitea),
+            kind: Some(kind),
             url: Some("http://fynix-dev:3000".into()),
             repo: Some("Fynix/content-planner".into()),
             default_branch: None,
         });
+        config
+    }
+
+    #[test]
+    fn request_from_config_reads_forge_and_auth() {
+        let mut config = config(ForgeKind::Gitea);
         let mut auth = BTreeMap::new();
         auth.insert(
             "gitea/reviewer".to_string(),
@@ -564,6 +712,7 @@ mod tests {
         config.auth = Some(auth);
         let reviewer = TokenRequest::from_config(&config, "reviewer").unwrap();
         assert_eq!(reviewer.keychain_entry(), "devlore-fynix-reviewer");
+        assert_eq!(reviewer.who, identity("reviewer"));
         let agent = TokenRequest::from_config(&config, "agent").unwrap();
         assert_eq!(agent.auth.file.as_deref(), Some("~/agent.token"));
         assert_eq!(agent.keychain_entry(), "devlore-fynix-agent");
@@ -571,8 +720,44 @@ mod tests {
     }
 
     #[test]
+    fn the_human_request_comes_from_the_human_key_not_from_identities() {
+        // No `human` key: no request, even with an `auth.human` entry.
+        let mut config = config(ForgeKind::Github);
+        let mut auth = BTreeMap::new();
+        auth.insert(
+            "human".to_string(),
+            AuthSource {
+                keychain: Some("not-the-human".into()),
+                ..AuthSource::default()
+            },
+        );
+        config.auth = Some(auth);
+        assert_eq!(TokenRequest::human_from_config(&config).unwrap(), None);
+
+        config.human = Some(devlore_core::config::model::Human {
+            user: Some("david".into()),
+            env: Some("MY_GH_TOKEN".into()),
+            keychain: None,
+            file: Some("~/.david.token".into()),
+        });
+        let human = TokenRequest::human_from_config(&config).unwrap().unwrap();
+        assert_eq!(human.who, Principal::Human);
+        assert_eq!(human.env_var(), "DEVLORE_TOKEN_HUMAN");
+        assert_eq!(human.auth.env.as_deref(), Some("MY_GH_TOKEN"));
+        assert_eq!(human.auth.file.as_deref(), Some("~/.david.token"));
+        assert_eq!(human.keychain_entry(), "devlore-fynix-human");
+        assert_eq!(human.keychain_account(), "human");
+        assert!(human.may_use_gh());
+
+        // An identity can't take the human's name (and so its sources).
+        let err = TokenRequest::from_config(&config, "human").unwrap_err();
+        assert!(err.contains("reserved for the human"), "{err}");
+    }
+
+    #[test]
     fn env_var_names() {
         assert_eq!(env_var("reviewer"), "DEVLORE_TOKEN_REVIEWER");
         assert_eq!(env_var("spec-reviewer"), "DEVLORE_TOKEN_SPEC_REVIEWER");
+        assert_eq!(env_var(HUMAN), "DEVLORE_TOKEN_HUMAN");
     }
 }

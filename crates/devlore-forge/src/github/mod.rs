@@ -205,7 +205,8 @@ impl GitHubForge {
     }
 
     /// Every page of a list: `path` gets `per_page=100`, then each
-    /// `Link: rel="next"` is followed.
+    /// `Link: rel="next"` is followed, unless it leads off the API's origin
+    /// ([`HttpClient::next_page_url`]).
     fn get_pages(&self, path: &str) -> Result<Vec<Response>> {
         let sep = if path.contains('?') { '&' } else { '?' };
         let mut url = format!("{path}{sep}per_page={PER_PAGE}");
@@ -215,7 +216,7 @@ impl GitHubForge {
             let next = response.next_link();
             pages.push(response);
             match next {
-                Some(next) => url = next,
+                Some(next) => url = self.http.next_page_url(&next)?,
                 None => return Ok(pages),
             }
         }

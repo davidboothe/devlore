@@ -1,12 +1,15 @@
-//! `devlore auth set <identity>` and `devlore auth check` (issue #9).
+//! `devlore auth set <identity>|human` and `devlore auth check` (issue #9).
 //!
 //! - `auth set` reads a token (hidden on a terminal, a line of stdin
 //!   otherwise), checks it with `whoami`, and only then stores it in the OS
 //!   keychain under the identity's entry (`auth.<id>.keychain`, or
-//!   `devlore-<owner>-<identity>`).
+//!   `devlore-<owner>-<identity>`). `auth set human` does the same for the
+//!   human (the personal `human` key: `human.keychain`, or
+//!   `devlore-<owner>-human`).
 //! - `auth check` looks up every configured identity's token
 //!   ([`devlore_forge::auth::lookup`]), calls `whoami` with it and prints one
-//!   row per identity. It exits 1 when any identity fails.
+//!   row per identity, then a `human` row when the `human` key is set. It
+//!   exits 1 when any row fails.
 //!
 //! `--verbose` logs each request to stderr through the HTTP client's logger,
 //! which shows `Authorization` as `***` and scrubs the token from anything
@@ -23,7 +26,9 @@ use std::sync::Arc;
 
 use devlore_core::config::Config;
 use devlore_forge::ForgeError;
-use devlore_forge::auth::{self, SystemTokenSources, TokenError, TokenRequest, TokenSources};
+use devlore_forge::auth::{
+    self, HUMAN, Principal, SystemTokenSources, TokenError, TokenRequest, TokenSources,
+};
 use devlore_forge::connect::{self, ForgeTarget};
 use devlore_forge::http::{Logger, Token};
 
@@ -147,22 +152,51 @@ fn load(flags: Vec<String>) -> Result<(Config, ForgeTarget), Failure> {
     Ok((config, target))
 }
 
-/// The configured login for `identity` (`identities.<identity>.user`).
-fn configured_user<'a>(config: &'a Config, identity: &str) -> Option<&'a str> {
-    config
-        .identities
-        .as_ref()?
-        .get(identity)?
-        .user
-        .as_deref()
-        .filter(|u| !u.is_empty())
+/// The configured login for `who` (`identities.<identity>.user` or
+/// `human.user`), with the key it's set under.
+fn configured_user<'a>(config: &'a Config, who: &Principal) -> Option<(&'a str, String)> {
+    let (user, key) = match who {
+        Principal::Identity(identity) => (
+            config.identities.as_ref()?.get(identity)?.user.as_deref(),
+            format!("identities.{identity}.user"),
+        ),
+        Principal::Human => (
+            config.human.as_ref()?.user.as_deref(),
+            format!("{HUMAN}.user"),
+        ),
+    };
+    Some((user.filter(|u| !u.is_empty())?, key))
 }
 
-/// `None` when `login` is the account `identity` should be, else why not.
-fn wrong_account(config: &Config, identity: &str, login: &str) -> Option<String> {
-    let want = configured_user(config, identity)?;
-    (want != login)
-        .then(|| format!("signed in as `{login}`, but identities.{identity}.user is `{want}`"))
+/// `None` when `login` is the account `who` should be, else why not.
+fn wrong_account(config: &Config, who: &Principal, login: &str) -> Option<String> {
+    let (want, key) = configured_user(config, who)?;
+    (want != login).then(|| format!("signed in as `{login}`, but {key} is `{want}`"))
+}
+
+/// The token request for `name`: `human` is the human (the `human` key),
+/// anything else an identity under `identities.*`.
+fn request_for(config: &Config, name: &str) -> Result<TokenRequest, Failure> {
+    if name == HUMAN {
+        return TokenRequest::human_from_config(config)
+            .map_err(Failure::Message)?
+            .ok_or_else(|| {
+                Failure::Message(format!(
+                    "no `{HUMAN}` in the config: set `{HUMAN}.user` to your forge login \
+                     in your user config (~/.config/devlore/config.yaml)"
+                ))
+            });
+    }
+    let known = config
+        .identities
+        .as_ref()
+        .is_some_and(|ids| ids.contains_key(name));
+    if !known {
+        return Err(Failure::Message(format!(
+            "no identity `{name}` in the config (identities.{name})"
+        )));
+    }
+    TokenRequest::from_config(config, name).map_err(Failure::Message)
 }
 
 /// How a failed `whoami` reads in the STATUS column. A rejected token is
@@ -207,24 +241,17 @@ fn print_partial(text: &str) {
     let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
 }
 
-/// `devlore auth set <identity>`.
-pub fn set(flags: Vec<String>, identity: &str, verbose: bool) -> Result<(), Failure> {
+/// `devlore auth set <identity>`, or `devlore auth set human`.
+pub fn set(flags: Vec<String>, name: &str, verbose: bool) -> Result<(), Failure> {
     let (config, target) = load(flags)?;
-    let known = config
-        .identities
-        .as_ref()
-        .is_some_and(|ids| ids.contains_key(identity));
-    if !known {
-        return Err(Failure::Message(format!(
-            "no identity `{identity}` in the config (identities.{identity})"
-        )));
-    }
-    let request = TokenRequest::from_config(&config, identity).map_err(Failure::Message)?;
+    let request = request_for(&config, name)?;
     let entry = request.keychain_entry();
+    let account = request.keychain_account();
     let keychain = Keychain::from_env();
 
     let token = read_token(&format!(
-        "Token for identity `{identity}` on {} {} (input hidden):",
+        "Token for {} on {} {} (input hidden):",
+        request.who,
         target.kind.as_str(),
         target.url
     ))?;
@@ -242,11 +269,11 @@ pub fn set(flags: Vec<String>, identity: &str, verbose: bool) -> Result<(), Fail
         }
     };
     println!("authenticated as `{}`.", user.login);
-    if let Some(problem) = wrong_account(&config, identity, &user.login) {
+    if let Some(problem) = wrong_account(&config, &request.who, &user.login) {
         return Err(Failure::Message(format!("{problem}; nothing was stored")));
     }
 
-    keychain.set(&entry, identity, &token).map_err(|e| {
+    keychain.set(&entry, account, &token).map_err(|e| {
         Failure::Message(format!("could not store the token in the {keychain}: {e}"))
     })?;
     println!("Stored in the {keychain} as `{entry}`.");
@@ -263,25 +290,35 @@ struct Row {
 }
 
 /// `devlore auth check`. The table goes to stdout; `Ok(false)` when any
-/// identity failed.
+/// row failed.
 pub fn check(flags: Vec<String>, verbose: bool) -> Result<bool, Failure> {
     let (config, _target) = load(flags)?;
-    let identities: Vec<String> = config
+    let mut requests: Vec<TokenRequest> = config
         .identities
         .as_ref()
-        .map(|ids| ids.keys().cloned().collect())
+        .map(|ids| {
+            ids.keys()
+                .map(|identity| TokenRequest::from_config(&config, identity))
+                .collect::<Result<_, _>>()
+        })
+        .transpose()
+        .map_err(Failure::Message)?
         .unwrap_or_default();
-    if identities.is_empty() {
+    if requests.is_empty() {
         return Err(Failure::Message(
             "no identities in the config (identities.*)".into(),
         ));
     }
+    // The human, after the identities.
+    if let Some(human) = TokenRequest::human_from_config(&config).map_err(Failure::Message)? {
+        requests.push(human);
+    }
     let sources = Sources {
         keychain: Keychain::from_env(),
     };
-    let rows: Vec<Row> = identities
+    let rows: Vec<Row> = requests
         .iter()
-        .map(|identity| check_one(&config, identity, &sources, verbose))
+        .map(|request| check_one(&config, request, &sources, verbose))
         .collect::<Result<_, _>>()?;
     let ok = rows.iter().all(|r| r.ok);
     crate::write_stdout(table(&rows).as_bytes()).map_err(Failure::Message)?;
@@ -290,11 +327,11 @@ pub fn check(flags: Vec<String>, verbose: bool) -> Result<bool, Failure> {
 
 fn check_one(
     config: &Config,
-    identity: &str,
+    request: &TokenRequest,
     sources: &Sources,
     verbose: bool,
 ) -> Result<Row, Failure> {
-    let request = TokenRequest::from_config(config, identity).map_err(Failure::Message)?;
+    let identity = request.who.name();
     let failed = |source: String, status: String| Row {
         identity: identity.to_string(),
         account: "-".into(),
@@ -302,7 +339,7 @@ fn check_one(
         status,
         ok: false,
     };
-    let found = match auth::lookup(&request, sources) {
+    let found = match auth::lookup(request, sources) {
         Ok(found) => found,
         Err(TokenError::NotFound { .. }) => {
             return Ok(failed(
@@ -316,7 +353,7 @@ fn check_one(
     Ok(match forge.whoami() {
         Err(err) => failed(source, status_of(&err)),
         Ok(user) => {
-            let problem = wrong_account(config, identity, &user.login);
+            let problem = wrong_account(config, &request.who, &user.login);
             Row {
                 identity: identity.to_string(),
                 account: user.login,

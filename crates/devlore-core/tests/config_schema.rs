@@ -202,6 +202,7 @@ fn schema_marks_scopes_and_allows_null() {
         serde_json::json!({ "const": 1 })
     );
     assert_eq!(props["roles"]["x-devlore-scope"], "personal");
+    assert_eq!(props["human"]["x-devlore-scope"], "personal");
     let role = &props["roles"]["additionalProperties"]["properties"];
     assert_eq!(role["extension"]["x-devlore-scope"], "shared");
     assert_eq!(role["agent"]["x-devlore-scope"], "personal");

@@ -10,9 +10,10 @@
 //! ```text
 //! // [#<issue>-AC<n>] tag goes here
 //! #[test]
+//! #[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
 //! fn gitea_ac1_issue_round_trip() {
-//!     let Some(fx) = GiteaFixture::live() else { return }; // skips unless DEVLORE_LIVE_GITEA=1
-//!     contract::ac1_issue_round_trip(&fx);
+//!     contract::require_live("DEVLORE_LIVE_GITEA"); // panics unless DEVLORE_LIVE_GITEA=1
+//!     contract::ac1_issue_round_trip(&GiteaFixture::live());
 //! }
 //! ```
 //!
@@ -109,15 +110,18 @@ pub trait ContractFixture {
     }
 }
 
-/// Whether the live suite named by `var` (`DEVLORE_LIVE_GITEA`,
-/// `DEVLORE_LIVE_GITHUB`) should run: the variable is `1`. Otherwise prints
-/// why the test is skipped, and the test returns early.
-pub fn live_enabled(var: &str) -> bool {
+/// Checks that the live suite named by `var` (`DEVLORE_LIVE_GITEA`,
+/// `DEVLORE_LIVE_GITHUB`) was asked for: the variable is `1`. Live tests are
+/// `#[ignore]`d, so a plain `cargo test` never reaches this; one run with
+/// `--ignored` but without the variable panics here, before any request,
+/// instead of passing without testing anything.
+pub fn require_live(var: &str) {
     let on = std::env::var(var).is_ok_and(|v| v == "1");
-    if !on {
-        eprintln!("skipping live contract test: set {var}=1 to run it");
-    }
-    on
+    assert!(
+        on,
+        "live contract test run without {var}=1: set {var}=1 (and the suite's \
+         token variables) to run it against a live forge; nothing was sent"
+    );
 }
 
 fn ok<T>(what: &str, result: Result<T>) -> T {

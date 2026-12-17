@@ -69,10 +69,10 @@ struct AuthArgs {
 enum AuthCommand {
     /// Check a token with the forge and store it in the OS keychain
     Set {
-        /// The identity, e.g. `reviewer`
+        /// The identity, e.g. `reviewer`, or `human` for your own token (the `human` key)
         identity: String,
     },
-    /// Check every configured identity's token with the forge
+    /// Check every configured identity's token, and the human's, with the forge
     Check,
 }
 

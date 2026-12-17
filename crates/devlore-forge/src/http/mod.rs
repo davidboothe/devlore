@@ -486,6 +486,25 @@ impl HttpClient {
         }
     }
 
+    /// The URL of the next page, from a `Link: rel="next"` value, resolved
+    /// as [`HttpClient::url`] does. A next page on another origin (scheme,
+    /// host and port) than the base URL is refused: following it would send
+    /// this client's token to a host it wasn't meant for.
+    pub fn next_page_url(&self, next: &str) -> Result<String> {
+        let url = self.url(next);
+        let base = origin(&self.base_url);
+        let target = origin(&url);
+        if base.is_some() && base == target {
+            Ok(url)
+        } else {
+            Err(ForgeError::decode(format!(
+                "refusing to follow a next-page link to {}, which is not the API's origin {}",
+                target.as_deref().unwrap_or("an unparsable URL"),
+                base.as_deref().unwrap_or("(unparsable base URL)")
+            )))
+        }
+    }
+
     /// A request for `path` (see [`HttpClient::url`]).
     pub fn request(&self, method: Method, path: &str) -> Request {
         Request::new(method, self.url(path))
@@ -593,7 +612,7 @@ impl HttpClient {
             let mut page: Vec<T> = self.json(&response)?;
             items.append(&mut page);
             match response.next_link() {
-                Some(next) => url = self.url(&next),
+                Some(next) => url = self.next_page_url(&next)?,
                 None => return Ok(items),
             }
         }
@@ -625,7 +644,9 @@ impl HttpClient {
         if let Some(retry_after) = rate_limit(&response) {
             return Err(ForgeError::RateLimited { retry_after });
         }
-        let message = self.scrub(&error_message(&response));
+        // Scrub before shortening, so a token cut in half by the shortening
+        // can't survive in part.
+        let message = truncate(&self.scrub(&error_message(&response)));
         Err(match status {
             401 => ForgeError::Unauthorized { message },
             403 => ForgeError::Forbidden { message },
@@ -667,15 +688,24 @@ fn rate_limit(response: &Response) -> Option<Option<Duration>> {
     Some(until_reset)
 }
 
-/// The `message` field of a JSON error body, or the body's text, shortened.
+/// `scheme://host:port` of `url` (with the scheme's default port filled
+/// in), or `None` when it doesn't parse or has no host.
+fn origin(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let origin = parsed.origin();
+    origin.is_tuple().then(|| origin.ascii_serialization())
+}
+
+/// The `message` field of a JSON error body, or the body's text, whole:
+/// the caller scrubs it, then shortens it.
 fn error_message(response: &Response) -> String {
     if let Ok(serde_json::Value::Object(map)) =
         serde_json::from_slice::<serde_json::Value>(&response.body)
         && let Some(serde_json::Value::String(message)) = map.get("message")
     {
-        return truncate(message);
+        return message.clone();
     }
-    truncate(response.text().trim())
+    response.text().trim().to_string()
 }
 
 fn truncate(text: &str) -> String {

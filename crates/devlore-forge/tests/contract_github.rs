@@ -2,8 +2,10 @@
 //! `devlore_forge::contract` functions the fake passes, run against a
 //! scratch repository through [`GitHubForge`].
 //!
-//! Every test returns at once unless `DEVLORE_LIVE_GITHUB=1`, so a plain
-//! `cargo test` skips them.
+//! Every test is `#[ignore]`d, so a plain `cargo test` lists them as
+//! ignored and sends nothing. Run them with `--ignored` and
+//! `DEVLORE_LIVE_GITHUB=1`; `--ignored` without the variable fails each
+//! test at once, before any request, rather than passing untested.
 //!
 //! # Setup
 //!
@@ -28,7 +30,7 @@
 //! DEVLORE_LIVE_GITHUB_REPO=owner/devlore-scratch \
 //! DEVLORE_LIVE_GITHUB_AGENT_TOKEN=github_pat_… \
 //! DEVLORE_LIVE_GITHUB_REVIEWER_TOKEN=github_pat_… \
-//! cargo test -p devlore-forge --test contract_github -- --test-threads=1
+//! cargo test -p devlore-forge --test contract_github -- --ignored --test-threads=1
 //! ```
 //!
 //! One thread is kinder to GitHub's secondary rate limits (content
@@ -285,28 +287,25 @@ fn fx() -> GitHubFixture {
 
 // [#9-AC16] [#9-AC1]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
 fn github_ac1_issue_round_trip() {
-    if !contract::live_enabled("DEVLORE_LIVE_GITHUB") {
-        return;
-    }
+    contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::ac1_issue_round_trip(&fx());
 }
 
 // [#9-AC16] [#9-AC2]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
 fn github_ac2_comments_with_authors_and_edits() {
-    if !contract::live_enabled("DEVLORE_LIVE_GITHUB") {
-        return;
-    }
+    contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::ac2_comments_with_authors_and_edits(&fx());
 }
 
 // [#9-AC16] [#9-AC3]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
 fn github_ac3_comment_create_is_idempotent() {
-    if !contract::live_enabled("DEVLORE_LIVE_GITHUB") {
-        return;
-    }
+    contract::require_live("DEVLORE_LIVE_GITHUB");
     let fx = fx();
     contract::ac3_comment_create_is_idempotent(&fx);
     assert_eq!(fx.faults.armed(), 0, "every armed fault was hit");
@@ -314,37 +313,33 @@ fn github_ac3_comment_create_is_idempotent() {
 
 // [#9-AC16] [#9-AC4]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
 fn github_ac4_labels() {
-    if !contract::live_enabled("DEVLORE_LIVE_GITHUB") {
-        return;
-    }
+    contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::ac4_labels(&fx());
 }
 
 // [#9-AC16] [#9-AC5]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
 fn github_ac5_comments_paginate() {
-    if !contract::live_enabled("DEVLORE_LIVE_GITHUB") {
-        return;
-    }
+    contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::ac5_comments_paginate(&fx());
 }
 
 // [#9-AC16] [#9-AC6]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
 fn github_ac6_blockers() {
-    if !contract::live_enabled("DEVLORE_LIVE_GITHUB") {
-        return;
-    }
+    contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::ac6_blockers(&fx());
 }
 
 // [#9-AC16] [#9-AC7]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
 fn github_ac7_children() {
-    if !contract::live_enabled("DEVLORE_LIVE_GITHUB") {
-        return;
-    }
+    contract::require_live("DEVLORE_LIVE_GITHUB");
     let fx = fx();
     assert!(fx.agent().capabilities().native_sub_issues);
     contract::ac7_children(&fx);
@@ -352,28 +347,25 @@ fn github_ac7_children() {
 
 // [#9-AC16] [#9-AC8]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
 fn github_ac8_pr_create_and_get() {
-    if !contract::live_enabled("DEVLORE_LIVE_GITHUB") {
-        return;
-    }
+    contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::ac8_pr_create_and_get(&fx());
 }
 
 // [#9-AC16] [#9-AC9]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
 fn github_ac9_merge_checks_the_head() {
-    if !contract::live_enabled("DEVLORE_LIVE_GITHUB") {
-        return;
-    }
+    contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::ac9_merge_checks_the_head(&fx());
 }
 
 // [#9-AC16] [#9-AC10]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
 fn github_ac10_review_with_inline_comments() {
-    if !contract::live_enabled("DEVLORE_LIVE_GITHUB") {
-        return;
-    }
+    contract::require_live("DEVLORE_LIVE_GITHUB");
     let fx = fx();
     assert!(!fx.reviewer().capabilities().native_review_state);
     contract::ac10_review_with_inline_comments(&fx);
@@ -381,9 +373,8 @@ fn github_ac10_review_with_inline_comments() {
 
 // [#9-AC16] [#9-AC11]
 #[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
 fn github_ac11_statuses() {
-    if !contract::live_enabled("DEVLORE_LIVE_GITHUB") {
-        return;
-    }
+    contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::ac11_statuses(&fx());
 }

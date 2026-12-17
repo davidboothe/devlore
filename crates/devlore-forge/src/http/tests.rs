@@ -179,6 +179,55 @@ fn secondary_limit_without_retry_after_is_recognized_only_when_configured() {
 }
 
 #[test]
+fn secondary_limit_with_a_spent_primary_limit_waits_until_the_later_reset() {
+    let reset = || {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        (now + 120).to_string()
+    };
+    let limited = || {
+        Reply::json(
+            403,
+            json!({"message": "You have exceeded a secondary rate limit."}),
+        )
+        .with_header("x-ratelimit-remaining", "0")
+        .with_header("x-ratelimit-reset", &reset())
+    };
+    // Within max_wait: waited out until the reset, not the 60s fallback.
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(Method::Get, "/api/v1/x", limited()).expect(
+        Method::Get,
+        "/api/v1/x",
+        Reply::json(200, json!([])),
+    );
+    let (mut policy, sleeps) = RetryPolicy::recording();
+    policy.max_wait = Duration::from_secs(300);
+    let client = HttpClient::new(script.clone(), "https://api.example.test/api/v1/")
+        .with_policy(policy)
+        .with_secondary_rate_limit(Duration::from_secs(60));
+    let _: serde_json::Value = client.get_json("/x").unwrap();
+    let waited = secs(&sleeps);
+    assert_eq!(waited.len(), 1);
+    assert!((115..=120).contains(&waited[0]), "{waited:?}");
+    script.assert_done();
+
+    // Beyond max_wait (60s): given up, with the reset wait reported.
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(Method::Get, "/api/v1/x", limited());
+    let (client, sleeps) = make_client(&script);
+    let client = client.with_secondary_rate_limit(Duration::from_secs(60));
+    match client.get_json::<serde_json::Value>("/x").unwrap_err() {
+        ForgeError::RateLimited {
+            retry_after: Some(wait),
+        } => assert!(wait > Duration::from_secs(60), "{wait:?}"),
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+    assert!(sleeps.lock().unwrap().is_empty());
+}
+
+#[test]
 fn primary_limit_waits_until_reset_or_gives_up_when_too_long() {
     let script = Arc::new(ScriptedTransport::new());
     script.expect(

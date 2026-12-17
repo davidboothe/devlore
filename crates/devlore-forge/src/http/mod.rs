@@ -534,7 +534,9 @@ impl HttpClient {
     ///   method, unless the wait exceeds `max_wait`.
     /// - With [`HttpClient::with_secondary_rate_limit`], a 403 or 429 that
     ///   says "secondary rate limit" without `Retry-After`: wait the
-    ///   configured time and retry, the same way.
+    ///   configured time, or until `x-ratelimit-reset` when
+    ///   `x-ratelimit-remaining` is 0 and the reset is later, and retry,
+    ///   the same way.
     ///
     /// Every retry, whatever its cause, counts against the one
     /// `max_retries` budget.
@@ -695,8 +697,11 @@ impl HttpClient {
 
 /// `Some(wait)` when the response is a rate limit: 429, or a 403 carrying
 /// `Retry-After` or `x-ratelimit-remaining: 0`, or (when `secondary_wait`
-/// is set) a 403 that is GitHub's secondary limit. The wait is `None` when
-/// the forge didn't say how long.
+/// is set) a 403 that is GitHub's secondary limit. The wait is
+/// `Retry-After` when given; for a secondary limit otherwise the longer of
+/// `secondary_wait` and the time to `x-ratelimit-reset` (when
+/// `x-ratelimit-remaining` is 0); else the time to the reset. It is `None`
+/// when the forge didn't say how long.
 fn rate_limit(response: &Response, secondary_wait: Option<Duration>) -> Option<Option<Duration>> {
     let retry_after = response
         .header("retry-after")
@@ -714,9 +719,6 @@ fn rate_limit(response: &Response, secondary_wait: Option<Duration>) -> Option<O
     if retry_after.is_some() {
         return Some(retry_after);
     }
-    if secondary.is_some() {
-        return Some(secondary);
-    }
     let until_reset = exhausted
         .then(|| response.header("x-ratelimit-reset"))
         .flatten()
@@ -728,6 +730,12 @@ fn rate_limit(response: &Response, secondary_wait: Option<Duration>) -> Option<O
                 .unwrap_or(0);
             Duration::from_secs(reset.saturating_sub(now))
         });
+    // A secondary limit without `Retry-After` waits its fallback, or until
+    // the primary reset when the primary limit is spent too and resets
+    // later.
+    if let Some(fallback) = secondary {
+        return Some(Some(until_reset.map_or(fallback, |r| r.max(fallback))));
+    }
     Some(until_reset)
 }
 

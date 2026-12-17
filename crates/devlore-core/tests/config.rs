@@ -1007,3 +1007,23 @@ fn removing_a_personal_only_role_works_from_local_set_and_env() {
     );
     assert_eq!(get(&r, "roles"), None);
 }
+
+#[test]
+fn every_personal_layer_that_removes_a_shared_value_is_reported() {
+    let inputs = Inputs {
+        project: file(
+            PROJECT,
+            "roles:\n  designer: { extension: roles/designer.md }\n",
+        ),
+        user: file(USER, "roles: ~\n"),
+        local: file(LOCAL, "roles: ~\n"),
+        ..Inputs::default()
+    };
+    let user = removal_error(USER, 1, "roles", 1, "roles.designer.extension", "roles: ~");
+    let local = removal_error(LOCAL, 1, "roles", 1, "roles.designer.extension", "roles: ~")
+        .replace("in the user layer", "in the local layer");
+    assert_eq!(
+        err(&inputs, &Presets::default()),
+        format!("{user}\n\n{local}")
+    );
+}

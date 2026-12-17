@@ -230,8 +230,13 @@ pub fn resolve(inputs: &Inputs, presets: &dyn PresetLoader) -> Result<Resolved, 
         .chain(user)
         .chain(local);
     for node in file_layers {
+        let before = errors.len();
         validate::check_removals(&node, &merged, &shape, &mut errors);
-        merge_layer(&mut merged, without_name(node));
+        // A layer that broke the rules isn't merged, so the layers above it
+        // are checked against the shared values it tried to remove.
+        if errors.len() == before {
+            merge_layer(&mut merged, without_name(node));
+        }
     }
 
     let shape_ref = &shape;

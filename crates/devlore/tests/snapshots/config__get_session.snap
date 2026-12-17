@@ -1,0 +1,16 @@
+---
+source: crates/devlore/tests/config.rs
+expression: session
+---
+$ devlore config get merge.method
+squash
+$ echo $?
+0
+$ devlore config get spec.ac.levels
+["unit","route","story","qa"]
+$ echo $?
+0
+$ devlore config get nope.nothing
+error: no key `nope.nothing` in the resolved config
+$ echo $?
+1

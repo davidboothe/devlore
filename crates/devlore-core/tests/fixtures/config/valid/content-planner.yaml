@@ -1,0 +1,18 @@
+version: 1
+extends: base
+project: { name: Content Campaign Studio }
+
+forge:
+  kind: gitea
+  url: http://fynix-dev:3000
+  repo: Fynix/content-planner
+
+identities:
+  agent:    { user: agent }
+  reviewer: { user: reviewer }
+
+docs:
+  always_read: [wiki:Scope]
+  read_when_relevant: [wiki:Architecture, wiki:Data-Layer, wiki:Roadmap]
+
+docker: { compose_prefix: cp- }

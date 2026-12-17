@@ -1,0 +1,9 @@
+# A house preset a team copies between its repos (ADR 0021).
+name: studio
+extends: base
+commands:
+  install: pnpm i
+  verify: pnpm test
+spec:
+  ac:
+    levels: [unit, integration, e2e]

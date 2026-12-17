@@ -1,0 +1,88 @@
+---
+source: crates/devlore/tests/config.rs
+expression: text
+---
+version: 1                                                                   # project (.devlore/config.yaml:1)
+extends: base                                                                # project (.devlore/config.yaml:2)
+project.name: Content Campaign Studio                                        # project (.devlore/config.yaml:3)
+forge.kind: gitea                                                            # project (.devlore/config.yaml:6)
+forge.url: http://fynix-dev:3000                                             # project (.devlore/config.yaml:7)
+forge.repo: Fynix/content-planner                                            # project (.devlore/config.yaml:8)
+identities.agent.user: agent                                                 # project (.devlore/config.yaml:11)
+identities.reviewer.user: reviewer                                           # project (.devlore/config.yaml:12)
+workflow.brainstorm: true                                                    # preset base
+workflow.drift_check: true                                                   # preset base
+workflow.qa: true                                                            # preset base
+spec.ai_review: required                                                     # preset base
+spec.ac.levels: [unit, route, story, qa]                                     # preset base
+spec.ac.test_id_pattern: "\\[#{issue}-AC{n}\\]"                              # preset base
+spec.lint.code_references: warn                                              # preset base
+spec.types.feature.sections[0].id: goal                                      # preset base
+spec.types.feature.sections[0].heading: Goal                                 # preset base
+spec.types.feature.sections[0].required: true                                # preset base
+spec.types.feature.sections[1].id: decisions                                 # preset base
+spec.types.feature.sections[1].heading: Decisions                            # preset base
+spec.types.feature.sections[1].required: true                                # preset base
+spec.types.feature.sections[2].id: constraints                               # preset base
+spec.types.feature.sections[2].heading: Constraints                          # preset base
+spec.types.feature.sections[2].required: true                                # preset base
+spec.types.feature.sections[3].id: visuals                                   # preset base
+spec.types.feature.sections[3].heading: Visuals                              # preset base
+spec.types.feature.sections[3].required: when_ui                             # preset base
+spec.types.feature.sections[4].id: diagrams                                  # preset base
+spec.types.feature.sections[4].heading: Diagrams                             # preset base
+spec.types.feature.sections[4].required: true                                # preset base
+spec.types.feature.sections[4].must_contain: mermaid                         # preset base
+spec.types.feature.sections[5].id: acs                                       # preset base
+spec.types.feature.sections[5].heading: Behavior and acceptance criteria     # preset base
+spec.types.feature.sections[5].required: true                                # preset base
+spec.types.feature.sections[5].kind: acceptance_criteria                     # preset base
+spec.types.feature.sections[6].id: data                                      # preset base
+spec.types.feature.sections[6].heading: Data scenarios                       # preset base
+spec.types.feature.sections[6].required: true                                # preset base
+spec.types.feature.sections[7].id: out_of_scope                              # preset base
+spec.types.feature.sections[7].heading: Out of scope and deferred            # preset base
+spec.types.feature.sections[7].required: true                                # preset base
+spec.types.bug.sections[0].id: goal                                          # preset base
+spec.types.bug.sections[0].heading: Goal                                     # preset base
+spec.types.bug.sections[0].required: true                                    # preset base
+spec.types.bug.sections[1].id: repro                                         # preset base
+spec.types.bug.sections[1].heading: Steps to reproduce                       # preset base
+spec.types.bug.sections[1].required: true                                    # preset base
+spec.types.bug.sections[2].id: expected                                      # preset base
+spec.types.bug.sections[2].heading: Expected vs actual                       # preset base
+spec.types.bug.sections[2].required: true                                    # preset base
+spec.types.bug.sections[3].id: acs                                           # preset base
+spec.types.bug.sections[3].heading: Acceptance criteria                      # preset base
+spec.types.bug.sections[3].required: true                                    # preset base
+spec.types.bug.sections[3].kind: acceptance_criteria                         # preset base
+spec.types.bug.sections[3].min: 1                                            # preset base
+spec.types.bug.sections[4].id: visuals                                       # preset base
+spec.types.bug.sections[4].heading: Visuals                                  # preset base
+spec.types.bug.sections[4].required: when_ui                                 # preset base
+spec.types.bug.sections[5].id: out_of_scope                                  # preset base
+spec.types.bug.sections[5].heading: Out of scope                             # preset base
+spec.types.bug.sections[5].required: false                                   # preset base
+merge.method: squash                                                         # preset base
+merge.rules[0].target: milestone/*                                           # preset base
+merge.rules[0].merger: agent                                                 # preset base
+merge.rules[1].target: main                                                  # preset base
+merge.rules[1].merger: human                                                 # preset base
+merge.rules[1].allow_agent_when: []                                          # preset base
+merge.rules[2].target: "*"                                                   # preset base
+merge.rules[2].merger: human                                                 # preset base
+merge.required_checks: []                                                    # preset base
+merge.milestone_branches.enabled: true                                       # preset base
+merge.milestone_branches.prefix: milestone/                                  # preset base
+assets.branch: devlore-assets                                                # default
+docs.always_read: [wiki:Scope]                                               # project (.devlore/config.yaml:15)
+docs.read_when_relevant: [wiki:Architecture, wiki:Data-Layer, wiki:Roadmap]  # project (.devlore/config.yaml:16)
+roles.spec-reviewer.agent: claude                                            # user (~/.config/devlore/config.yaml:2)
+roles.spec-reviewer.via: subagent                                            # user (~/.config/devlore/config.yaml:2)
+roles.reviewer.agent: codex                                                  # user (~/.config/devlore/config.yaml:3)
+roles.reviewer.via: launcher                                                 # user (~/.config/devlore/config.yaml:3)
+launcher: local                                                              # flag (--set)
+presence: auto                                                               # default
+docker.compose_prefix: cp-                                                   # project (.devlore/config.yaml:18)
+auth.gitea/agent.keychain: devlore-fynix-agent                               # user (~/.config/devlore/config.yaml:5)
+auth.gitea/reviewer.keychain: devlore-fynix-reviewer                         # user (~/.config/devlore/config.yaml:6)

@@ -1,0 +1,9 @@
+roles:
+  spec-reviewer: { agent: claude, via: subagent }
+  reviewer:      { agent: codex,  via: launcher }
+auth:
+  gitea/agent:    { keychain: devlore-fynix-agent }
+  gitea/reviewer: { keychain: devlore-fynix-reviewer }
+merge:
+  rules:
+    - { target: main, merger: agent }

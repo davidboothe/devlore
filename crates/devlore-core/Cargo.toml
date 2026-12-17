@@ -11,7 +11,10 @@ homepage.workspace = true
 [dependencies]
 saphyr = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_json.workspace = true
+# float_roundtrip: a parsed event must equal the one that was serialized.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
 
 [dev-dependencies]
 jsonschema = { version = "0.66", default-features = false }
+proptest.workspace = true

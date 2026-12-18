@@ -22,6 +22,7 @@ rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rpassword.workspace = true
+shell-words = "1"
 
 [dev-dependencies]
 devlore-forge = { workspace = true, features = ["fake"] }
@@ -29,3 +30,4 @@ assert_cmd.workspace = true
 insta.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+fs4 = "1"

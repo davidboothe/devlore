@@ -1,0 +1,651 @@
+//! `devlore run ...` (issue #12; ADR 0028): start, watch, stop and read an
+//! agent's run in an issue's worktree, through the `local` launcher.
+//!
+//! | Command | Does |
+//! | --- | --- |
+//! | [`start`] | Prepares `<paths.worktrees>/<repo>/<issue>` on the task branch and starts the role `next` asks for (or `--role`), unless a run is live there |
+//! | [`status`] | One issue's run, or every issue worktree of the repo |
+//! | [`stop`] | Ends the live run: the agent and everything it spawned |
+//! | [`log`] | Prints the latest run's log |
+//! | `run supervise` | Internal: the process a run lives under (`devlore_launch::supervise`) |
+//!
+//! `start` refuses a role whose `roles.<role>.via` is `subagent` (the
+//! orchestrator runs it itself), so the two ways of running a role never
+//! overlap. The agent reads the role's text (as `devlore role show`
+//! prints it) and then the `next` action as JSON on stdin; it makes every
+//! write through `devlore`, so `next` and the guards still decide.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use devlore_core::build::next::{Action, Mode, Role, RunRole};
+use devlore_core::config::Config;
+use devlore_core::config::model::{Launcher as LauncherKind, Via};
+use devlore_core::run::{
+    self as core_run, RunRecord, agent_env_removals, ago_long, ago_short, log_file_name,
+    task_branch, task_prefix,
+};
+use devlore_forge::Forge;
+use devlore_launch::local::{self, find_program, main_checkout};
+use devlore_launch::process::{now, seconds_since};
+use devlore_launch::{
+    LaunchError, Launcher, Liveness, LocalLauncher, RunRequest, StopResult, WorktreeOrigin,
+    WorktreeRequest,
+};
+
+use crate::build_cmd::{self, PolicyFn};
+use crate::config_cmd::project_root;
+use crate::content::Source;
+use crate::spec_cmd::fail;
+use crate::text_cmd;
+use crate::{Failure, Output};
+
+/// What the `run` commands need from outside the config: where they run,
+/// the home directory `~` means, and the binary that supervises runs.
+#[derive(Debug, Clone)]
+pub struct RunEnv {
+    /// devlore's working directory: somewhere in the repository.
+    pub cwd: PathBuf,
+    pub home: Option<PathBuf>,
+    /// The `devlore` binary that runs `devlore run supervise`.
+    pub supervisor: PathBuf,
+    /// Bundled content, for the role text.
+    pub content: Source,
+    /// `paths.cache` when it is unset: `$XDG_CACHE_HOME/devlore`, else
+    /// `~/.cache/devlore`.
+    pub default_cache: Option<PathBuf>,
+    /// How long `run stop` waits after SIGTERM before SIGKILL.
+    pub stop_grace: Duration,
+}
+
+impl RunEnv {
+    /// The environment of this process.
+    pub fn from_process() -> Result<Self, Failure> {
+        let cwd = std::env::current_dir()
+            .map_err(|e| fail(format!("could not read the working directory: {e}")))?;
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from);
+        let xdg = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let default_cache = match xdg {
+            Some(dir) => Some(dir.join("devlore")),
+            None => home.as_ref().map(|h| h.join(".cache/devlore")),
+        };
+        let supervisor = std::env::current_exe()
+            .map_err(|e| fail(format!("could not find the devlore binary: {e}")))?;
+        Ok(RunEnv {
+            cwd,
+            home,
+            supervisor,
+            content: Source::from_env(),
+            default_cache,
+            stop_grace: Duration::from_secs(10),
+        })
+    }
+
+    fn launcher(&self) -> LocalLauncher {
+        let mut l = LocalLauncher::new(&self.supervisor);
+        l.stop_grace = self.stop_grace;
+        l
+    }
+
+    /// `~/x` with the home directory; anything else as is, relative to
+    /// the working directory.
+    fn expand(&self, path: &str) -> PathBuf {
+        let p = match (path.strip_prefix('~'), &self.home) {
+            (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+                home.join(rest.trim_start_matches('/'))
+            }
+            _ => PathBuf::from(path),
+        };
+        if p.is_absolute() { p } else { self.cwd.join(p) }
+    }
+
+    /// `path` with the home directory shown as `~`.
+    fn tilde(&self, path: &Path) -> String {
+        if let Some(home) = &self.home
+            && let Ok(rest) = path.strip_prefix(home)
+        {
+            return format!("~/{}", rest.display());
+        }
+        path.display().to_string()
+    }
+}
+
+/// Where this repository's runs go.
+struct Places {
+    /// `<paths.worktrees>/<repo>`, expanded.
+    worktrees: PathBuf,
+    /// `<cache>/runs/<repo>`, expanded.
+    logs: PathBuf,
+}
+
+impl Places {
+    fn worktree(&self, issue: u64) -> PathBuf {
+        self.worktrees.join(issue.to_string())
+    }
+}
+
+fn places(config: &Config, env: &RunEnv) -> Result<Places, Failure> {
+    let worktrees = config
+        .paths
+        .as_ref()
+        .and_then(|p| p.worktrees.as_deref())
+        .filter(|w| !w.is_empty())
+        .ok_or_else(|| {
+            fail(
+                "paths.worktrees is not set: say where issue worktrees go in your user \
+                 config, e.g. `paths: { worktrees: ~/dev/worktrees }`",
+            )
+        })?;
+    let repo = match core_run::repo_name(config) {
+        Some(name) => name.to_string(),
+        None => main_checkout(&env.cwd)
+            .ok()
+            .flatten()
+            .and_then(|m| m.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .ok_or_else(|| fail("can't tell the repository's name: set forge.repo"))?,
+    };
+    let cache = match config
+        .paths
+        .as_ref()
+        .and_then(|p| p.cache.as_deref())
+        .filter(|c| !c.is_empty())
+    {
+        Some(c) => env.expand(c),
+        None => env
+            .default_cache
+            .clone()
+            .ok_or_else(|| fail("paths.cache is not set and there is no home directory"))?,
+    };
+    Ok(Places {
+        worktrees: env.expand(&core_run::repo_worktrees(worktrees, &repo)),
+        logs: cache.join("runs").join(&repo),
+    })
+}
+
+fn check_launcher(config: &Config) -> Result<(), Failure> {
+    match config.launcher {
+        Some(LauncherKind::Orca) => Err(fail(
+            "launcher is `orca`, which devlore can't drive yet: set `launcher: local` (or \
+             `auto`)",
+        )),
+        _ => Ok(()),
+    }
+}
+
+const ROLES: [Role; 5] = [
+    Role::Developer,
+    Role::Reviewer,
+    Role::TieBreaker,
+    Role::Qa,
+    Role::DriftCheck,
+];
+const MODES: [Mode; 6] = [
+    Mode::Build,
+    Mode::Respond,
+    Mode::Fix,
+    Mode::Ci,
+    Mode::Full,
+    Mode::FixCheck,
+];
+
+fn parse_role(name: &str) -> Result<Role, Failure> {
+    ROLES
+        .into_iter()
+        .find(|r| r.as_str() == name)
+        .ok_or_else(|| {
+            let names: Vec<_> = ROLES.iter().map(|r| r.as_str()).collect();
+            fail(format!(
+                "no role named `{name}` to run: one of {}",
+                names.join(", ")
+            ))
+        })
+}
+
+fn parse_mode(name: &str) -> Result<Mode, Failure> {
+    MODES
+        .into_iter()
+        .find(|m| m.as_str() == name)
+        .ok_or_else(|| {
+            let names: Vec<_> = MODES.iter().map(|m| m.as_str()).collect();
+            fail(format!(
+                "no mode named `{name}`: one of {}",
+                names.join(", ")
+            ))
+        })
+}
+
+/// `<role> · <mode> · <agent>` for a record.
+fn who(record: &RunRecord) -> String {
+    record.who()
+}
+
+/// The line under a refusal: who runs, since when, as which pid.
+fn run_line(record: &RunRecord) -> String {
+    let mut line = who(record);
+    if let Some(s) = seconds_since(&record.started) {
+        line.push_str(&format!(" · started {}", ago_long(s)));
+    }
+    if let Some(pid) = record.pid {
+        line.push_str(&format!(" · pid {pid}"));
+    }
+    line
+}
+
+/// The refusal `run start` prints when a run is (or may be) live.
+fn live_refusal(env: &RunEnv, worktree: &Path, issue: u64, liveness: &Liveness) -> Failure {
+    let mut text = format!("refused: a run is live in {}\n", env.tilde(worktree));
+    if let Some(r) = liveness.record() {
+        text.push_str(&format!("  {}\n", run_line(r)));
+    }
+    if let Liveness::Live {
+        unknown: Some(why), ..
+    } = liveness
+    {
+        text.push_str(&format!(
+            "  devlore can't tell whether it is still running, so it counts as live: {why}\n"
+        ));
+    }
+    text.push_str(&format!(
+        "Wait for it, or stop it with: devlore run stop {issue}"
+    ));
+    Failure::Rendered(text)
+}
+
+fn launch_failure(env: &RunEnv, issue: u64, err: LaunchError) -> Failure {
+    match err {
+        LaunchError::Live { worktree, liveness } => live_refusal(env, &worktree, issue, &liveness),
+        other => fail(other.to_string()),
+    }
+}
+
+/// The role, mode and `next` action a run starts with.
+fn pick_action(
+    next: Action,
+    role: Option<&str>,
+    mode: Option<&str>,
+    issue: u64,
+    pr: Option<(u64, String)>,
+) -> Result<RunRole, Failure> {
+    let mode = mode.map(parse_mode).transpose()?;
+    let from_next = match next {
+        Action::RunRole(r) => Ok(r),
+        other => Err(other),
+    };
+    let mut action = match (role.map(parse_role).transpose()?, from_next) {
+        (None, Ok(r)) => r,
+        (Some(role), Ok(r)) if r.role == role => r,
+        (Some(role), _) => RunRole {
+            role,
+            mode: None,
+            agent: None,
+            via: None,
+            issue,
+            pr: pr.as_ref().map(|p| p.0),
+            head: pr.map(|p| p.1),
+            last_reviewed_head: None,
+            findings: Vec::new(),
+            checks: Vec::new(),
+        },
+        (None, Err(other)) => {
+            return Err(fail(format!(
+                "refused: #{issue}'s next action is `{}` ({}), not a role to run; pass \
+                 --role to start one anyway",
+                other.name(),
+                other.describe()
+            )));
+        }
+    };
+    if mode.is_some() {
+        action.mode = mode;
+    }
+    Ok(action)
+}
+
+/// `devlore run start <issue> [--role r] [--mode m]`.
+pub fn start(
+    forge: &dyn Forge,
+    config: &Config,
+    policy: PolicyFn<'_>,
+    env: &RunEnv,
+    issue: u64,
+    role: Option<&str>,
+    mode: Option<&str>,
+) -> Result<Output, Failure> {
+    check_launcher(config)?;
+    let places = places(config, env)?;
+    let g = build_cmd::gather(forge, config, policy, issue)?;
+    let next = devlore_core::build::next(&g.ctx(config));
+    let pr_head = g.pr.as_ref().map(|p| (p.number, p.head.clone()));
+    let mut action = pick_action(next, role, mode, issue, pr_head)?;
+    let role = action.role.as_str();
+    let role_config = config.roles.as_ref().and_then(|r| r.get(role));
+
+    // Which agent, and how it is started.
+    let via = role_config.and_then(|r| r.via).or(action.via);
+    if via == Some(Via::Subagent) {
+        return Err(fail(format!(
+            "refused: roles.{role}.via is `subagent`: the orchestrator runs {role} itself \
+             as a sub-agent. To run it through the launcher, set roles.{role}.via: launcher"
+        )));
+    }
+    let agent = role_config
+        .and_then(|r| r.agent.as_deref())
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            fail(format!(
+                "roles.{role}.agent is not set: say which agent plays {role}, e.g. \
+                 `roles: {{ {role}: {{ agent: claude, via: launcher }} }}`"
+            ))
+        })?
+        .to_string();
+    action.agent = Some(agent.clone());
+    action.via = via;
+    let key = format!("agents.{agent}.command");
+    let line = config
+        .agents
+        .as_ref()
+        .and_then(|a| a.get(&agent))
+        .and_then(|a| a.command.as_deref())
+        .filter(|c| !c.trim().is_empty())
+        .ok_or_else(|| {
+            fail(format!(
+                "{key} is not set: give {agent}'s headless command, e.g. `claude -p`"
+            ))
+        })?;
+    let command =
+        shell_words::split(line).map_err(|e| fail(format!("{key} `{line}` doesn't parse: {e}")))?;
+    let program = command.first().cloned().unwrap_or_default();
+    // A program on PATH is checked before anything is created; one given
+    // as a relative path is checked in the worktree, still before any run
+    // is recorded.
+    if !program.contains('/') && find_program(&program, &env.cwd).is_none() {
+        return Err(fail(
+            LaunchError::MissingProgram { program, key }.to_string(),
+        ));
+    }
+
+    // The worktree, refusing before touching it if a run is live there.
+    let launcher = env.launcher();
+    let path = places.worktree(issue);
+    if path.exists() {
+        let liveness = launcher.liveness(&path);
+        if liveness.is_live() {
+            return Err(live_refusal(env, &path, issue, &liveness));
+        }
+    }
+    let default_branch = config
+        .forge
+        .as_ref()
+        .and_then(|f| f.default_branch.clone())
+        .unwrap_or_else(|| "main".into());
+    let (branch, base) = match &g.pr {
+        Some(pr) => (
+            forge
+                .pr_get(pr.number)
+                .map_err(crate::spec_cmd::forge_err)?
+                .head_ref,
+            pr.base.clone(),
+        ),
+        None => (
+            task_branch(task_prefix(config), issue, &g.issue.title),
+            default_branch,
+        ),
+    };
+    let worktree = launcher
+        .prepare(&WorktreeRequest {
+            repo: env.cwd.clone(),
+            path,
+            branch,
+            base,
+        })
+        .map_err(|e| launch_failure(env, issue, e))?;
+
+    let role_text = text_cmd::role_show(&env.content, &project_root(&env.cwd), role)?.stdout;
+    let prompt = core_run::prompt(
+        &role_text,
+        &build_cmd::action_json(&Action::RunRole(action.clone())),
+    );
+    let time = now();
+    let log = places
+        .logs
+        .join(issue.to_string())
+        .join(log_file_name(&time.stamp, role));
+    let record = launcher
+        .start(
+            &worktree.path,
+            &RunRequest {
+                issue,
+                role: role.to_string(),
+                mode: action.mode.map(|m| m.as_str().to_string()),
+                agent,
+                command,
+                command_key: key,
+                prompt,
+                log,
+                started: time.rfc3339,
+                env_remove: agent_env_removals(config),
+            },
+        )
+        .map_err(|e| launch_failure(env, issue, e))?;
+
+    let origin = match &worktree.origin {
+        WorktreeOrigin::Reused => "reused".to_string(),
+        WorktreeOrigin::ExistingBranch => "existing branch".to_string(),
+        WorktreeOrigin::FromBase(base) => format!("from {base}"),
+    };
+    let pid = record
+        .pid
+        .map(|p| format!("  (pid {p})"))
+        .unwrap_or_default();
+    Ok(Output::ok(format!(
+        "Worktree  {}  ({}, {origin})\nRun       {}{pid}\nLog       {}\n",
+        env.tilde(&worktree.path),
+        worktree.branch,
+        who(&record),
+        env.tilde(Path::new(&record.log)),
+    )))
+}
+
+/// One row of `run status`.
+struct Row {
+    issue: u64,
+    cells: [String; 7],
+    note: Option<String>,
+}
+
+/// `~/.cache/devlore/runs/…/42/…-reviewer.log`: the log's directory above
+/// the repo, then the issue and the role.
+fn short_log(env: &RunEnv, log: &str) -> String {
+    let path = Path::new(log);
+    let file = path.file_name().map(|f| f.to_string_lossy().into_owned());
+    let issue_dir = path.parent();
+    let top = issue_dir.and_then(Path::parent).and_then(Path::parent);
+    match (file, issue_dir.and_then(Path::file_name), top) {
+        (Some(file), Some(issue), Some(top)) => {
+            let tail = file
+                .split_once('-')
+                .map_or(file.clone(), |(_, t)| format!("…-{t}"));
+            format!("{}/…/{}/{tail}", env.tilde(top), issue.to_string_lossy())
+        }
+        _ => env.tilde(path),
+    }
+}
+
+fn row(env: &RunEnv, issue: u64, liveness: &Liveness, full_log: bool) -> Row {
+    let state = match liveness {
+        Liveness::NoRun => "no run",
+        Liveness::Live { .. } => "live",
+        Liveness::Stopped { .. } => "stopped",
+    };
+    let note = match liveness {
+        Liveness::Live {
+            unknown: Some(why), ..
+        } => Some(format!("counted as live: {why}")),
+        Liveness::Stopped { record: Some(r) } => Some(match &r.end {
+            Some(end) => end.outcome.describe(),
+            None => "its supervisor ended without recording how the run ended".into(),
+        }),
+        _ => None,
+    };
+    let dash = || "-".to_string();
+    let cells = match liveness.record() {
+        Some(r) => [
+            issue.to_string(),
+            r.role.clone(),
+            r.mode.clone().unwrap_or_else(dash),
+            r.agent.clone(),
+            state.to_string(),
+            seconds_since(&r.started).map_or_else(dash, ago_short),
+            if full_log {
+                env.tilde(Path::new(&r.log))
+            } else {
+                short_log(env, &r.log)
+            },
+        ],
+        None => [
+            issue.to_string(),
+            dash(),
+            dash(),
+            dash(),
+            state.to_string(),
+            dash(),
+            dash(),
+        ],
+    };
+    Row { issue, cells, note }
+}
+
+fn table(rows: &[Row]) -> String {
+    const HEAD: [&str; 7] = ["ISSUE", "ROLE", "MODE", "AGENT", "STATE", "STARTED", "LOG"];
+    let mut widths = HEAD.map(|h| h.chars().count());
+    for r in rows {
+        for (w, c) in widths.iter_mut().zip(&r.cells) {
+            *w = (*w).max(c.chars().count());
+        }
+    }
+    let line = |cells: [&str; 7]| {
+        let mut s = String::new();
+        for (i, c) in cells.iter().enumerate() {
+            if i == cells.len() - 1 {
+                s.push_str(c);
+            } else {
+                let pad = widths[i] + 2 - c.chars().count();
+                s.push_str(c);
+                s.push_str(&" ".repeat(pad));
+            }
+        }
+        s.trim_end().to_string() + "\n"
+    };
+    let mut out = line(HEAD);
+    for r in rows {
+        out.push_str(&line(r.cells.each_ref().map(String::as_str)));
+    }
+    for r in rows {
+        if let Some(note) = &r.note {
+            out.push_str(&format!("#{}: {note}\n", r.issue));
+        }
+    }
+    out
+}
+
+/// `devlore run status [<issue>]`: one issue's run, or every issue
+/// worktree under `<paths.worktrees>/<repo>/`.
+pub fn status(config: &Config, env: &RunEnv, issue: Option<u64>) -> Result<Output, Failure> {
+    let places = places(config, env)?;
+    let launcher = env.launcher();
+    let rows = match issue {
+        Some(n) => vec![row(env, n, &launcher.liveness(&places.worktree(n)), true)],
+        None => {
+            let mut issues: Vec<u64> = match std::fs::read_dir(&places.worktrees) {
+                Ok(entries) => entries
+                    .flatten()
+                    .filter(|e| e.path().is_dir())
+                    .filter_map(|e| e.file_name().to_str()?.parse().ok())
+                    .collect(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => {
+                    return Err(fail(format!(
+                        "could not list {}: {e}",
+                        env.tilde(&places.worktrees)
+                    )));
+                }
+            };
+            issues.sort_unstable();
+            if issues.is_empty() {
+                return Ok(Output::ok(format!(
+                    "No issue worktrees in {}\n",
+                    env.tilde(&places.worktrees)
+                )));
+            }
+            issues
+                .into_iter()
+                .map(|n| row(env, n, &launcher.liveness(&places.worktree(n)), false))
+                .collect()
+        }
+    };
+    Ok(Output::ok(table(&rows)))
+}
+
+/// `devlore run stop <issue>`.
+pub fn stop(config: &Config, env: &RunEnv, issue: u64) -> Result<Output, Failure> {
+    let places = places(config, env)?;
+    let path = places.worktree(issue);
+    let shown = env.tilde(&path);
+    match env.launcher().stop(&path) {
+        Ok(StopResult::Stopped(record)) => {
+            let how = record
+                .end
+                .as_ref()
+                .map(|e| e.outcome.describe())
+                .unwrap_or_else(|| "stopped".into());
+            Ok(Output::ok(format!(
+                "Stopped {} in {shown}: {how}\n",
+                who(&record)
+            )))
+        }
+        Ok(StopResult::NotLive(Liveness::NoRun)) => {
+            Ok(Output::ok(format!("No run in {shown}: nothing to stop\n")))
+        }
+        Ok(StopResult::NotLive(_)) => Ok(Output::ok(format!(
+            "No live run in {shown}: nothing to stop\n"
+        ))),
+        Err(e) => Err(fail(e.to_string())),
+    }
+}
+
+/// `devlore run log <issue>`: the latest run's log, as it is.
+pub fn log(config: &Config, env: &RunEnv, issue: u64) -> Result<Output, Failure> {
+    let places = places(config, env)?;
+    let liveness = env.launcher().liveness(&places.worktree(issue));
+    let path = match liveness.record() {
+        Some(r) => PathBuf::from(&r.log),
+        None => {
+            let dir = places.logs.join(issue.to_string());
+            let mut logs: Vec<PathBuf> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "log"))
+                .collect();
+            logs.sort();
+            logs.pop()
+                .ok_or_else(|| fail(format!("#{issue} has no run log in {}", env.tilde(&dir))))?
+        }
+    };
+    let text = std::fs::read(&path)
+        .map_err(|e| fail(format!("could not read {}: {e}", env.tilde(&path))))?;
+    Ok(Output::ok(String::from_utf8_lossy(&text).into_owned()))
+}
+
+/// The run record file of an issue's worktree, for tests and tools.
+pub fn record_path(config: &Config, env: &RunEnv, issue: u64) -> Result<PathBuf, Failure> {
+    let places = places(config, env)?;
+    local::run_dir(&places.worktree(issue))
+        .map(|d| d.join(local::RECORD))
+        .map_err(fail)
+}

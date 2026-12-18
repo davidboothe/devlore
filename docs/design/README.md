@@ -11,6 +11,7 @@ devlore is a CLI (`devlore`, written in Rust) plus a set of agent skills that ta
 | [spec.md](spec.md) | Spec types in config, validation, AI and human review, approval |
 | [../decisions/](../decisions/README.md) | Why: one record per decision |
 | [config.md](config.md) | Config layers, shared vs personal keys, presets, role overrides, schema |
+| [launcher.md](launcher.md) | The `Launcher` trait, the `local` launcher (worktrees, supervisor, file lock, run record, logs) and the `devlore run` commands |
 | [distribution.md](distribution.md) | Releases, `devlore init`, skill stubs, forge setup, repo layout, wiki plan |
 
 ## Lifecycle
@@ -162,6 +163,6 @@ devlore starts agents itself (decision [0028](../decisions/0028-devlore-launches
 
 - **Picking backends:** both are personal config (`launcher`, `presence`) and default to `auto`: Orca when its CLI is on `PATH` and the app answers, otherwise `local` and `none`. `devlore doctor` says which it picked and why.
 - **Runs can be thrown away.** Every role resumes from forge state through `devlore next`, so to wake an agent (a human answered, a review landed), the runner just starts a fresh run of the role on the same branch. A launcher may wake a live agent in place instead (Orca can message its terminal), but nothing depends on it.
-- **One run per worktree:** each run's record (launcher, role, pid or Orca terminal id) lives in the worktree's git directory. Locally, a `devlore` supervisor holds an OS file lock on it for the whole run, so a free lock means the run has stopped. With Orca, devlore asks whether the recorded terminal's agent is still running. An existing worktree is reused when no run is live there and waited on when one is. If liveness is unknown, devlore assumes the run is live and reports it, so two agents never share a checkout. `devlore run stop <issue>` clears a stuck run.
+- **One run per worktree:** each run's record (launcher, role, pid or Orca terminal id) lives in the worktree's git directory. Locally, a `devlore` supervisor holds an OS file lock on it for the whole run, so a free lock means the run has stopped. With Orca, devlore asks whether the recorded terminal's agent is still running. An existing worktree is reused when no run is live there and waited on when one is. If liveness is unknown, devlore assumes the run is live and reports it, so two agents never share a checkout. `devlore run stop <issue>` ends a stuck run, and its record says `stopped by user`. [launcher.md](launcher.md) has the details and the `devlore run` commands.
 - **Visibility without Orca:** `devlore milestone status` lists live runs and their log paths.
 - **Skills and roles** are bundled into the binary. Projects commit thin stubs that load the skill text from the binary, so a skill never calls a command its binary lacks ([distribution.md](distribution.md)).

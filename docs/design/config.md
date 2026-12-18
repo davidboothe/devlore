@@ -144,7 +144,7 @@ Top-level keys:
 | `agents` | personal | Known agents: headless command for the `local` launcher (e.g. `claude -p`), Orca agent id, whether it supports sub-agents |
 | `orca` | personal | `repo` selector, board column ids per stage; used only when the launcher or presence is `orca` |
 | `ports` | personal | Per-issue port formulas, e.g. `app: "4000+n"` |
-| `paths` | personal | `cache`, `worktrees` (where the `local` launcher puts issue worktrees) |
+| `paths` | personal | `cache` (default `$XDG_CACHE_HOME/devlore`, else `~/.cache/devlore`), `worktrees` (where the `local` launcher puts issue worktrees, as `<worktrees>/<repo>/<issue>`; required to use it, [launcher.md](launcher.md)) |
 | `docker` | shared | `compose_prefix` |
 | `auth` | personal | Token sources per identity (env var name, keychain entry, file) — never the token itself |
 | `human` | personal | You, the human: `user` (your forge login) and your token's sources `env`, `keychain`, `file` (as in `auth`). Not an identity: agents never act as the human ([forge.md](forge.md#the-human)) |

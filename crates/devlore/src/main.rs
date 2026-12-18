@@ -11,6 +11,7 @@ use clap::{Args, Parser, Subcommand};
 
 use devlore::config_cmd::{self, Failure};
 use devlore::content::{self, ContentError, Source};
+use devlore::run_cmd::{self, RunEnv};
 use devlore::{InputFile, Output, build_cmd, spec_cmd, text_cmd};
 use devlore_core::build::events::{DriftVerdict, QaVerdict};
 use devlore_core::config::Config;
@@ -104,6 +105,39 @@ enum Command {
     Stage {
         #[command(subcommand)]
         command: StageCommand,
+    },
+    /// Start, watch and stop an agent's run in an issue's worktree
+    Run {
+        #[command(subcommand)]
+        command: RunCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RunCommand {
+    /// Start the role `next` asks for (or --role) in the issue's worktree;
+    /// returns once the run is live
+    Start {
+        issue: u64,
+        /// The role to run instead of the one `next` asks for
+        #[arg(long)]
+        role: Option<String>,
+        /// The mode to run the role in
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// Show an issue's run, or every issue worktree's
+    Status { issue: Option<u64> },
+    /// Stop an issue's live run: the agent and everything it started
+    Stop { issue: u64 },
+    /// Print the issue's latest run log
+    Log { issue: u64 },
+    /// Internal: the process a run lives under
+    #[command(hide = true)]
+    Supervise {
+        /// Internal: the supervisor's watchdog
+        #[arg(long)]
+        watchdog: bool,
     },
 }
 
@@ -432,6 +466,17 @@ enum SkillCommand {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Command::Run {
+        command: RunCommand::Supervise { watchdog },
+    } = cli.command
+    {
+        let code = if watchdog {
+            devlore_launch::supervise::watchdog(io::stdin())
+        } else {
+            devlore_launch::supervise::supervise(io::stdin(), io::stdout())
+        };
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     let result = match cli.command {
         Command::Auth(args) => auth(args),
         Command::Config(args) => config(args),
@@ -451,6 +496,7 @@ fn main() -> ExitCode {
             })
             .and_then(print),
         Command::Spec { command } => spec(command).and_then(print),
+        Command::Run { command } => run(command).and_then(print),
         other => build(other).and_then(print),
     };
     match result {
@@ -619,6 +665,28 @@ fn current_branch() -> Result<String, Failure> {
     Ok(branch)
 }
 
+fn run(command: RunCommand) -> Result<Output, Failure> {
+    let config = config_cmd::resolve(Vec::new())?.config;
+    let config = &config;
+    let env = RunEnv::from_process()?;
+    let policy: build_cmd::PolicyFn<'_> = &policy;
+    match command {
+        RunCommand::Start { issue, role, mode } => run_cmd::start(
+            agent(config)?.as_ref(),
+            config,
+            policy,
+            &env,
+            issue,
+            role.as_deref(),
+            mode.as_deref(),
+        ),
+        RunCommand::Status { issue } => run_cmd::status(config, &env, issue),
+        RunCommand::Stop { issue } => run_cmd::stop(config, &env, issue),
+        RunCommand::Log { issue } => run_cmd::log(config, &env, issue),
+        RunCommand::Supervise { .. } => unreachable!("dispatched in main"),
+    }
+}
+
 fn reviewer(config: &Config) -> Result<Box<dyn Forge>, Failure> {
     auth_cmd::identity_forge(config, spec_cmd::REVIEWER)
 }
@@ -774,7 +842,8 @@ fn build(command: Command) -> Result<Output, Failure> {
         | Command::Config(_)
         | Command::Skill { .. }
         | Command::Role { .. }
-        | Command::Spec { .. } => unreachable!("dispatched in main"),
+        | Command::Spec { .. }
+        | Command::Run { .. } => unreachable!("dispatched in main"),
     }
 }
 

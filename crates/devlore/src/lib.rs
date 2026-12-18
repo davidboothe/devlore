@@ -11,6 +11,7 @@
 pub mod build_cmd;
 pub mod config_cmd;
 pub mod content;
+pub mod run_cmd;
 pub mod spec_cmd;
 pub mod text_cmd;
 

@@ -10,3 +10,12 @@ homepage.workspace = true
 
 [dependencies]
 devlore-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+fs4 = { version = "1", features = ["sync"] }
+shell-words = "1"
+nix = { version = "0.32", features = ["signal", "process"] }
+
+[dev-dependencies]
+tempfile.workspace = true

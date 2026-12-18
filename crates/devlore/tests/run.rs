@@ -1,0 +1,844 @@
+//! `contract` tests for issue #12's `devlore run` commands and the `local`
+//! launcher: each command runs in-process against the fake forge, in a
+//! temporary git repository, with the real `devlore` binary as the run's
+//! supervisor and shell scripts as fake agents. Every test stops what it
+//! started (see [`Cleanup`]), and waits by polling with a deadline.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use devlore::Output;
+use devlore::build_cmd::PolicyFn;
+use devlore::config_cmd::{self, Failure};
+use devlore::content::Source;
+use devlore::run_cmd::{self, RunEnv};
+use devlore_core::config::model::Agent;
+use devlore_core::config::{Config, FileInput, Inputs};
+use devlore_core::event::{Event, EventKind};
+use devlore_core::hash::body_hash;
+use devlore_core::run::{Outcome, RunRecord};
+use devlore_forge::comment::new_event_id;
+use devlore_forge::fake::{FakeForge, FakeHub};
+use devlore_forge::{Forge, NewComment, NewIssue, Permission};
+use devlore_launch::process_alive;
+use fs4::FileExt;
+use serde_json::{Map, Value, json};
+use tempfile::TempDir;
+
+const FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../devlore-core/tests/fixtures/spec"
+);
+const SUPERVISOR: &str = env!("CARGO_BIN_EXE_devlore");
+const CONFIG: &str = ".devlore/config.yaml";
+const MAIN_YAML: &str = "\
+version: 1
+extends: base
+identities:
+  agent: { user: agent }
+  reviewer: { user: reviewer }
+workflow: { qa: false, drift_check: false }
+";
+
+fn policy(forge: &dyn Forge, branch: &str, text: Option<&str>) -> Result<Config, Failure> {
+    Ok(config_cmd::resolve_for_branch_with(
+        Inputs::default(),
+        Path::new(FIXTURES),
+        Source::Bundled,
+        forge,
+        branch,
+        text,
+    )?
+    .config)
+}
+const POLICY: PolicyFn<'static> = &policy;
+
+/// A command's result as the terminal shows it.
+#[derive(Debug)]
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn run(result: Result<Output, Failure>) -> Run {
+    match result {
+        Ok(out) => Run {
+            code: if out.success { 0 } else { 1 },
+            stdout: out.stdout,
+            stderr: out.stderr,
+        },
+        Err(Failure::Message(m)) => Run {
+            code: 1,
+            stdout: String::new(),
+            stderr: format!("error: {m}\n"),
+        },
+        Err(Failure::Rendered(t)) => Run {
+            code: 1,
+            stdout: String::new(),
+            stderr: format!("{t}\n"),
+        },
+        Err(Failure::Silent) => Run {
+            code: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+    }
+}
+
+fn ok(result: Result<Output, Failure>) -> Run {
+    let r = run(result);
+    assert_eq!(r.code, 0, "command failed: {r:?}");
+    r
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Polls `check` every 25 ms until it holds or `secs` pass.
+fn wait_until(secs: u64, what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if check() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(check(), "timed out after {secs}s waiting for {what}");
+}
+
+/// A fake agent: a shell script with `body` after the shebang.
+fn agent_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+/// Sleeps `$1`… after reading its prompt: a long-running agent.
+const SLEEPER: &str = "cat > /dev/null\necho \"agent up in $PWD\"\nsleep 60";
+
+struct World {
+    tmp: TempDir,
+    repo: PathBuf,
+    hub: FakeHub,
+    agent: FakeForge,
+    david: FakeForge,
+    config: Config,
+    env: RunEnv,
+}
+
+impl World {
+    /// A repository with one commit on `main`, the fake forge with `main`'s
+    /// shared config, and a worktree config whose `fake` agent runs
+    /// `script` (a fake agent body). `extra` YAML is appended.
+    fn new(script: &str, extra: &str) -> World {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "--quiet", "-b", "main"]);
+        git(&repo, &["config", "user.email", "t@example.com"]);
+        git(&repo, &["config", "user.name", "t"]);
+        fs::write(repo.join("README.md"), "app\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "--quiet", "-m", "init"]);
+        let agents = tmp.path().join("agents");
+        fs::create_dir(&agents).unwrap();
+        let script = agent_script(&agents, "fake-agent", script);
+        let yaml = format!(
+            "\
+version: 1
+extends: base
+forge: {{ kind: github, repo: acme/app }}
+identities:
+  agent: {{ user: agent }}
+  reviewer: {{ user: reviewer }}
+workflow: {{ qa: false, drift_check: false }}
+roles:
+  developer: {{ agent: fake, via: launcher }}
+  reviewer: {{ agent: fake, via: launcher }}
+  tie-breaker: {{ agent: fake, via: subagent }}
+agents:
+  fake: {{ command: \"'{}' --headless\" }}
+paths: {{ worktrees: ~/wt, cache: ~/cache }}
+{extra}",
+            script.display()
+        );
+        let inputs = Inputs {
+            project: Some(FileInput {
+                path: CONFIG.into(),
+                id: CONFIG.into(),
+                text: yaml,
+            }),
+            ..Inputs::default()
+        };
+        let config = match config_cmd::resolve_inputs(&inputs, Path::new(FIXTURES), Source::Bundled)
+        {
+            Ok(r) => r.config,
+            Err(Failure::Rendered(t) | Failure::Message(t)) => panic!("config: {t}"),
+            Err(Failure::Silent) => panic!("config failed"),
+        };
+        let hub = FakeHub::new();
+        hub.put_file("main", CONFIG, MAIN_YAML).unwrap();
+        hub.set_permission("david", Permission::Write);
+        let env = RunEnv {
+            cwd: repo.clone(),
+            home: Some(tmp.path().to_path_buf()),
+            supervisor: PathBuf::from(SUPERVISOR),
+            content: Source::Bundled,
+            default_cache: None,
+            stop_grace: Duration::from_secs(5),
+        };
+        World {
+            agent: hub.login("agent"),
+            david: hub.login("david"),
+            hub,
+            tmp,
+            repo,
+            config,
+            env,
+        }
+    }
+
+    fn post_event(&self, forge: &FakeForge, n: u64, kind: EventKind, fields: Value) {
+        let Value::Object(mut fields) = fields else {
+            panic!("fields")
+        };
+        let fields: &mut Map<String, Value> = &mut fields;
+        fields.insert("actor".into(), json!(forge.login()));
+        let event = Event {
+            id: new_event_id(),
+            kind,
+            fields: fields.clone(),
+            body: String::new(),
+        };
+        let comment = NewComment {
+            marker: Some(event),
+            header: None,
+            body: String::new(),
+        };
+        forge.comment_create(n, &comment).unwrap();
+    }
+
+    /// "Export campaign", its spec approved by david: `next` asks for the
+    /// developer in `build` mode.
+    fn approved_issue(&self) -> u64 {
+        let body = "The spec of Export campaign.";
+        let issue = self
+            .agent
+            .issue_create(&NewIssue {
+                title: "Export campaign".into(),
+                body: body.into(),
+                ..NewIssue::default()
+            })
+            .unwrap();
+        let hash = body_hash(body);
+        self.post_event(
+            &self.agent,
+            issue.number,
+            EventKind::ReviewRequest,
+            json!({"hash": hash, "round": 1}),
+        );
+        self.post_event(
+            &self.david,
+            issue.number,
+            EventKind::SpecApproval,
+            json!({"hash": hash, "by": "david"}),
+        );
+        issue.number
+    }
+
+    fn start(&self, n: u64) -> Run {
+        run(self.start_with(n, None, None))
+    }
+
+    fn start_with(
+        &self,
+        n: u64,
+        role: Option<&str>,
+        mode: Option<&str>,
+    ) -> Result<Output, Failure> {
+        run_cmd::start(&self.agent, &self.config, POLICY, &self.env, n, role, mode)
+    }
+
+    fn status(&self, n: u64) -> String {
+        ok(run_cmd::status(&self.config, &self.env, Some(n))).stdout
+    }
+
+    /// The STATE cell of issue `n`'s row.
+    fn state(&self, n: u64) -> String {
+        let text = self.status(n);
+        let row = text.lines().nth(1).unwrap_or_default().to_string();
+        ["live", "stopped", "no run"]
+            .into_iter()
+            .find(|s| row.contains(&format!("  {s}  ")) || row.ends_with(s))
+            .unwrap_or("?")
+            .to_string()
+    }
+
+    fn wait_stopped(&self, n: u64) {
+        wait_until(15, "the run to stop", || self.state(n) == "stopped");
+    }
+
+    fn worktree(&self, n: u64) -> PathBuf {
+        self.tmp.path().join(format!("wt/app/{n}"))
+    }
+
+    fn record_path(&self, n: u64) -> PathBuf {
+        run_cmd::record_path(&self.config, &self.env, n).unwrap()
+    }
+
+    fn record(&self, n: u64) -> RunRecord {
+        RunRecord::from_json(&fs::read_to_string(self.record_path(n)).unwrap()).unwrap()
+    }
+
+    fn logs(&self, n: u64) -> Vec<PathBuf> {
+        let dir = self.tmp.path().join(format!("cache/runs/app/{n}"));
+        let mut logs: Vec<PathBuf> = fs::read_dir(dir)
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        logs.sort();
+        logs
+    }
+
+    /// Stops issue `n`'s run when dropped, so a failing test leaves no
+    /// agent behind.
+    fn cleanup(&self, n: u64) -> Cleanup<'_> {
+        Cleanup { world: self, n }
+    }
+}
+
+struct Cleanup<'a> {
+    world: &'a World,
+    n: u64,
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        let _ = run_cmd::stop(&self.world.config, &self.world.env, self.n);
+    }
+}
+
+/// Whether another process holds the lock on `path`.
+fn lock_held(path: &Path) -> bool {
+    let file = fs::File::open(path).unwrap();
+    matches!(FileExt::try_lock(&file), Err(fs4::TryLockError::WouldBlock))
+}
+
+// ---------------------------------------------------------------------------
+// Worktrees
+
+// [#12-AC2]
+#[test]
+fn start_creates_the_worktree_on_the_task_branch_from_the_default_branch() {
+    let w = World::new("cat > prompt.txt\necho done", "");
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    let out = w.start(n);
+    assert_eq!(out.code, 0, "{out:?}");
+    let wt = w.worktree(n);
+    let branch = format!("task/{n}-export-campaign");
+    assert_eq!(
+        out.stdout.lines().next().unwrap(),
+        format!("Worktree  ~/wt/app/{n}  ({branch}, from main)")
+    );
+    assert_eq!(git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]), branch);
+    assert_eq!(
+        git(&wt, &["rev-parse", "HEAD"]),
+        git(&w.repo, &["rev-parse", "main"])
+    );
+    // A linked worktree, not the main checkout.
+    assert_ne!(
+        git(&wt, &["rev-parse", "--git-dir"]),
+        git(&wt, &["rev-parse", "--git-common-dir"])
+    );
+    w.wait_stopped(n);
+    // The agent read the role, then the `next` action as JSON.
+    let prompt = fs::read_to_string(wt.join("prompt.txt")).unwrap();
+    assert!(prompt.starts_with("# Developer"), "{prompt}");
+    let last: Value = serde_json::from_str(prompt.lines().last().unwrap()).unwrap();
+    assert_eq!(last["action"], "run-role");
+    assert_eq!(last["role"], "developer");
+    assert_eq!(last["mode"], "build");
+    assert_eq!(last["agent"], "fake");
+}
+
+// [#12-AC2]
+#[test]
+fn start_creates_the_task_branch_from_the_prs_target_branch() {
+    let mut w = World::new("cat > /dev/null", "");
+    let n = w.approved_issue();
+    // The PR targets `main`; the default branch has since become
+    // `develop`, which is ahead of it.
+    let branch = format!("task/{n}-export-campaign");
+    w.hub
+        .branch_with_commit(&branch, "main", "app/export.ts", 10)
+        .unwrap();
+    ok(devlore::build_cmd::pr_open(
+        &w.agent, &w.config, POLICY, n, &branch, None, None,
+    ));
+    w.hub
+        .branch_with_commit("develop", "main", "d.txt", 1)
+        .unwrap();
+    git(&w.repo, &["checkout", "--quiet", "-b", "develop"]);
+    fs::write(w.repo.join("d.txt"), "d\n").unwrap();
+    git(&w.repo, &["add", "."]);
+    git(&w.repo, &["commit", "--quiet", "-m", "develop"]);
+    git(&w.repo, &["checkout", "--quiet", "main"]);
+    w.config.forge.as_mut().unwrap().default_branch = Some("develop".into());
+
+    let _c = w.cleanup(n);
+    let out = w.start(n);
+    assert_eq!(out.code, 0, "{out:?}");
+    assert!(
+        out.stdout.contains(&format!("({branch}, from main)")),
+        "{}",
+        out.stdout
+    );
+    // `next` asked for the reviewer's full review.
+    assert!(
+        out.stdout.contains("Run       reviewer · full · fake"),
+        "{}",
+        out.stdout
+    );
+    let wt = w.worktree(n);
+    assert_eq!(git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]), branch);
+    assert_eq!(
+        git(&wt, &["rev-parse", "HEAD"]),
+        git(&w.repo, &["rev-parse", "main"])
+    );
+}
+
+#[test]
+fn start_refuses_a_worktree_inside_the_main_checkout() {
+    let w = World::new("cat > /dev/null", "");
+    let mut w = w;
+    w.config.paths.as_mut().unwrap().worktrees = Some(w.repo.join("wt").display().to_string());
+    let n = w.approved_issue();
+    let out = w.start(n);
+    assert_eq!(out.code, 1);
+    assert!(
+        out.stderr.contains("is in the main checkout"),
+        "{}",
+        out.stderr
+    );
+    assert!(!w.repo.join("wt").join("app").exists());
+}
+
+// ---------------------------------------------------------------------------
+// Runs and liveness
+
+// [#12-AC3]
+#[test]
+fn start_returns_with_the_record_written_and_its_lock_held() {
+    let w = World::new("cat > /dev/null\nsleep 5", "");
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    let out = w.start(n);
+    assert_eq!(out.code, 0, "{out:?}");
+
+    let record = w.record(n);
+    assert_eq!(record.launcher, "local");
+    assert_eq!(record.issue, n);
+    assert_eq!(record.role, "developer");
+    assert_eq!(record.mode.as_deref(), Some("build"));
+    assert_eq!(record.agent, "fake");
+    assert!(record.end.is_none());
+    let pid = record.pid.unwrap();
+    assert!(process_alive(pid));
+    assert!(lock_held(&w.record_path(n)));
+    assert_eq!(w.state(n), "live");
+
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    assert_eq!(
+        lines[1],
+        format!("Run       developer · build · fake  (pid {pid})")
+    );
+    let log = lines[2]
+        .strip_prefix("Log       ~/cache/runs/app/")
+        .unwrap();
+    assert!(log.starts_with(&format!("{n}/")), "{log}");
+    assert!(log.ends_with("-developer.log"), "{log}");
+}
+
+// [#12-AC4]
+#[test]
+fn an_agent_that_exits_3_leaves_a_stopped_run_with_its_exit_status_and_log() {
+    let w = World::new(
+        "cat > /dev/null\necho 'agent output: exporting'\necho 'agent warning' >&2\nexit 3",
+        "",
+    );
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    w.wait_stopped(n);
+
+    let status = w.status(n);
+    assert!(status.contains(&format!("#{n}: exit status 3")), "{status}");
+    assert_eq!(
+        w.record(n).end.unwrap().outcome,
+        Outcome::Exited { code: 3 }
+    );
+    let log = ok(run_cmd::log(&w.config, &w.env, n)).stdout;
+    assert!(log.contains("agent output: exporting"), "{log}");
+    assert!(log.contains("agent warning"), "{log}");
+}
+
+#[test]
+fn a_crashed_agent_exiting_137_is_stopped_with_that_status() {
+    let w = World::new("cat > /dev/null\necho halfway\nexit 137", "");
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    w.wait_stopped(n);
+    assert!(
+        w.status(n).contains(&format!("#{n}: exit status 137")),
+        "{}",
+        w.status(n)
+    );
+    assert!(
+        ok(run_cmd::log(&w.config, &w.env, n))
+            .stdout
+            .contains("halfway")
+    );
+}
+
+// [#12-AC5]
+#[test]
+fn killing_the_supervisor_frees_the_lock_and_the_run_counts_as_stopped() {
+    let w = World::new(SLEEPER, "");
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    assert_eq!(w.state(n), "live");
+    let record = w.record(n);
+    let supervisor = record.supervisor.unwrap();
+    let status = Command::new("kill")
+        .args(["-KILL", &supervisor.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    w.wait_stopped(n);
+    assert!(!lock_held(&w.record_path(n)));
+    // The watchdog ended the orphaned agent: nothing keeps working in the
+    // worktree.
+    let agent = record.pid.unwrap();
+    wait_until(10, "the agent to exit", || !process_alive(agent));
+    assert!(
+        w.status(n)
+            .contains("its supervisor ended without recording how the run ended"),
+        "{}",
+        w.status(n)
+    );
+}
+
+#[test]
+fn a_stale_record_with_no_lock_holder_counts_as_stopped_and_is_reused() {
+    let w = World::new("cat > /dev/null\necho second run", "");
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    // As after a reboot: a worktree, and a record no process holds.
+    git(
+        &w.repo,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            &format!("task/{n}-export-campaign"),
+            w.worktree(n).to_str().unwrap(),
+        ],
+    );
+    let mut gone = Command::new("true").spawn().unwrap();
+    let dead = gone.id();
+    gone.wait().unwrap();
+    let path = w.record_path(n);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        json!({"launcher": "local", "issue": n, "role": "developer", "mode": "build",
+               "agent": "fake", "pid": dead, "pgid": dead, "started": "2026-12-20T10:15:00Z",
+               "log": "/nowhere.log"})
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(w.state(n), "stopped");
+
+    let out = w.start(n);
+    assert_eq!(out.code, 0, "{out:?}");
+    assert!(out.stdout.contains("reused"), "{}", out.stdout);
+    w.wait_stopped(n);
+    assert!(
+        ok(run_cmd::log(&w.config, &w.env, n))
+            .stdout
+            .contains("second run")
+    );
+}
+
+// [#12-AC6]
+#[test]
+fn a_second_start_reuses_the_worktree_and_keeps_uncommitted_files() {
+    let w = World::new("cat > /dev/null\necho run >> notes.txt", "");
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    w.wait_stopped(n);
+    let first = w.record(n);
+    let wt = w.worktree(n);
+    assert_eq!(fs::read_to_string(wt.join("notes.txt")).unwrap(), "run\n");
+
+    let out = w.start(n);
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(
+        out.stdout.lines().next().unwrap(),
+        format!("Worktree  ~/wt/app/{n}  (task/{n}-export-campaign, reused)")
+    );
+    w.wait_stopped(n);
+    // The earlier run's file is still there, and the new run added to it.
+    assert_eq!(
+        fs::read_to_string(wt.join("notes.txt")).unwrap(),
+        "run\nrun\n"
+    );
+    assert_ne!(w.record(n).supervisor, first.supervisor);
+}
+
+// [#12-AC7]
+#[test]
+fn stop_ends_the_agent_and_its_child_and_records_stopped_by_user() {
+    let w = World::new(
+        "cat > /dev/null\nsleep 300 &\necho $! > child.pid\necho $$ > agent.pid\nwait",
+        "",
+    );
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    let wt = w.worktree(n);
+    wait_until(10, "the agent's child", || {
+        fs::read_to_string(wt.join("child.pid")).is_ok_and(|s| s.ends_with('\n'))
+    });
+    let child: u32 = fs::read_to_string(wt.join("child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let agent = w.record(n).pid.unwrap();
+    assert!(process_alive(child) && process_alive(agent));
+
+    let out = ok(run_cmd::stop(&w.config, &w.env, n));
+    assert_eq!(
+        out.stdout,
+        format!("Stopped developer · build · fake in ~/wt/app/{n}: stopped by user\n")
+    );
+    wait_until(10, "the agent and its child to exit", || {
+        !process_alive(agent) && !process_alive(child)
+    });
+    assert_eq!(w.record(n).end.unwrap().outcome, Outcome::StoppedByUser);
+    assert_eq!(w.state(n), "stopped");
+    assert!(w.status(n).contains(&format!("#{n}: stopped by user")));
+    // Nothing left to stop.
+    assert!(
+        ok(run_cmd::stop(&w.config, &w.env, n))
+            .stdout
+            .starts_with("No live run in")
+    );
+}
+
+// [#12-AC8]
+#[test]
+fn a_second_start_while_a_run_is_live_is_refused_and_starts_nothing() {
+    let w = World::new(SLEEPER, "");
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    let before = w.record(n);
+    let logs = w.logs(n);
+
+    let out = run(w.start_with(n, Some("developer"), Some("fix")));
+    assert_eq!(out.code, 1);
+    let lines: Vec<&str> = out.stderr.lines().collect();
+    assert_eq!(lines[0], format!("refused: a run is live in ~/wt/app/{n}"));
+    assert!(
+        lines[1].starts_with("  developer · build · fake · started ")
+            && lines[1].ends_with(&format!(" sec ago · pid {}", before.pid.unwrap())),
+        "{}",
+        lines[1]
+    );
+    assert_eq!(
+        lines[2],
+        format!("Wait for it, or stop it with: devlore run stop {n}")
+    );
+    assert_eq!(lines.len(), 3, "{}", out.stderr);
+    assert_eq!(w.record(n), before);
+    assert_eq!(w.logs(n), logs);
+}
+
+// [#12-AC8]
+#[test]
+fn a_record_whose_lock_cant_be_checked_counts_as_live_and_start_is_refused() {
+    let w = World::new("cat > /dev/null", "");
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    w.wait_stopped(n);
+    let logs = w.logs(n);
+    // A record that can't even be opened: a symlink to itself.
+    let path = w.record_path(n);
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&path, &path).unwrap();
+
+    let out = run(w.start_with(n, None, None));
+    assert_eq!(out.code, 1, "{out:?}");
+    let lines: Vec<&str> = out.stderr.lines().collect();
+    assert_eq!(lines[0], format!("refused: a run is live in ~/wt/app/{n}"));
+    assert!(
+        lines[1].starts_with("  devlore can't tell whether it is still running")
+            && lines[1].contains("could not open"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(
+        lines[2],
+        format!("Wait for it, or stop it with: devlore run stop {n}")
+    );
+    assert_eq!(w.logs(n), logs);
+    assert_eq!(w.state(n), "live");
+    assert!(
+        w.status(n)
+            .contains(&format!("#{n}: counted as live: could not open"))
+    );
+}
+
+// [#12-AC9]
+#[test]
+fn a_missing_agent_program_fails_before_anything_is_created() {
+    let mut w = World::new("cat > /dev/null", "");
+    w.config.agents.as_mut().unwrap().insert(
+        "codex".into(),
+        Agent {
+            command: Some("codex-not-installed exec".into()),
+            ..Agent::default()
+        },
+    );
+    w.config
+        .roles
+        .as_mut()
+        .unwrap()
+        .get_mut("developer")
+        .unwrap()
+        .agent = Some("codex".into());
+    let n = w.approved_issue();
+    let out = w.start(n);
+    assert_eq!(out.code, 1);
+    assert!(
+        out.stderr.contains("`codex-not-installed`"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("agents.codex.command"),
+        "{}",
+        out.stderr
+    );
+    assert!(!w.worktree(n).exists());
+    assert!(w.logs(n).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Roles, refusals and the agent's environment
+
+#[test]
+fn start_refuses_a_role_run_as_a_subagent() {
+    let w = World::new("cat > /dev/null", "");
+    let n = w.approved_issue();
+    let out = run(w.start_with(n, Some("tie-breaker"), None));
+    assert_eq!(out.code, 1);
+    assert!(
+        out.stderr.contains("roles.tie-breaker.via is `subagent`"),
+        "{}",
+        out.stderr
+    );
+    assert!(!w.worktree(n).exists());
+}
+
+#[test]
+fn start_refuses_when_next_is_not_a_role_to_run() {
+    let w = World::new("cat > /dev/null", "");
+    let issue = w
+        .agent
+        .issue_create(&NewIssue {
+            title: "Unapproved".into(),
+            body: "Not approved.".into(),
+            ..NewIssue::default()
+        })
+        .unwrap();
+    let out = w.start(issue.number);
+    assert_eq!(out.code, 1);
+    assert!(
+        out.stderr.contains("next action is `blocked`"),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("--role"), "{}", out.stderr);
+}
+
+#[test]
+fn the_agent_never_inherits_the_humans_token_variable() {
+    // `human.env` names the variable the human's token is in; here HOME,
+    // which every test process has.
+    let w = World::new(
+        "cat > /dev/null\necho \"HOME=${HOME:-unset}\"",
+        "human: { user: david, env: HOME }\n",
+    );
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    w.wait_stopped(n);
+    let log = ok(run_cmd::log(&w.config, &w.env, n)).stdout;
+    assert!(log.contains("HOME=unset"), "{log}");
+}
+
+#[test]
+fn status_lists_every_issue_worktree() {
+    let w = World::new("cat > /dev/null\nexit 0", "");
+    let a = w.approved_issue();
+    let b = w.approved_issue();
+    let _ca = w.cleanup(a);
+    ok(w.start_with(a, None, None));
+    w.wait_stopped(a);
+    fs::create_dir_all(w.worktree(b)).unwrap();
+
+    let out = ok(run_cmd::status(&w.config, &w.env, None)).stdout;
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("ISSUE  ROLE       MODE   AGENT  STATE    STARTED"),
+        "{out}"
+    );
+    assert!(lines[1].starts_with(&format!("{a}  ")), "{out}");
+    assert!(
+        lines[1].contains("developer  build  fake   stopped"),
+        "{out}"
+    );
+    assert!(
+        lines[1].ends_with(&format!("~/cache/runs/…/{a}/…-developer.log")),
+        "{out}"
+    );
+    assert!(lines[2].starts_with(&format!("{b}  ")), "{out}");
+    assert!(lines[2].contains("no run"), "{out}");
+    assert!(out.contains(&format!("#{a}: exit status 0")), "{out}");
+}

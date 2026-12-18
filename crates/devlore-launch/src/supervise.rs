@@ -1,0 +1,312 @@
+//! `devlore run supervise`: the process a local run lives under.
+//!
+//! The supervisor reads a [`SuperviseRequest`] (JSON) on stdin, then:
+//!
+//! 1. starts its own session, so it outlives the `run start` that spawned
+//!    it and no terminal signal reaches it;
+//! 2. opens `<gitdir>/devlore/run.json` and takes an exclusive `flock` on it,
+//!    held until it exits (if another process holds it, it says
+//!    [`BUSY`] and exits);
+//! 3. starts the **watchdog** (`devlore run supervise --watchdog`) as the
+//!    leader of a new process group, then the agent in that group: its
+//!    command, in the worktree, the prompt on stdin, stdout and stderr to
+//!    the log, without the environment variables the request removes;
+//! 4. writes the record (pids included) in place on the locked file, and
+//!    says `ready <record>` on stdout: `run start` returns then;
+//! 5. waits for the agent; then kills what is left of the group (anything
+//!    the agent left running, and the watchdog), reaps the watchdog, and
+//!    records how the run ended (`stopped by user` when `run stop` left
+//!    its marker), and exits, which frees the lock.
+//!
+//! **Orphans.** If the supervisor itself is killed (SIGKILL included), the
+//! lock frees at once, and the agent must not keep working in the worktree
+//! unnoticed. The watchdog's stdin is a pipe only the supervisor writes to,
+//! so it reads end-of-file the moment the supervisor dies; it then sends
+//! SIGTERM to the run's group, waits [`WATCHDOG_GRACE`], and sends SIGKILL
+//! (to itself too). It ignores SIGTERM, SIGINT and SIGHUP meanwhile (they
+//! are blocked, not handled). This works the same on Linux and macOS, with
+//! no `unsafe` (`PR_SET_PDEATHSIG` would need `pre_exec`, exists only on
+//! Linux, and only reaches the agent, not what it spawned).
+//!
+//! Because the watchdog leads the group, the group id stays taken while it
+//! lives, and while the supervisor hasn't reaped it: nothing devlore
+//! signals by group id can be another process's group.
+//!
+//! What still escapes: a process the agent moves to another session or
+//! group (a daemon), and killing the supervisor and the watchdog together.
+//! For the second, liveness looks at the record's group: if it still has
+//! running members after the lock freed, the run counts as live.
+//!
+//! **Environment.** The agent inherits devlore's environment (so `PATH`,
+//! `HOME`, and the identity tokens `devlore` itself reads when the agent
+//! runs `devlore ... submit`), minus the variables the request removes:
+//! the human's token variables (`devlore_core::run::agent_env_removals`).
+//! It runs as the same OS user, so it could still read the human's
+//! keychain entry, token file or `gh` login itself; devlore never hands
+//! them over, and every write an agent makes goes through `devlore`,
+//! which only ever uses the identities' tokens.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
+
+use devlore_core::run::{Outcome, RunEnd, RunRecord};
+use fs4::FileExt;
+use nix::sys::signal::{SigSet, SigmaskHow, Signal, killpg, sigprocmask};
+use nix::unistd::{Pid, getpgrp, setsid};
+use serde::{Deserialize, Serialize};
+
+use crate::local::{RECORD, STOP_MARKER, write_record};
+use crate::process::now;
+
+/// The supervisor's first line once the run is live, followed by the
+/// record as one line of JSON.
+pub const READY: &str = "ready ";
+/// The supervisor's only line when another process holds the lock.
+pub const BUSY: &str = "busy";
+/// How long the watchdog waits between SIGTERM and SIGKILL.
+pub const WATCHDOG_GRACE: Duration = Duration::from_secs(2);
+
+/// What `run start` hands the supervisor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuperviseRequest {
+    pub worktree: PathBuf,
+    /// `<gitdir>/devlore`.
+    pub run_dir: PathBuf,
+    /// The record, without pids or an end.
+    pub record: RunRecord,
+    pub command: Vec<String>,
+    pub prompt: String,
+    pub env_remove: Vec<String>,
+}
+
+/// Runs the supervisor: reads the request from `input`, answers on `out`,
+/// returns the exit code.
+pub fn supervise(input: impl Read, mut out: impl Write) -> i32 {
+    // Its own session: `run start` and its terminal can go away. (Fails
+    // only for a process group leader, which `run start` never makes it.)
+    let _ = setsid();
+    let mut say = |line: &str| {
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    };
+    let mut text = String::new();
+    let mut input = input;
+    if let Err(e) = input.read_to_string(&mut text) {
+        say(&format!("error: could not read the run request: {e}"));
+        return 1;
+    }
+    let req: SuperviseRequest = match serde_json::from_str(&text) {
+        Ok(r) => r,
+        Err(e) => {
+            say(&format!("error: the run request doesn't parse: {e}"));
+            return 1;
+        }
+    };
+    match run(&req, &mut say) {
+        Ok(()) => 0,
+        Err(Failed::Busy) => {
+            say(BUSY);
+            1
+        }
+        Err(Failed::Message(m)) => {
+            say(&format!("error: {m}"));
+            1
+        }
+    }
+}
+
+enum Failed {
+    Busy,
+    Message(String),
+}
+
+fn failed(m: impl Into<String>) -> Failed {
+    Failed::Message(m.into())
+}
+
+/// Takes the lock, retrying briefly: a `run status` checking the lock
+/// holds it for an instant.
+fn lock(file: &File) -> Result<(), Failed> {
+    for _ in 0..40 {
+        match FileExt::try_lock(file) {
+            Ok(()) => return Ok(()),
+            Err(fs4::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
+            Err(fs4::TryLockError::Error(e)) => {
+                return Err(failed(format!("could not lock the run record: {e}")));
+            }
+        }
+    }
+    Err(Failed::Busy)
+}
+
+fn outcome(status: io::Result<ExitStatus>) -> Outcome {
+    use std::os::unix::process::ExitStatusExt;
+    match status {
+        Ok(s) => match (s.code(), s.signal()) {
+            (Some(code), _) => Outcome::Exited { code },
+            (None, Some(signal)) => Outcome::Killed { signal },
+            (None, None) => Outcome::Failed {
+                error: format!("unknown exit status {s}"),
+            },
+        },
+        Err(e) => Outcome::Failed {
+            error: format!("could not wait for the agent: {e}"),
+        },
+    }
+}
+
+fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> {
+    fs::create_dir_all(&req.run_dir)
+        .map_err(|e| failed(format!("could not create {}: {e}", req.run_dir.display())))?;
+    let path = req.run_dir.join(RECORD);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| failed(format!("could not open {}: {e}", path.display())))?;
+    lock(&file)?;
+    let marker = req.run_dir.join(STOP_MARKER);
+    let _ = fs::remove_file(&marker);
+
+    let log_path = PathBuf::from(&req.record.log);
+    if let Some(dir) = log_path.parent() {
+        fs::create_dir_all(dir)
+            .map_err(|e| failed(format!("could not create {}: {e}", dir.display())))?;
+    }
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| {
+            failed(format!(
+                "could not open the log {}: {e}",
+                log_path.display()
+            ))
+        })?;
+    let log_err = log
+        .try_clone()
+        .map_err(|e| failed(format!("could not open the log: {e}")))?;
+
+    let exe = std::env::current_exe()
+        .map_err(|e| failed(format!("could not find the devlore binary: {e}")))?;
+    let mut watchdog = Command::new(exe)
+        .args(["run", "supervise", "--watchdog"])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| failed(format!("could not start the watchdog: {e}")))?;
+    // Held open until the run ends: its end-of-file is what wakes the
+    // watchdog if this process dies.
+    let watchdog_pipe = watchdog.stdin.take();
+    let pgid = watchdog.id();
+    let group = Pid::from_raw(pgid as i32);
+
+    let mut record = req.record.clone();
+    record.supervisor = Some(std::process::id());
+    record.pgid = Some(pgid);
+
+    let program = req.command.first().cloned().unwrap_or_default();
+    let mut cmd = Command::new(&program);
+    cmd.args(req.command.iter().skip(1))
+        .current_dir(&req.worktree)
+        .process_group(pgid as i32)
+        .stdin(Stdio::piped())
+        .stdout(log)
+        .stderr(log_err);
+    for var in &req.env_remove {
+        cmd.env_remove(var);
+    }
+    let mut agent = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = killpg(group, Signal::SIGKILL);
+            let _ = watchdog.wait();
+            drop(watchdog_pipe);
+            let error = format!("could not start `{program}`: {e}");
+            record.end = Some(RunEnd {
+                at: now().rfc3339,
+                outcome: Outcome::Failed {
+                    error: error.clone(),
+                },
+            });
+            let _ = write_record(&file, &record);
+            return Err(failed(error));
+        }
+    };
+    record.pid = Some(agent.id());
+    if let Err(e) = write_record(&file, &record) {
+        let _ = killpg(group, Signal::SIGKILL);
+        let _ = agent.wait();
+        let _ = watchdog.wait();
+        return Err(failed(format!("could not write {}: {e}", path.display())));
+    }
+
+    // The prompt, from a thread: an agent that never reads its stdin
+    // mustn't stop the run from going live.
+    let prompt = req.prompt.clone();
+    let stdin = agent.stdin.take();
+    let feeder = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(prompt.as_bytes());
+        }
+    });
+
+    let line = serde_json::to_string(&record).expect("records serialize");
+    say(&format!("{READY}{line}"));
+
+    let status = agent.wait();
+    // Whatever the agent left running in the worktree goes with it, and the
+    // watchdog with them. The watchdog isn't reaped until after this, so the
+    // group id is still this run's.
+    let _ = killpg(group, Signal::SIGKILL);
+    let _ = watchdog.wait();
+    drop(watchdog_pipe);
+    let _ = feeder.join();
+
+    let outcome = if marker.exists() {
+        Outcome::StoppedByUser
+    } else {
+        outcome(status)
+    };
+    let _ = fs::remove_file(&marker);
+    record.end = Some(RunEnd {
+        at: now().rfc3339,
+        outcome,
+    });
+    write_record(&file, &record)
+        .map_err(|e| failed(format!("could not write {}: {e}", path.display())))?;
+    // Exiting closes the file, which frees the lock.
+    Ok(())
+}
+
+/// Runs the watchdog: waits for end-of-file on `input` (its supervisor
+/// died, or ended the run), then ends its process group.
+pub fn watchdog(mut input: impl Read) -> i32 {
+    let mut blocked = SigSet::empty();
+    for s in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+        blocked.add(s);
+    }
+    let _ = sigprocmask(SigmaskHow::SIG_BLOCK, Some(&blocked), None);
+    let mut sink = [0u8; 256];
+    loop {
+        match input.read(&mut sink) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    let group = getpgrp();
+    let _ = killpg(group, Signal::SIGTERM);
+    std::thread::sleep(WATCHDOG_GRACE);
+    let _ = killpg(group, Signal::SIGKILL);
+    0
+}

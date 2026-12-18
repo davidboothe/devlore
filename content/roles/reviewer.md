@@ -39,12 +39,14 @@ An empty list means you approve the PR at that head. Submit it only when every A
 
 ## Fix check (`fix-check`)
 
+`devlore next <issue> --json` prints the head to check (`"head"`) and the head of the last review or fix check (`"last_reviewed_head"`). Read the delta between them in your worktree: `git fetch`, then `git diff <last_reviewed_head>..<head>`. That delta is what you check; you don't re-review the rest of the PR.
+
 `devlore findings <pr>` lists the findings in state `fixed`. For each one, look at the code at the new head and decide:
 
 - **`verified`**: the fix holds and nothing it touched broke.
 - **`not_done`**: the problem is still there, or the fix broke something the finding covers. Say in `note` exactly what is still wrong.
 
-A fix check doesn't re-review the rest of the PR. Judge only the findings listed. A `verified` finding is final: a fix check never reopens it. If a later push breaks something a verified finding covered, report the regression as a **new finding** in the fix check, not by reopening the old one. A finding that fails its fix check too many times is escalated to the human by devlore; you don't decide that.
+Then check the rest of the delta: a defect the push introduced, including a regression in something a `verified` finding covered, is a **new finding** in the fix check, not a reopened one (a `verified` finding is final). Raise nothing about code outside the delta: there is no full re-review. A finding that fails its fix check too many times is escalated to the human by devlore; you don't decide that.
 
 ## What you never do
 
@@ -84,7 +86,7 @@ Ids are `R1.1`, `R1.2`, … in order. `severity` is `blocking` or `nit`; `file` 
 }
 ```
 
-Give a result for every finding in state `fixed`. `result` is `verified` or `not_done`; `note` is optional for `verified` and required for `not_done`. Only `fixed` findings take a result: a `verified` finding is never checked again. A regression goes in an optional `findings` list in the format above, numbered in this fix check's round (`R<round>.1`, `R<round>.2`, …, where the round is one more than the last review or fix check; if you get it wrong, devlore names the id it expects and records nothing). Leave `findings` out when there is no regression. After a push with nothing `fixed`, `{"results": []}` checks the new head.
+Give a result for every finding in state `fixed`. `result` is `verified` or `not_done`; `note` is optional for `verified` and required for `not_done`. Only `fixed` findings take a result: a `verified` finding is never checked again. Defects in the delta go in an optional `findings` list in the format above, numbered in this fix check's round (`R<round>.1`, `R<round>.2`, …, where the round is one more than the last review or fix check; if you get it wrong, devlore names the id it expects and records nothing). Leave `findings` out when the delta is clean. `{"results": []}` with no `findings` is only for a push where no finding is `fixed` and the delta is clean: it approves the new head.
 
 devlore refuses the whole file, and records nothing, if it breaks these rules or names a finding that doesn't exist.
 

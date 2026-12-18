@@ -109,6 +109,10 @@ pub struct RunRole {
     pub pr: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// Reviewer `fix-check`: the head of the last review or fix check. The
+    /// reviewer checks the diff from it to `head`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_head: Option<String>,
     /// The findings to work on: to respond to, rule on, fix or fix-check.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<String>,
@@ -344,6 +348,7 @@ pub(crate) fn route(ctx: &Context<'_>, escalations: bool) -> Action {
             head: open_pr.map(|p| p.head.clone()),
             findings: Vec::new(),
             checks: Vec::new(),
+            last_reviewed_head: None,
         }
     };
     let ids = |list: Vec<&super::reduce::FindingState>| -> Vec<String> {
@@ -405,6 +410,7 @@ pub(crate) fn route(ctx: &Context<'_>, escalations: bool) -> Action {
     let fixed = build.with_status(FindingStatus::Fixed);
     if !fixed.is_empty() {
         let mut r = run(Role::Reviewer, Some(Mode::FixCheck));
+        r.last_reviewed_head = build.last_reviewed_head.clone();
         r.findings = ids(fixed);
         return Action::RunRole(r);
     }
@@ -425,7 +431,9 @@ pub(crate) fn route(ctx: &Context<'_>, escalations: bool) -> Action {
         return Action::RunRole(r);
     }
     if build.review_approved_at() != Some(pr.head.as_str()) {
-        return Action::RunRole(run(Role::Reviewer, Some(Mode::FixCheck)));
+        let mut r = run(Role::Reviewer, Some(Mode::FixCheck));
+        r.last_reviewed_head = build.last_reviewed_head.clone();
+        return Action::RunRole(r);
     }
 
     // 10. QA.

@@ -150,9 +150,12 @@ fn drift_check_runs_once_per_hash_and_major_asks_the_human() {
     );
     assert_eq!(describe(&minor.next().to_json()), "developer build");
 
-    // Drift check off: straight to the build.
+    // Drift check off, in the worktree and on the target branch: straight
+    // to the build. (Either one turning it on is enough.)
     let mut off = approved.clone();
     off.config.workflow.as_mut().unwrap().drift_check = Some(false);
+    assert_eq!(describe(&off.next().to_json()), "drift-check");
+    off.policy.workflow.as_mut().unwrap().drift_check = Some(false);
     assert_eq!(describe(&off.next().to_json()), "developer build");
 }
 
@@ -1250,4 +1253,68 @@ fn a_milestones_human_caps_the_issues_agent() {
     // Without the milestone's word, the issue may opt in.
     let r = resolve_merger(&p, "main", None, merger("agent"));
     assert_eq!(r.merger, Merger::Agent);
+}
+
+/// Drift is a merge precondition, as in `next`: no drift check at the
+/// current spec hash fails the spec gate; unresolved major drift fails the
+/// escalation gate. The awaiting-merge guard checks the same.
+#[test]
+fn drift_fails_the_spec_or_escalation_gate() {
+    let fail = |w: &World| -> Vec<(Gate, String)> {
+        w.gates()
+            .into_iter()
+            .filter(|g| !g.pass)
+            .map(|g| (g.gate, g.text))
+            .collect()
+    };
+    let guards = |w: &World| -> Vec<Guard> {
+        w.with_context(|ctx| check_stage(Stage::AwaitingMerge, ctx))
+            .err()
+            .unwrap_or_default()
+            .iter()
+            .map(|g| g.guard)
+            .collect()
+    };
+    let h8 = &H1[..8];
+    let pass = all_gates_pass();
+    assert!(fail(&pass).is_empty());
+
+    // The drift check record is gone: no drift check at this hash.
+    let mut none = World::new(&History::parse(CLEAN_PASS));
+    let h = History::parse(CLEAN_PASS);
+    for step in &h.steps {
+        let is_drift = step
+            .get("comment")
+            .and_then(|c| c.get("kind"))
+            .and_then(Value::as_str)
+            == Some("drift");
+        if !is_drift {
+            none.apply(step);
+        }
+        if step.get("label").and_then(Value::as_str) == Some("qa pass") {
+            break;
+        }
+    }
+    assert_eq!(
+        fail(&none),
+        [(
+            Gate::SpecApproved,
+            format!("spec #42 approved at {h8}, but no drift check at {h8}")
+        )]
+    );
+    assert_eq!(guards(&none), [Guard::DriftResolved]);
+
+    // Major drift no human resolved.
+    let mut major = pass.clone();
+    major.apply(
+        &json!({"comment": {"author": "agent", "kind": "drift", "hash": H1, "verdict": "major"}}),
+    );
+    assert_eq!(
+        fail(&major),
+        [(
+            Gate::NoOpenEscalation,
+            format!("open escalation: major drift at {h8} unresolved")
+        )]
+    );
+    assert_eq!(guards(&major), [Guard::DriftResolved]);
 }

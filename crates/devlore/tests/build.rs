@@ -60,7 +60,7 @@ extends: base
 identities:
   agent: {{ user: agent }}
   reviewer: {{ user: reviewer }}
-workflow: {{ qa: false }}
+workflow: {{ qa: false, drift_check: false }}
 merge:
   method: squash
   rules:
@@ -840,6 +840,60 @@ fn every_gate_failing_in_turn_refuses_the_merge_and_leaves_the_pr_open() {
         );
     }
 
+    // The target branch turns the drift check on, and there is none at the
+    // current spec hash: the spec gate fails.
+    {
+        let w = world(QA_OFF, &main_yaml("agent", ""));
+        let (n, pr) = w.approved_pr();
+        let on = main_yaml("agent", "").replace(
+            "workflow: { qa: false, drift_check: false }",
+            "workflow: { qa: false, drift_check: true }",
+        );
+        w.hub.put_file("main", CONFIG, &on).unwrap();
+        let hash8 = &body_hash(&w.agent.issue_get(n).unwrap().body)[..8];
+        let r = w.merge(pr);
+        assert_refused_on(&w, pr, &r, &[&format!("but no drift check at {hash8}")]);
+    }
+
+    // Major drift no human resolved: the escalation gate fails.
+    {
+        let w = world(
+            "workflow: { drift_check: true, qa: false }\n",
+            &main_yaml("agent", ""),
+        );
+        let n = w.approved_issue();
+        let drift = |verdict| {
+            ok(build_cmd::drift_submit(
+                &w.agent,
+                &w.config,
+                POLICY,
+                n,
+                verdict,
+                &notes("Checked."),
+            ))
+        };
+        drift(DriftVerdict::Minor);
+        w.hub
+            .branch_with_commit(BRANCH, "main", "app/export.ts", 100)
+            .unwrap();
+        ok(build_cmd::pr_open(
+            &w.agent, &w.config, POLICY, n, BRANCH, None, None,
+        ));
+        let pr = n + 1;
+        w.review(pr, json!([]));
+        drift(DriftVerdict::Major);
+        let hash8 = &body_hash(&w.agent.issue_get(n).unwrap().body)[..8];
+        let r = w.merge(pr);
+        assert_refused_on(
+            &w,
+            pr,
+            &r,
+            &[&format!(
+                "open escalation: major drift at {hash8} unresolved"
+            )],
+        );
+    }
+
     // The forge says the PR conflicts.
     {
         let w = world(QA_OFF, &main_yaml("agent", ""));
@@ -1111,7 +1165,8 @@ fn a_push_between_the_gate_check_and_the_merge_fails_with_head_moved() {
     assert_eq!(
         w.next_json(n),
         json!({"action": "run-role", "role": "reviewer", "mode": "fix-check",
-               "agent": "codex", "via": "launcher", "issue": n, "pr": pr, "head": new})
+               "agent": "codex", "via": "launcher", "issue": n, "pr": pr, "head": new,
+               "last_reviewed_head": abc})
     );
 }
 
@@ -1324,6 +1379,7 @@ Merger for main: human (rule `main` in .devlore/config.yaml on main)",
 fn next_prints_two_lines_for_people_and_never_writes() {
     let w = world(QA_OFF, &main_yaml("human", ""));
     let (n, pr) = w.with_pr();
+    let reviewed = w.head(pr);
     w.review(
         pr,
         json!([
@@ -1367,7 +1423,7 @@ fn next_prints_two_lines_for_people_and_never_writes() {
     assert_eq!(
         json1,
         format!(
-            "{{ \"action\": \"run-role\", \"role\": \"reviewer\", \"mode\": \"fix-check\", \"agent\": \"codex\", \"via\": \"launcher\", \"issue\": {n}, \"pr\": {pr}, \"head\": \"{head}\", \"findings\": [\"R1.1\", \"R1.3\"] }}\n"
+            "{{ \"action\": \"run-role\", \"role\": \"reviewer\", \"mode\": \"fix-check\", \"agent\": \"codex\", \"via\": \"launcher\", \"issue\": {n}, \"pr\": {pr}, \"head\": \"{head}\", \"last_reviewed_head\": \"{reviewed}\", \"findings\": [\"R1.1\", \"R1.3\"] }}\n"
         )
     );
     assert_eq!(w.writes(n, pr), before);
@@ -1455,7 +1511,7 @@ fn local_presets_of_the_target_branch_are_read_from_that_branch() {
     let main = format!("version: 1\nextends: ./presets/house.yaml\n{IDENTITIES}");
     let house_human = "\
 extends: base
-workflow: { qa: false }
+workflow: { qa: false, drift_check: false }
 merge:
   rules:
     - { target: main, merger: human }
@@ -1753,4 +1809,38 @@ fn pr_open_refuses_a_base_other_than_the_default_branch() {
         Some("main"),
         None,
     ));
+}
+
+/// QA waits for the blockers, and says which.
+#[test]
+fn qa_submit_names_the_unresolved_blockers() {
+    let w = world(QA_ON, &main_yaml("human", ""));
+    let (n, pr) = w.with_pr();
+    w.review(
+        pr,
+        json!([finding(
+            "R1.1",
+            "blocking",
+            42,
+            "Zip entries use title, not slug"
+        )]),
+    );
+    let before = w.writes(n, pr);
+    let r = run(build_cmd::qa_submit(
+        &w.agent,
+        &w.config,
+        POLICY,
+        pr,
+        &w.head(pr),
+        QaVerdict::Pass,
+        &notes("Looks fine."),
+    ));
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr
+            .contains("unresolved blocking findings (R1.1 is open)"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(w.writes(n, pr), before);
 }

@@ -181,6 +181,7 @@ pub fn guards_for(stage: Stage) -> &'static [Guard] {
         ],
         Stage::AwaitingMerge => &[
             SpecApproved,
+            DriftResolved,
             PrOpen,
             ReviewApprovedAtHead,
             BlockingResolved,

@@ -312,7 +312,18 @@ pub fn gates(ctx: &Context<'_>, expected_head: &str) -> Vec<GateResult> {
 
     // Spec.
     let approved = ctx.spec.approval.as_ref().map(|a| a.hash.as_str());
-    if ctx.spec_approved() {
+    let hash8 = short(ctx.current_hash, 8);
+    if ctx.spec_approved() && ctx.drift_check() && build.drift_at(ctx.current_hash).is_none() {
+        // The drift check is part of building an approved spec.
+        push(
+            Gate::SpecApproved,
+            false,
+            format!(
+                "spec #{} approved at {hash8}, but no drift check at {hash8}",
+                ctx.issue
+            ),
+        );
+    } else if ctx.spec_approved() {
         let at = short(approved.unwrap_or(ctx.current_hash), 8);
         push(
             Gate::SpecApproved,
@@ -417,12 +428,17 @@ pub fn gates(ctx: &Context<'_>, expected_head: &str) -> Vec<GateResult> {
         );
     }
 
-    // Escalations.
+    // Escalations, and major drift no human resolved (it asks the human
+    // the same way).
     let open = build.open_escalations(ctx.fix_check_limit());
-    if open.is_empty() {
+    let drift = build.drift_unresolved(ctx.current_hash);
+    if open.is_empty() && !drift {
         push(Gate::NoOpenEscalation, true, "no open escalation".into());
     } else {
-        let list: Vec<String> = open.iter().map(|e| e.summary()).collect();
+        let mut list: Vec<String> = open.iter().map(|e| e.summary()).collect();
+        if drift {
+            list.push(format!("major drift at {hash8} unresolved"));
+        }
         push(
             Gate::NoOpenEscalation,
             false,

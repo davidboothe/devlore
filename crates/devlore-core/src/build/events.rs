@@ -9,13 +9,13 @@
 //! | --- | --- | --- | --- |
 //! | `pr_open` | [`PrOpen`] | agent identity (`pr open`) | issue |
 //! | `drift` | [`Drift`] | an identity (`drift submit`) | issue |
-//! | `escalation` | [`Escalation`] | `open`: an identity; `resolve`: a human (`escalation resolve`) | issue |
-//! | `review` | [`Review`] | an identity (`review submit`) | PR |
+//! | `escalation` | [`Escalation`] | `open`: an identity; `resolve`: a human, or the agent identity with `"via":"chat"` (`escalation resolve --by`) | issue |
+//! | `review` | [`Review`] | the reviewer identity (`review submit`) | PR |
 //! | `response` | [`Response`] | an identity (`review respond`) | PR |
-//! | `ruling` | [`Rulings`] | an identity (`ruling submit`) | PR |
-//! | `fix_check` | [`FixCheck`] | an identity (`fixcheck submit`) | PR |
+//! | `ruling` | [`Rulings`] | the reviewer identity (`ruling submit`) | PR |
+//! | `fix_check` | [`FixCheck`] | the reviewer identity (`fixcheck submit`) | PR |
 //! | `qa` | [`Qa`] | an identity (`qa submit`) | PR |
-//! | `merge_approval` | [`MergeApproval`] | a human (`pr approve`) | PR |
+//! | `merge_approval` | [`MergeApproval`] | a human, or the agent identity with `"via":"chat"` (`pr approve --head`) | PR |
 
 use std::collections::BTreeMap;
 use std::fmt;

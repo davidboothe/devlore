@@ -113,13 +113,17 @@ impl Context<'_> {
             .unwrap_or(DEFAULT_FIX_CHECK_LIMIT)
     }
 
-    /// `workflow.drift_check` from the worktree config.
+    /// The drift check runs when either the worktree's or the target
+    /// branch's `workflow.drift_check` says so, as for QA: a PR can't turn
+    /// off its own drift check.
     pub fn drift_check(&self) -> bool {
-        self.config
-            .workflow
-            .as_ref()
-            .and_then(|w| w.drift_check)
-            .unwrap_or(false)
+        let on = |c: &Config| {
+            c.workflow
+                .as_ref()
+                .and_then(|w| w.drift_check)
+                .unwrap_or(false)
+        };
+        on(self.config) || on(self.policy)
     }
 
     /// QA runs when either the worktree's or the target branch's

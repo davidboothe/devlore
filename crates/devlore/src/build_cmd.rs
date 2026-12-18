@@ -895,9 +895,10 @@ pub fn drift_submit(
 // ---------------------------------------------------------------------------
 // reviewer
 
-/// `devlore review submit <pr> --findings f.json`: the one full review, at
-/// the PR head, as the reviewer identity, with an inline comment per
-/// finding.
+/// `devlore review submit <pr> --head <sha> --findings f.json`: the one
+/// full review, at the head the reviewer saw (refused if the PR has moved
+/// on), as the reviewer identity (the only account whose reviews count),
+/// with an inline comment per finding.
 #[allow(clippy::too_many_arguments)]
 pub fn review_submit(
     agent: &dyn Forge,
@@ -944,8 +945,9 @@ pub fn review_submit(
     })
 }
 
-/// `devlore fixcheck submit <pr> --file fc.json`: a fix check at the PR
-/// head, in the PR's next round.
+/// `devlore fixcheck submit <pr> --head <sha> --file fc.json`: a fix check
+/// at the head the reviewer saw (refused if the PR has moved on), in the
+/// PR's next round, as the reviewer identity.
 #[allow(clippy::too_many_arguments)]
 pub fn fixcheck_submit(
     agent: &dyn Forge,
@@ -1099,8 +1101,9 @@ pub fn ruling_submit(
 // ---------------------------------------------------------------------------
 // qa
 
-/// `devlore qa submit <pr> --verdict pass|fail --notes qa.md`: QA at the PR
-/// head, which the reviewer must have approved.
+/// `devlore qa submit <pr> --head <sha> --verdict pass|fail --notes qa.md`:
+/// QA at the head QA tested (refused if the PR has moved on), which the
+/// reviewer must have approved with no blocking finding unresolved.
 pub fn qa_submit(
     agent: &dyn Forge,
     config: &Config,
@@ -1113,13 +1116,24 @@ pub fn qa_submit(
     let text = notes_text(notes)?;
     let g = gather_pr(agent, config, policy, pr)?;
     let head = pinned_head(&g, head)?;
-    if g.build.review_approved_at() != Some(head.as_str())
-        || !g.build.unresolved_blocking().is_empty()
-    {
+    if g.build.review_approved_at() != Some(head.as_str()) {
         return Err(fail(format!(
             "the reviewer hasn't approved PR #{pr} at {}: QA runs at a reviewed head; \
              nothing was written",
             short(&head, HEAD)
+        )));
+    }
+    let blockers: Vec<String> = g
+        .build
+        .unresolved_blocking()
+        .iter()
+        .map(|f| format!("{} is {}", f.finding.id, f.status))
+        .collect();
+    if !blockers.is_empty() {
+        return Err(fail(format!(
+            "PR #{pr} has unresolved blocking findings ({}): QA runs once they are \
+             verified or dropped; nothing was written",
+            blockers.join(", ")
         )));
     }
     let who = role_agent(config, QA_ROLE);
@@ -1152,9 +1166,9 @@ pub fn qa_submit(
 // ---------------------------------------------------------------------------
 // human, via agent
 
-/// `devlore pr approve <pr> --by <login>`: the human's merge approval given
-/// in chat, pinned to the PR head, written by the agent identity with
-/// `"via":"chat"`.
+/// `devlore pr approve <pr> --head <sha> --by <login>`: the human's merge
+/// approval given in chat, pinned to the head the human saw (refused if the
+/// PR has moved on), written by the agent identity with `"via":"chat"`.
 pub fn pr_approve(
     agent: &dyn Forge,
     config: &Config,
@@ -1282,9 +1296,25 @@ impl serde_json::ser::Formatter for Spaced {
 
 /// `next --json`'s line for an action.
 pub fn action_json(action: &Action) -> String {
+    next_json(action, None)
+}
+
+/// What `next --json` prints: the action's fields, then `warning` when
+/// there is one. Serialized through serde (a `serde_json::Value` would
+/// sort the keys, losing the Visual's order: `action` first).
+#[derive(serde::Serialize)]
+struct NextJson<'a> {
+    #[serde(flatten)]
+    action: &'a Action,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'a str>,
+}
+
+fn next_json(action: &Action, warning: Option<&str>) -> String {
     let mut out = Vec::new();
     let mut ser = serde_json::Serializer::with_formatter(&mut out, Spaced);
-    serde::Serialize::serialize(action, &mut ser).expect("actions serialize");
+    serde::Serialize::serialize(&NextJson { action, warning }, &mut ser)
+        .expect("actions serialize");
     String::from_utf8(out).expect("JSON is UTF-8")
 }
 
@@ -1306,13 +1336,7 @@ pub fn next_cmd(
         )
     });
     let stdout = if json {
-        let mut text = action_json(&action);
-        if let Some(w) = &bootstrap {
-            let w = serde_json::to_string(w).expect("a string serializes");
-            text.truncate(text.len() - 2);
-            text.push_str(&format!(", \"warning\": {w} }}"));
-        }
-        format!("{text}\n")
+        format!("{}\n", next_json(&action, bootstrap.as_deref()))
     } else {
         let mut line = format!("#{n} {} · stage {}", g.issue.title, stage(&ctx));
         if let Some(pr) = &g.pr {

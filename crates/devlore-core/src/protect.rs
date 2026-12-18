@@ -337,18 +337,27 @@ pub fn desired(config: &Config, humans: &[String]) -> Result<Desired, DesiredErr
                 bypass: BTreeSet::new(),
             }
         } else {
+            // The agent merges too: `devlore pr merge` is the one merge
+            // path (ADR 0008), and it runs as the agent identity. What the
+            // forge holds it to is the humans' own approval.
+            let mut mergers = people.clone();
+            mergers.insert(agent.clone());
             BranchProtection {
                 pattern,
                 // No direct pushes at all: everything reaches the branch
                 // through a PR a human approved, even a push made with a
                 // human's own git credentials.
                 push: Allow::no_one(),
-                merge: Allow::Only(people.clone()),
+                merge: Allow::Only(mergers),
                 required_approvals: 1,
                 approvers: Allow::Only(people),
                 dismiss_stale_approvals: true,
                 block_on_rejected_reviews: true,
-                require_last_push_approval: true,
+                // Not asked for: agents push with the human's git
+                // credentials, so the human is the last pusher and could
+                // never approve (and the agent account, the PR's author,
+                // can't either). Kept when a human turned it on.
+                require_last_push_approval: false,
                 require_code_owner_review: false,
                 allow_force_push: false,
                 allow_deletion: false,
@@ -570,12 +579,19 @@ pub fn drift(
     };
     let r = &t.result;
     let mut out = Vec::new();
-    if let Some(agent) = agent
-        && have.merge.allows(agent)
-        && !r.merge.allows(agent)
-    {
-        out.push("forge allows agent merges, config says human".to_string());
-    } else if have.merge != r.merge {
+    // An agent that may merge without a human's approval counting.
+    let unapproved = |p: &BranchProtection| {
+        agent.is_some_and(|a| {
+            p.merge.allows(a)
+                && (p.required_approvals == 0 || identities.iter().any(|i| p.approvers.allows(i)))
+        })
+    };
+    if unapproved(have) && !unapproved(r) {
+        out.push(
+            "forge lets agents merge without a human's approval, config says human".to_string(),
+        );
+    }
+    if have.merge != r.merge {
         out.push(format!("merges allowed for {}", have.merge));
     }
     if have.push != r.push {
@@ -641,12 +657,12 @@ mod tests {
         BranchProtection {
             pattern: "main".into(),
             push: Allow::no_one(),
-            merge: Allow::only(["david"]),
+            merge: Allow::only(["agent", "david"]),
             required_approvals: 1,
             approvers: Allow::only(["david"]),
             dismiss_stale_approvals: true,
             block_on_rejected_reviews: true,
-            require_last_push_approval: true,
+            require_last_push_approval: false,
             require_code_owner_review: false,
             allow_force_push: false,
             allow_deletion: false,
@@ -696,12 +712,13 @@ mod tests {
     #[test]
     fn stricter_settings_are_kept_and_loosening_is_refused() {
         let mut have = main_rule();
-        have.merge = Allow::only(["alice", "agent"]);
+        have.merge = Allow::only(["alice", "agent", "reviewer"]);
         have.required_approvals = 2;
         have.allow_force_push = false;
         let t = tighten(Some(&have), &main_rule(), &ids());
-        // The agent loses merge rights; alice keeps hers; david isn't added.
-        assert_eq!(t.result.merge, Allow::only(["alice"]));
+        // The reviewer identity loses merge rights; the agent keeps its
+        // (main lets it merge); alice keeps hers; david isn't added.
+        assert_eq!(t.result.merge, Allow::only(["agent", "alice"]));
         assert_eq!(t.result.required_approvals, 2);
         assert!(
             t.refused.iter().any(|r| r.contains("not adding david")),
@@ -725,11 +742,35 @@ mod tests {
     }
 
     #[test]
+    fn tightening_keeps_last_push_approval_a_human_turned_on_and_never_turns_it_on() {
+        let t = tighten(None, &main_rule(), &ids());
+        assert!(!t.result.require_last_push_approval);
+        let mut have = main_rule();
+        have.require_last_push_approval = true;
+        let t = tighten(Some(&have), &main_rule(), &ids());
+        assert!(t.result.require_last_push_approval);
+    }
+
+    #[test]
     fn drift_names_agent_merges_first() {
         let mut have = main_rule();
-        have.merge = Allow::Anyone;
+        have.required_approvals = 0;
         let d = drift(Some(&have), &main_rule(), &ids(), Some("agent"));
-        assert_eq!(d, ["forge allows agent merges, config says human"]);
+        assert_eq!(
+            d,
+            [
+                "forge lets agents merge without a human's approval, config says human",
+                "0 required approvals, config needs 1"
+            ]
+        );
+        // The reviewer identity's approval counting is as loose.
+        let mut have = main_rule();
+        have.approvers = Allow::only(["david", "reviewer"]);
+        let d = drift(Some(&have), &main_rule(), &ids(), Some("agent"));
+        assert_eq!(
+            d[0],
+            "forge lets agents merge without a human's approval, config says human"
+        );
         assert!(drift(Some(&main_rule()), &main_rule(), &ids(), Some("agent")).is_empty());
         assert_eq!(drift(None, &main_rule(), &ids(), None), ["not protected"]);
     }
@@ -794,7 +835,9 @@ mod tests {
         let patterns: Vec<&str> = d.rules.iter().map(|r| r.pattern.as_str()).collect();
         assert_eq!(patterns, ["milestone/*", "main", "release"]);
         assert_eq!(d.rules[0].merge, Allow::only(["bot", "david"]));
-        assert_eq!(d.rules[1].merge, Allow::only(["david"]));
+        assert_eq!(d.rules[1].merge, Allow::only(["bot", "david"]));
+        assert_eq!(d.rules[1].approvers, Allow::only(["david"]));
+        assert!(!d.rules[1].require_last_push_approval);
         assert_eq!(d.rules[1].push, Allow::no_one());
         assert_eq!(d.rules[1].required_approvals, 1);
         // allow_agent_when: protected as an agent rule.

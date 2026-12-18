@@ -1012,9 +1012,13 @@ impl Forge for GitHubForge {
     }
 
     fn protection_get(&self, pattern: &str) -> Result<Option<BranchProtection>> {
-        Ok(self
-            .ruleset(pattern)?
-            .and_then(|r| protect::from_ruleset(pattern, &r)))
+        let Some(ruleset) = self.ruleset(pattern)? else {
+            return Ok(None);
+        };
+        // `~DEFAULT_BRANCH` in the includes covers the pattern only when
+        // it names the default branch.
+        let default = self.repo_info()?.default_branch;
+        Ok(protect::from_ruleset(pattern, Some(&default), &ruleset))
     }
 
     fn protection_overlaps(&self, _pattern: &str) -> Result<Vec<String>> {

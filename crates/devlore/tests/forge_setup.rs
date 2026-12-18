@@ -273,7 +273,10 @@ fn protect_writes_the_merge_rules_and_running_again_changes_nothing() {
     let out = w.setup(true);
     assert!(out.success, "{}", out.stdout);
     let main = w.david.protection_get("main").unwrap().unwrap();
-    assert_eq!(main.merge, Allow::only(["david"]));
+    // The agent merges through devlore (ADR 0008); only the human's
+    // approval counts, and the reviewer identity can't merge.
+    assert_eq!(main.merge, Allow::only(["agent", "david"]));
+    assert!(!main.merge.allows("reviewer"));
     assert_eq!(main.push, Allow::no_one());
     assert_eq!(main.approvers, Allow::only(["david"]));
     assert_eq!(main.required_approvals, 1);
@@ -305,14 +308,20 @@ fn protect_writes_the_merge_rules_and_running_again_changes_nothing() {
 fn protect_never_loosens_and_says_what_it_kept() {
     let w = world();
     // An admin set main stricter than devlore would: two approvals, and
-    // merges by alice only (plus the agent, which devlore takes away).
-    let mut strict = main_rule(Allow::only(["alice", "agent"]));
+    // merges by alice (and the agent) only, plus the reviewer identity,
+    // which devlore takes away.
+    let mut strict = main_rule(Allow::only(["alice", "agent", "reviewer"]));
     strict.required_approvals = 2;
     strict.allow_force_push = false;
     w.hub.set_protection(strict);
     let out = forge_cmd::protect_cmd(&w.david, &w.config, POLICY, &[]).unwrap();
     let main = w.david.protection_get("main").unwrap().unwrap();
-    assert_eq!(main.merge, Allow::only(["alice"]), "{}", out.stdout);
+    assert_eq!(
+        main.merge,
+        Allow::only(["agent", "alice"]),
+        "{}",
+        out.stdout
+    );
     assert_eq!(main.required_approvals, 2);
     assert!(out.stdout.contains("! main: "), "{}", out.stdout);
     assert!(
@@ -486,8 +495,9 @@ fn doctor_reports_loosened_protection_and_a_target_config_without_identities() {
     let out = doctor(&w, vec![token("agent", &w.agent), token("human", &w.david)]);
     assert!(
         out.stdout.contains(
-            "! main: forge allows agent merges, config says human; direct pushes allowed for \
-             anyone with write access"
+            "! main: forge lets agents merge without a human's approval, config says human; \
+             merges allowed for anyone with write access; direct pushes allowed for anyone \
+             with write access"
         ),
         "{}",
         out.stdout
@@ -593,7 +603,8 @@ fn doctor_on_github_warns_that_merges_are_not_restricted_without_code_owner_revi
     let main = w.david.protection_get("main").unwrap().unwrap();
     assert_eq!(main.push, Allow::no_one());
     assert_eq!(main.merge, Allow::Anyone);
-    assert!(main.require_last_push_approval);
+    // Never turned on: it would deadlock (the human pushes for agents).
+    assert!(!main.require_last_push_approval);
     let tokens = vec![token("agent", &w.agent), token("human", &w.david)];
     let text = doctor(&w, tokens).stdout;
     assert!(

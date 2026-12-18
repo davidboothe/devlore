@@ -1742,10 +1742,20 @@ fn protection_apply_creates_a_ruleset_then_updates_it_in_place() {
     rule.push = crate::types::Allow::no_one();
     rule.required_approvals = 1;
     rule.dismiss_stale_approvals = true;
-    rule.require_last_push_approval = true;
+    // What devlore asks for on a `human` rule: no last-push approval (it
+    // would deadlock: agents push with the human's credentials).
+    rule.require_last_push_approval = false;
     rule.allow_force_push = false;
     rule.allow_deletion = false;
     let full = protect::ruleset_body(&rule, None);
+    assert_eq!(
+        full["rules"][2]["parameters"]["require_last_push_approval"],
+        false
+    );
+    assert_eq!(
+        full["rules"][2]["parameters"]["required_approving_review_count"],
+        1
+    );
     let mut stored = full.clone();
     stored["id"] = json!(42);
     script
@@ -1771,6 +1781,11 @@ fn protection_apply_creates_a_ruleset_then_updates_it_in_place() {
         )
         .expect(
             Method::Get,
+            REPO,
+            Reply::json(200, json!({ "default_branch": "main" })),
+        )
+        .expect(
+            Method::Get,
             &format!("{REPO}/rulesets?includes_parents=false&per_page=100"),
             Reply::json(200, json!([{ "id": 42, "name": "devlore: main" }])),
         )
@@ -1789,7 +1804,7 @@ fn protection_apply_creates_a_ruleset_then_updates_it_in_place() {
     assert_eq!(body_json(&script.requests()[1]), full);
     assert_eq!(f.protection_get("main").unwrap(), Some(rule.clone()));
     f.protection_apply(std::slice::from_ref(&rule)).unwrap();
-    assert_eq!(body_json(&script.requests()[6]), full);
+    assert_eq!(body_json(&script.requests()[7]), full);
     script.assert_done();
 }
 
@@ -1825,6 +1840,11 @@ fn a_ruleset_update_keeps_parameters_rules_and_refs_devlore_does_not_model() {
             &format!("{REPO}/rulesets/7"),
             Reply::json(200, stored.clone()),
         )
+        .expect(
+            Method::Get,
+            REPO,
+            Reply::json(200, json!({ "default_branch": "main" })),
+        )
         .expect(Method::Get, &rulesets, Reply::json(200, list))
         .expect(
             Method::Get,
@@ -1837,14 +1857,21 @@ fn a_ruleset_update_keeps_parameters_rules_and_refs_devlore_does_not_model() {
             Reply::json(200, json!({})),
         );
     let (f, _) = forge(&script);
-    let mut rule = f.protection_get("main").unwrap().unwrap();
-    assert_eq!(rule.required_approvals, 2);
-    assert!(rule.require_code_owner_review);
-    // devlore tightens what it models.
-    rule.require_last_push_approval = true;
-    rule.allow_force_push = false;
+    let have = f.protection_get("main").unwrap().unwrap();
+    assert_eq!(have.required_approvals, 2);
+    assert!(have.require_code_owner_review);
+    // devlore tightens what it models: the desired `human` rule, fitted to
+    // GitHub, merged with what the ruleset has.
+    let mut want = BranchProtection::none("main");
+    want.push = crate::types::Allow::no_one();
+    want.required_approvals = 1;
+    want.dismiss_stale_approvals = true;
+    want.allow_force_push = false;
+    want.allow_deletion = false;
+    let rule = devlore_core::protect::tighten(Some(&have), &want, &Default::default()).result;
+    assert!(!rule.require_last_push_approval);
     f.protection_apply(std::slice::from_ref(&rule)).unwrap();
-    let sent = body_json(&script.requests()[4]);
+    let sent = body_json(&script.requests()[5]);
     assert_eq!(
         sent["conditions"]["ref_name"],
         json!({ "include": ["refs/heads/main", "refs/heads/release"],
@@ -1857,7 +1884,7 @@ fn a_ruleset_update_keeps_parameters_rules_and_refs_devlore_does_not_model() {
     let params = &pr["parameters"];
     assert_eq!(params["required_approving_review_count"], 2);
     assert_eq!(params["require_code_owner_review"], true);
-    assert_eq!(params["require_last_push_approval"], true);
+    assert_eq!(params["require_last_push_approval"], false);
     assert_eq!(params["required_review_thread_resolution"], true);
     assert_eq!(params["required_reviewers"][0]["reviewer"]["id"], 4);
     assert_eq!(params["allowed_merge_methods"], json!(["squash"]));

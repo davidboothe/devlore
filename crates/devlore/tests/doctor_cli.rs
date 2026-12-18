@@ -16,9 +16,7 @@ use std::process::Output;
 use assert_cmd::Command;
 use devlore_core::event::{Event, EventKind};
 use devlore_forge::fake::FakeHub;
-use devlore_forge::{
-    ActorHeader, Allow, BranchProtection, Forge, NewComment, NewIssue, Permission,
-};
+use devlore_forge::{ActorHeader, BranchProtection, Forge, NewComment, NewIssue, Permission};
 use serde_json::{Map, Value};
 
 const CONTENT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../content");
@@ -217,7 +215,7 @@ fn doctor_on_the_broken_setup_prints_every_check_and_exits_1() {
     let hub = scene.hub();
     hub.set_issue_dependencies(false);
     let mut loose = hub.login("david").protection_get("main").unwrap().unwrap();
-    loose.merge = Allow::Anyone;
+    loose.required_approvals = 0;
     hub.set_protection(loose);
     let agent = hub.login("agent");
     let n = agent
@@ -253,7 +251,8 @@ fn doctor_on_the_broken_setup_prints_every_check_and_exits_1() {
         "Stubs       ! stub set v2 available, project has v1: run `devlore init --refresh`",
         "Tokens      ✓ agent (keychain)   ✓ reviewer (keychain)   ✓ human (keychain)",
         "✗ issue dependencies are disabled: Settings › Repository › Enable issue dependencies",
-        "! main: forge allows agent merges, config says human. Run `devlore forge protect`",
+        "! main: forge lets agents merge without a human's approval, config says human; 0 \
+         required approvals, config needs 1. Run `devlore forge protect`",
         "✗ codex: `codex` not on PATH (roles.reviewer.agent)",
         "Launcher    local  (orca CLI not on PATH)",
         "Presence    none   (orca CLI not on PATH)",

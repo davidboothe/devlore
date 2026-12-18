@@ -332,7 +332,7 @@ fn gitea_setup_reports_disabled_dependencies_and_exits_1() {
 // [#13-AC10]
 #[test]
 #[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
-fn gitea_protect_lets_only_humans_merge_main_and_the_agent_merge_milestones() {
+fn gitea_protect_makes_main_need_the_humans_native_approval_and_lets_the_agent_merge() {
     require_live();
     let live = Live::new(true);
     live.admin
@@ -348,7 +348,9 @@ fn gitea_protect_lets_only_humans_merge_main_and_the_agent_merge_milestones() {
 
     let main = live.protection("main");
     assert_eq!(main["enable_merge_whitelist"], true);
-    assert_eq!(main["merge_whitelist_usernames"], json!(["david"]));
+    // The agent merges through devlore (ADR 0008), so it is on the merge
+    // whitelist; only the human's approval counts.
+    assert_eq!(main["merge_whitelist_usernames"], json!(["agent", "david"]));
     assert_eq!(main["enable_push"], false);
     assert_eq!(main["required_approvals"], 1);
     assert_eq!(main["enable_approvals_whitelist"], true);
@@ -362,7 +364,7 @@ fn gitea_protect_lets_only_humans_merge_main_and_the_agent_merge_milestones() {
     assert!(!mergers.contains(&json!("reviewer")), "{milestone}");
 
     // The protection holds against the agent identity: it can't push to
-    // main, and can't merge its PR into main, even with the reviewer's
+    // main, and can't merge its PR into main with only the reviewer's
     // native approval.
     assert!(
         live.agent
@@ -396,8 +398,20 @@ fn gitea_protect_lets_only_humans_merge_main_and_the_agent_merge_milestones() {
     );
     let head = live.agent.pr_get(pr.number).unwrap().head_sha;
     let merged = live.agent.merge(pr.number, MergeMethod::Squash, &head);
-    assert!(merged.is_err(), "the agent merged into main: {merged:?}");
-    // The human's native approval counts, and the human may merge.
+    // The refusal is one `devlore pr merge` explains with the human's
+    // native approval as the remedy.
+    assert!(
+        matches!(
+            merged,
+            Err(devlore_forge::ForgeError::NotMergeable { .. }
+                | devlore_forge::ForgeError::Forbidden { .. })
+        ),
+        "the agent merged into main, or the refusal isn't one pr merge explains: {merged:?}"
+    );
+    // Once the human approved natively, the agent merges: what `devlore pr
+    // merge` does after its gates pass (the forge merge as the agent
+    // identity; driving the whole command live would need a full spec and
+    // review history).
     live.admin
         .review_submit(
             pr.number,
@@ -408,9 +422,9 @@ fn gitea_protect_lets_only_humans_merge_main_and_the_agent_merge_milestones() {
             },
         )
         .unwrap();
-    live.admin
+    live.agent
         .merge(pr.number, MergeMethod::Squash, &head)
-        .expect("the human merges once they approved");
+        .expect("the agent merges once the human approved natively");
 
     // Running again changes nothing.
     let again = forge_cmd::protect_cmd(&live.admin, &live.config(), POLICY, &[]).unwrap();
@@ -421,7 +435,7 @@ fn gitea_protect_lets_only_humans_merge_main_and_the_agent_merge_milestones() {
     );
     assert_eq!(
         live.protection("main")["merge_whitelist_usernames"],
-        json!(["david"])
+        json!(["agent", "david"])
     );
 }
 

@@ -88,10 +88,40 @@ fn excludes_own(pattern: &str, entry: &Value) -> bool {
     }
 }
 
+/// Whether include entry `entry` covers every ref `pattern` names:
+/// `refs/heads/<pattern>` itself, `~ALL`, `~DEFAULT_BRANCH` when the
+/// pattern is the default branch, or a glob that matches the pattern
+/// (with `*` kept within one path segment: stricter than GitHub may be).
+fn includes_own(pattern: &str, default_branch: Option<&str>, entry: &Value) -> bool {
+    let own = format!("refs/heads/{pattern}");
+    match entry.as_str() {
+        Some("~ALL") => true,
+        Some("~DEFAULT_BRANCH") => default_branch == Some(pattern),
+        Some(e) if e == own => true,
+        Some(e) => devlore_core::protect::gitea_rule_matches(e, &own) == Some(true),
+        None => false,
+    }
+}
+
 /// The protection a full ruleset (`GET /rulesets/{id}`) gives `pattern`;
 /// `None` when it isn't enforced.
-pub(crate) fn from_ruleset(pattern: &str, ruleset: &Value) -> Option<BranchProtection> {
+pub(crate) fn from_ruleset(
+    pattern: &str,
+    default_branch: Option<&str>,
+    ruleset: &Value,
+) -> Option<BranchProtection> {
     if ruleset["enforcement"].as_str() != Some("active") {
+        return None;
+    }
+    // A ruleset for tags or pushes, or one whose includes don't cover the
+    // pattern's refs, doesn't protect it.
+    if ruleset["target"].as_str() != Some("branch") {
+        return None;
+    }
+    let covered = ruleset["conditions"]["ref_name"]["include"]
+        .as_array()
+        .is_some_and(|inc| inc.iter().any(|r| includes_own(pattern, default_branch, r)));
+    if !covered {
         return None;
     }
     // A ruleset that excludes (any of) the pattern's own refs doesn't
@@ -254,13 +284,15 @@ mod tests {
             body["conditions"]["ref_name"]["include"][0],
             "refs/heads/main"
         );
-        assert_eq!(from_ruleset("main", &body), Some(main_rule()));
+        assert_eq!(from_ruleset("main", Some("main"), &body), Some(main_rule()));
     }
 
     #[test]
     fn unmodelled_rules_and_bypass_actors_are_kept() {
         let existing = json!({
             "enforcement": "active",
+            "target": "branch",
+            "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
             "rules": [
                 { "type": "required_signatures" },
                 { "type": "pull_request", "parameters": { "required_approving_review_count": 2,
@@ -268,7 +300,7 @@ mod tests {
             ],
             "bypass_actors": [{ "actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "pull_request" }]
         });
-        let mut p = from_ruleset("main", &existing).unwrap();
+        let mut p = from_ruleset("main", Some("main"), &existing).unwrap();
         assert_eq!(p.required_approvals, 2);
         assert_eq!(
             p.bypass.iter().next().unwrap(),
@@ -297,13 +329,18 @@ mod tests {
         for exclude in ["refs/heads/main", "refs/heads/ma*", "~DEFAULT_BRANCH"] {
             let existing = json!({
                 "enforcement": "active",
+                "target": "branch",
                 "conditions": { "ref_name": {
                     "include": ["refs/heads/main"],
                     "exclude": [exclude, "refs/heads/dev"] } },
                 "rules": [], "bypass_actors": []
             });
             // Read as unprotected: devlore tightens it.
-            assert_eq!(from_ruleset("main", &existing), None, "{exclude}");
+            assert_eq!(
+                from_ruleset("main", Some("main"), &existing),
+                None,
+                "{exclude}"
+            );
             let body = ruleset_body(&main_rule(), Some(&existing));
             assert_eq!(
                 body["conditions"]["ref_name"]["exclude"],
@@ -311,7 +348,7 @@ mod tests {
                 "{exclude}"
             );
             // What was written reads back as written: a rerun is a no-op.
-            let read = from_ruleset("main", &body).unwrap();
+            let read = from_ruleset("main", Some("main"), &body).unwrap();
             assert_eq!(read, main_rule(), "{exclude}");
             assert_eq!(ruleset_body(&read, Some(&body)), body);
         }
@@ -328,9 +365,56 @@ mod tests {
     }
 
     #[test]
+    fn a_ruleset_protects_only_branches_its_includes_cover() {
+        let with = |target: &str, include: Value| {
+            let mut body = ruleset_body(&main_rule(), None);
+            body["target"] = json!(target);
+            body["conditions"]["ref_name"]["include"] = include;
+            body
+        };
+        let read = |default: Option<&str>, body: &Value| from_ruleset("main", default, body);
+        for covering in [
+            json!(["refs/heads/main"]),
+            json!(["~ALL"]),
+            json!(["refs/heads/ma*"]),
+            json!(["refs/heads/**"]),
+            json!(["refs/heads/dev", "~DEFAULT_BRANCH"]),
+        ] {
+            assert_eq!(
+                read(Some("main"), &with("branch", covering.clone())),
+                Some(main_rule()),
+                "{covering}"
+            );
+        }
+        for not_covering in [
+            json!([]),
+            json!(["refs/heads/dev"]),
+            json!(["refs/tags/main"]),
+            json!(["refs/heads/release/*"]),
+        ] {
+            assert_eq!(
+                read(Some("main"), &with("branch", not_covering.clone())),
+                None,
+                "{not_covering}"
+            );
+        }
+        // ~DEFAULT_BRANCH covers main only when main is the default branch.
+        assert_eq!(
+            read(Some("trunk"), &with("branch", json!(["~DEFAULT_BRANCH"]))),
+            None
+        );
+        // A tag or push ruleset protects no branch.
+        assert_eq!(
+            read(Some("main"), &with("tag", json!(["refs/heads/main"]))),
+            None
+        );
+        assert_eq!(read(Some("main"), &with("push", json!(["~ALL"]))), None);
+    }
+
+    #[test]
     fn a_disabled_ruleset_is_no_protection() {
         assert_eq!(
-            from_ruleset("main", &json!({ "enforcement": "disabled" })),
+            from_ruleset("main", Some("main"), &json!({ "enforcement": "disabled" })),
             None
         );
     }

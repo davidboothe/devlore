@@ -1,0 +1,1198 @@
+{
+  "about": "The dl-build-issue routing table, reconstructed (issue #11, AC21). The real table in content-planner's dl-build-issue/SKILL.md could not be reached, so each row was rebuilt from #11's decision tree, docs/design/README.md §1 and forge.md. Swap this file for the real table's rows: each row is a name, the row text (`rule`), the history (named preludes, then its own steps, in tests/common/history.rs's step format) and the action the row prescribes (a subset of `next --json`). Optional `config` and `policy` are merged over histories/base-config.json.",
+  "body_hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+  "preludes": {
+    "approved": [
+      {
+        "comment": {
+          "author": "agent",
+          "kind": "review_request",
+          "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+          "round": 1
+        }
+      },
+      {
+        "comment": {
+          "author": "david",
+          "kind": "spec_approval",
+          "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+          "by": "david"
+        }
+      }
+    ],
+    "drift_ok": [
+      {
+        "comment": {
+          "author": "agent",
+          "kind": "drift",
+          "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+          "verdict": "minor"
+        }
+      }
+    ],
+    "pr_open": [
+      {
+        "comment": {
+          "author": "agent",
+          "kind": "pr_open",
+          "pr": 57,
+          "branch": "task/42-export",
+          "base": "milestone/v1",
+          "head": "3f2a9c1aa0"
+        }
+      }
+    ],
+    "pr_open_main": [
+      {
+        "comment": {
+          "author": "agent",
+          "kind": "pr_open",
+          "pr": 57,
+          "branch": "task/42-export",
+          "base": "main",
+          "head": "3f2a9c1aa0"
+        }
+      }
+    ],
+    "review_changes": [
+      {
+        "comment": {
+          "author": "reviewer",
+          "kind": "review",
+          "round": 1,
+          "verdict": "changes",
+          "head": "3f2a9c1aa0",
+          "findings": [
+            {
+              "id": "R1.1",
+              "severity": "blocking",
+              "file": "app/export.ts",
+              "line": 10,
+              "summary": "Finding R1.1"
+            },
+            {
+              "id": "R1.2",
+              "severity": "nit",
+              "file": "app/export.ts",
+              "line": 10,
+              "summary": "Finding R1.2"
+            }
+          ]
+        }
+      }
+    ],
+    "review_approved": [
+      {
+        "comment": {
+          "author": "reviewer",
+          "kind": "review",
+          "round": 1,
+          "verdict": "approved",
+          "head": "3f2a9c1aa0",
+          "findings": []
+        }
+      }
+    ],
+    "qa_pass": [
+      {
+        "comment": {
+          "author": "agent",
+          "kind": "qa",
+          "head": "3f2a9c1aa0",
+          "verdict": "pass"
+        }
+      }
+    ]
+  },
+  "rows": [
+    {
+      "name": "issue closed",
+      "rule": "`issue: closed` → done",
+      "prelude": [
+        "approved"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "issue_closed": true
+          }
+        }
+      ],
+      "expect": {
+        "action": "done"
+      }
+    },
+    {
+      "name": "pr merged",
+      "rule": "`pr: merged` → done",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_approved",
+        "qa_pass"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "state": "merged"
+          }
+        }
+      ],
+      "expect": {
+        "action": "done"
+      }
+    },
+    {
+      "name": "escalation open",
+      "rule": "`escalation: open` → ask the human",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open"
+      ],
+      "steps": [
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "escalation",
+            "action": "open",
+            "question": "Which export format?"
+          }
+        }
+      ],
+      "expect": {
+        "action": "ask-human",
+        "reason": "escalation",
+        "question": "Which export format?"
+      }
+    },
+    {
+      "name": "spec not approved",
+      "rule": "`spec: draft` → stop: the spec needs approval",
+      "prelude": [],
+      "steps": [
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "review_request",
+            "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+            "round": 1
+          }
+        }
+      ],
+      "expect": {
+        "action": "blocked",
+        "reason": "spec_not_approved",
+        "current": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "approved": null
+      }
+    },
+    {
+      "name": "spec approval stale",
+      "rule": "`spec: approved ... stale` → stop: re-approve the spec",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "body_hash": "51a0e2d4c6b8a0f1e3d5c7b9a1f0e2d4c6b8a0f1e3d5c7b9a1f0e2d4c6b8a0f1"
+          }
+        }
+      ],
+      "expect": {
+        "action": "blocked",
+        "reason": "spec_not_approved",
+        "current": "51a0e2d4c6b8a0f1e3d5c7b9a1f0e2d4c6b8a0f1e3d5c7b9a1f0e2d4c6b8a0f1",
+        "approved": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293"
+      }
+    },
+    {
+      "name": "drift not checked",
+      "rule": "`drift: none` → 1, drift check",
+      "prelude": [
+        "approved"
+      ],
+      "steps": [],
+      "expect": {
+        "action": "run-role",
+        "role": "drift-check"
+      }
+    },
+    {
+      "name": "drift major",
+      "rule": "`drift: major` → ask the human",
+      "prelude": [
+        "approved"
+      ],
+      "steps": [
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "drift",
+            "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+            "verdict": "major"
+          }
+        }
+      ],
+      "expect": {
+        "action": "ask-human",
+        "reason": "drift"
+      }
+    },
+    {
+      "name": "drift major resolved",
+      "rule": "`drift: major ... resolved` → 2, develop",
+      "prelude": [
+        "approved"
+      ],
+      "steps": [
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "drift",
+            "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+            "verdict": "major"
+          }
+        },
+        {
+          "comment": {
+            "author": "david",
+            "kind": "escalation",
+            "action": "resolve",
+            "by": "david",
+            "drift": [
+              "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293"
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "build"
+      }
+    },
+    {
+      "name": "drift minor, no PR",
+      "rule": "`drift: minor`, `pr: none` → 2, develop",
+      "prelude": [
+        "approved",
+        "drift_ok"
+      ],
+      "steps": [],
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "build"
+      }
+    },
+    {
+      "name": "drift check off, no PR",
+      "rule": "`drift_check: off`, `pr: none` → 2, develop",
+      "config": {
+        "workflow": {
+          "drift_check": false
+        }
+      },
+      "prelude": [
+        "approved"
+      ],
+      "steps": [],
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "build"
+      }
+    },
+    {
+      "name": "drift checked at an older hash",
+      "rule": "`drift: ... stale` → 1, drift check",
+      "prelude": [
+        "approved",
+        "drift_ok"
+      ],
+      "steps": [
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "change_request",
+            "requests": [
+              {
+                "id": "C1",
+                "text": "x"
+              }
+            ]
+          }
+        },
+        {
+          "forge": {
+            "body_hash": "51a0e2d4c6b8a0f1e3d5c7b9a1f0e2d4c6b8a0f1e3d5c7b9a1f0e2d4c6b8a0f1"
+          }
+        },
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "review_request",
+            "hash": "51a0e2d4c6b8a0f1e3d5c7b9a1f0e2d4c6b8a0f1e3d5c7b9a1f0e2d4c6b8a0f1",
+            "round": 2
+          }
+        },
+        {
+          "comment": {
+            "author": "david",
+            "kind": "spec_approval",
+            "hash": "51a0e2d4c6b8a0f1e3d5c7b9a1f0e2d4c6b8a0f1e3d5c7b9a1f0e2d4c6b8a0f1",
+            "by": "david"
+          }
+        }
+      ],
+      "expect": {
+        "action": "run-role",
+        "role": "drift-check"
+      }
+    },
+    {
+      "name": "PR open, no review",
+      "rule": "`pr: open`, `review: none` → 3, full review",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open"
+      ],
+      "steps": [],
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "full",
+        "head": "3f2a9c1aa0"
+      }
+    },
+    {
+      "name": "review changes, no response",
+      "rule": "`review: changes`, `response: none` → 4, respond",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_changes"
+      ],
+      "steps": [],
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "respond",
+        "findings": [
+          "R1.1",
+          "R1.2"
+        ]
+      }
+    },
+    {
+      "name": "nit-only review, no response",
+      "rule": "`review: approved` with nits, `response: none` → 4, respond",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open"
+      ],
+      "steps": [
+        {
+          "comment": {
+            "author": "reviewer",
+            "kind": "review",
+            "round": 1,
+            "verdict": "approved",
+            "head": "3f2a9c1aa0",
+            "findings": [
+              {
+                "id": "R1.1",
+                "severity": "nit",
+                "file": "app/export.ts",
+                "line": 10,
+                "summary": "Finding R1.1"
+              }
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "respond",
+        "findings": [
+          "R1.1"
+        ]
+      }
+    },
+    {
+      "name": "dispute without ruling",
+      "rule": "`response: disputed`, `ruling: none` → 5, tie-breaker",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_changes"
+      ],
+      "steps": [
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "response",
+            "head": "3f2a9c1aa0",
+            "responses": [
+              {
+                "id": "R1.1",
+                "action": "disputed",
+                "note": "because"
+              },
+              {
+                "id": "R1.2",
+                "action": "declined",
+                "note": "because"
+              }
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "action": "run-role",
+        "role": "tie-breaker",
+        "findings": [
+          "R1.1"
+        ]
+      }
+    },
+    {
+      "name": "ruling FIX",
+      "rule": "`ruling: FIX` → 6, fix",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_changes"
+      ],
+      "steps": [
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "response",
+            "head": "3f2a9c1aa0",
+            "responses": [
+              {
+                "id": "R1.1",
+                "action": "disputed",
+                "note": "because"
+              },
+              {
+                "id": "R1.2",
+                "action": "declined",
+                "note": "because"
+              }
+            ]
+          }
+        },
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "ruling",
+            "rulings": [
+              {
+                "id": "R1.1",
+                "ruling": "FIX",
+                "reason": "spec says so"
+              }
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "fix",
+        "findings": [
+          "R1.1"
+        ]
+      }
+    },
+    {
+      "name": "ruling DROP",
+      "rule": "`ruling: DROP` → 8, QA",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_changes"
+      ],
+      "steps": [
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "response",
+            "head": "3f2a9c1aa0",
+            "responses": [
+              {
+                "id": "R1.1",
+                "action": "disputed",
+                "note": "because"
+              },
+              {
+                "id": "R1.2",
+                "action": "declined",
+                "note": "because"
+              }
+            ]
+          }
+        },
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "ruling",
+            "rulings": [
+              {
+                "id": "R1.1",
+                "ruling": "DROP",
+                "reason": "preference"
+              }
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "action": "run-role",
+        "role": "qa",
+        "head": "3f2a9c1aa0"
+      }
+    },
+    {
+      "name": "fixes pushed",
+      "rule": "`response: fixed` → 3, fix check",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_changes"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "head": "3f2a9c1bb0"
+          }
+        },
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "response",
+            "head": "3f2a9c1bb0",
+            "responses": [
+              {
+                "id": "R1.1",
+                "action": "fixed",
+                "note": "because"
+              },
+              {
+                "id": "R1.2",
+                "action": "fixed",
+                "note": "because"
+              }
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "fix-check",
+        "head": "3f2a9c1bb0",
+        "findings": [
+          "R1.1",
+          "R1.2"
+        ]
+      }
+    },
+    {
+      "name": "fix check failed",
+      "rule": "`fix check: failed` → 6, fix",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_changes"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "head": "3f2a9c1bb0"
+          }
+        },
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "response",
+            "head": "3f2a9c1bb0",
+            "responses": [
+              {
+                "id": "R1.1",
+                "action": "fixed",
+                "note": "because"
+              },
+              {
+                "id": "R1.2",
+                "action": "declined",
+                "note": "because"
+              }
+            ]
+          }
+        },
+        {
+          "comment": {
+            "author": "reviewer",
+            "kind": "fix_check",
+            "round": 2,
+            "head": "3f2a9c1bb0",
+            "results": [
+              {
+                "id": "R1.1",
+                "result": "not_done",
+                "note": "no"
+              }
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "fix",
+        "findings": [
+          "R1.1"
+        ]
+      }
+    },
+    {
+      "name": "fix check failed at the limit",
+      "rule": "`fix check: failed ×limit` → ask the human",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_changes"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "head": "3f2a9c1bb0"
+          }
+        },
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "response",
+            "head": "3f2a9c1bb0",
+            "responses": [
+              {
+                "id": "R1.1",
+                "action": "fixed",
+                "note": "because"
+              },
+              {
+                "id": "R1.2",
+                "action": "declined",
+                "note": "because"
+              }
+            ]
+          }
+        },
+        {
+          "comment": {
+            "author": "reviewer",
+            "kind": "fix_check",
+            "round": 2,
+            "head": "3f2a9c1bb0",
+            "results": [
+              {
+                "id": "R1.1",
+                "result": "not_done",
+                "note": "no"
+              }
+            ]
+          }
+        },
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "response",
+            "head": "3f2a9c1bb0",
+            "responses": [
+              {
+                "id": "R1.1",
+                "action": "fixed",
+                "note": "because"
+              }
+            ]
+          }
+        },
+        {
+          "comment": {
+            "author": "reviewer",
+            "kind": "fix_check",
+            "round": 3,
+            "head": "3f2a9c1bb0",
+            "results": [
+              {
+                "id": "R1.1",
+                "result": "not_done",
+                "note": "no"
+              }
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "action": "ask-human",
+        "reason": "escalation"
+      }
+    },
+    {
+      "name": "fix check verified",
+      "rule": "`fix check: verified` → 8, QA",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_changes"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "head": "3f2a9c1bb0"
+          }
+        },
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "response",
+            "head": "3f2a9c1bb0",
+            "responses": [
+              {
+                "id": "R1.1",
+                "action": "fixed",
+                "note": "because"
+              },
+              {
+                "id": "R1.2",
+                "action": "declined",
+                "note": "because"
+              }
+            ]
+          }
+        },
+        {
+          "comment": {
+            "author": "reviewer",
+            "kind": "fix_check",
+            "round": 2,
+            "head": "3f2a9c1bb0",
+            "results": [
+              {
+                "id": "R1.1",
+                "result": "verified"
+              }
+            ]
+          }
+        }
+      ],
+      "expect": {
+        "action": "run-role",
+        "role": "qa",
+        "head": "3f2a9c1bb0"
+      }
+    },
+    {
+      "name": "review approved, head moved",
+      "rule": "`review: approved ... stale` → 3, fix check",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_approved"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "head": "3f2a9c1bb0"
+          }
+        }
+      ],
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "fix-check",
+        "head": "3f2a9c1bb0"
+      }
+    },
+    {
+      "name": "review approved, no QA",
+      "rule": "`review: approved`, `qa: none` → 8, QA",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_approved"
+      ],
+      "steps": [],
+      "expect": {
+        "action": "run-role",
+        "role": "qa",
+        "head": "3f2a9c1aa0"
+      }
+    },
+    {
+      "name": "QA failed",
+      "rule": "`qa: failed` → 6, fix",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_approved"
+      ],
+      "steps": [
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "qa",
+            "head": "3f2a9c1aa0",
+            "verdict": "fail"
+          }
+        }
+      ],
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "fix"
+      }
+    },
+    {
+      "name": "QA passed, head moved",
+      "rule": "`qa: passed ... stale` → 3, fix check",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_approved",
+        "qa_pass"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "head": "3f2a9c1bb0"
+          }
+        }
+      ],
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "fix-check",
+        "head": "3f2a9c1bb0"
+      }
+    },
+    {
+      "name": "QA off",
+      "rule": "`review: approved`, `qa: off` → 9, merge",
+      "config": {
+        "workflow": {
+          "qa": false
+        }
+      },
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_approved"
+      ],
+      "steps": [],
+      "expect": {
+        "action": "merge",
+        "merger": "agent",
+        "head": "3f2a9c1aa0"
+      }
+    },
+    {
+      "name": "CI pending",
+      "rule": "`ci: pending` → wait",
+      "policy": {
+        "merge": {
+          "required_checks": [
+            "test",
+            "lint"
+          ]
+        }
+      },
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_approved",
+        "qa_pass"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "checks": {
+              "test": "pending",
+              "lint": "success"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "action": "wait",
+        "on": "ci",
+        "checks": [
+          "test"
+        ]
+      }
+    },
+    {
+      "name": "CI not reported",
+      "rule": "`ci: none` → wait",
+      "policy": {
+        "merge": {
+          "required_checks": [
+            "test"
+          ]
+        }
+      },
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_approved",
+        "qa_pass"
+      ],
+      "steps": [],
+      "expect": {
+        "action": "wait",
+        "on": "ci",
+        "checks": [
+          "test"
+        ]
+      }
+    },
+    {
+      "name": "CI failing",
+      "rule": "`ci: failing` → 6, fix (ci)",
+      "policy": {
+        "merge": {
+          "required_checks": [
+            "test",
+            "lint"
+          ]
+        }
+      },
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_approved",
+        "qa_pass"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "checks": {
+              "test": "failure",
+              "lint": "success"
+            }
+          }
+        }
+      ],
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "ci",
+        "checks": [
+          "test"
+        ]
+      }
+    },
+    {
+      "name": "agent merges into a milestone branch",
+      "rule": "`merge: agent` → 9, merge",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_approved",
+        "qa_pass"
+      ],
+      "steps": [],
+      "expect": {
+        "action": "merge",
+        "merger": "agent",
+        "method": "squash",
+        "head": "3f2a9c1aa0"
+      }
+    },
+    {
+      "name": "human merge, no approval",
+      "rule": "`merge: human`, `approval: none` → ask the human",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open_main",
+        "review_approved",
+        "qa_pass"
+      ],
+      "steps": [],
+      "expect": {
+        "action": "ask-human",
+        "reason": "merge_approval"
+      }
+    },
+    {
+      "name": "human merge, approved at head",
+      "rule": "`merge: human`, `approval: at head` → 9, merge",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open_main",
+        "review_approved",
+        "qa_pass"
+      ],
+      "steps": [
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "merge_approval",
+            "head": "3f2a9c1aa0",
+            "by": "david",
+            "via": "chat"
+          }
+        }
+      ],
+      "expect": {
+        "action": "merge",
+        "merger": "human",
+        "head": "3f2a9c1aa0"
+      }
+    },
+    {
+      "name": "human merge, approval stale",
+      "rule": "`merge: human`, `approval: ... stale` → ask the human",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open_main",
+        "review_approved",
+        "qa_pass"
+      ],
+      "steps": [
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "merge_approval",
+            "head": "3f2a9c1aa0",
+            "by": "david",
+            "via": "chat"
+          }
+        },
+        {
+          "forge": {
+            "head": "3f2a9c1bb0"
+          }
+        },
+        {
+          "comment": {
+            "author": "reviewer",
+            "kind": "fix_check",
+            "round": 2,
+            "head": "3f2a9c1bb0",
+            "results": []
+          }
+        },
+        {
+          "comment": {
+            "author": "agent",
+            "kind": "qa",
+            "head": "3f2a9c1bb0",
+            "verdict": "pass"
+          }
+        }
+      ],
+      "expect": {
+        "action": "ask-human",
+        "reason": "merge_approval"
+      }
+    },
+    {
+      "name": "issue opts in to agent merge into main, not allowed",
+      "rule": "`merge: human`, issue `merge: agent` → ask the human",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open_main",
+        "review_approved",
+        "qa_pass"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "issue_merge": "agent"
+          }
+        }
+      ],
+      "expect": {
+        "action": "ask-human",
+        "reason": "merge_approval"
+      }
+    },
+    {
+      "name": "issue tightens a milestone branch to human",
+      "rule": "`merge: agent`, issue `merge: human` → ask the human",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_approved",
+        "qa_pass"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "issue_merge": "human"
+          }
+        }
+      ],
+      "expect": {
+        "action": "ask-human",
+        "reason": "merge_approval"
+      }
+    },
+    {
+      "name": "PR has conflicts",
+      "rule": "`pr: conflicts` → stop: update the branch",
+      "prelude": [
+        "approved",
+        "drift_ok",
+        "pr_open",
+        "review_approved",
+        "qa_pass"
+      ],
+      "steps": [
+        {
+          "forge": {
+            "mergeable": false
+          }
+        }
+      ],
+      "expect": {
+        "action": "blocked",
+        "reason": "not_mergeable"
+      }
+    }
+  ]
+}

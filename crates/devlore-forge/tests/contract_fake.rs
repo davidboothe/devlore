@@ -90,6 +90,11 @@ fn fake_github_like_ac10_review_is_a_comment_review() {
 }
 
 #[test]
+fn fake_file_get_reads_one_branch() {
+    contract::file_get_reads_one_branch(&fx());
+}
+
+#[test]
 fn fake_own_permission_allows_writes() {
     contract::own_permission_allows_writes(&fx());
 }

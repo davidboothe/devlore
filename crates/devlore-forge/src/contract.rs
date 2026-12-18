@@ -482,6 +482,44 @@ pub fn ac11_statuses<X: ContractFixture>(fx: &X) {
     assert_eq!(mine, want);
 }
 
+/// Not an AC (issue #11 reads merge policy from the target branch with it,
+/// ADR 0020): `file_get` returns a file's text on the branch that has it,
+/// and `None` for the same path on the base branch, for a path no branch
+/// has, and for a branch that doesn't exist.
+pub fn file_get_reads_one_branch<X: ContractFixture>(fx: &X) {
+    let branch = ok("make_branch_with_commit", fx.make_branch_with_commit());
+    let agent = fx.agent();
+    let text = ok("file_get", agent.file_get(&branch.branch, &branch.path))
+        .unwrap_or_else(|| panic!("{} not found on {}", branch.path, branch.branch));
+    assert_eq!(
+        text.lines().count() as u64,
+        branch.lines,
+        "{} on {}: {text:?}",
+        branch.path,
+        branch.branch
+    );
+    assert_eq!(
+        ok("file_get", agent.file_get(&fx.base_branch(), &branch.path)),
+        None,
+        "{} must not be on the base branch",
+        branch.path
+    );
+    let missing = format!("{}.missing", branch.path);
+    assert_eq!(
+        ok("file_get", agent.file_get(&branch.branch, &missing)),
+        None
+    );
+    let no_branch = fx.unique("contract/no-such-branch");
+    assert_eq!(
+        ok("file_get", agent.file_get(&no_branch, &branch.path)),
+        None
+    );
+    assert!(matches!(
+        agent.file_get(&branch.branch, "../outside"),
+        Err(ForgeError::Invalid { .. })
+    ));
+}
+
 /// Not an AC of #9 (issue #10 reads it for trust): the `agent` and
 /// `reviewer` identities each read their own permission, and both may
 /// write (they create issues, comment and review). Asking about oneself is

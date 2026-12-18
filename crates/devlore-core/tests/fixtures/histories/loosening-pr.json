@@ -1,0 +1,118 @@
+{
+  "name": "Loosening PR",
+  "issue": 42,
+  "body_hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+  "config": {
+    "workflow": {
+      "qa": false
+    },
+    "merge": {
+      "rules": [
+        {
+          "target": "main",
+          "merger": "agent"
+        },
+        {
+          "target": "*",
+          "merger": "human"
+        }
+      ]
+    }
+  },
+  "policy": {
+    "merge": {
+      "rules": [
+        {
+          "target": "milestone/*",
+          "merger": "agent"
+        },
+        {
+          "target": "main",
+          "merger": "human",
+          "allow_agent_when": []
+        },
+        {
+          "target": "*",
+          "merger": "human"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "review_request",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "round": 1
+      }
+    },
+    {
+      "comment": {
+        "author": "david",
+        "kind": "spec_approval",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "by": "david"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "drift-check",
+        "agent": "claude"
+      },
+      "label": "approved"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "drift",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "verdict": "minor",
+        "agent": "claude"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "build",
+        "agent": "claude",
+        "via": "launcher"
+      },
+      "label": "drift minor"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "pr_open",
+        "pr": 57,
+        "branch": "task/42-export",
+        "base": "main",
+        "head": "abc",
+        "agent": "claude"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "full",
+        "agent": "codex",
+        "pr": 57,
+        "head": "abc"
+      },
+      "label": "pr open"
+    },
+    {
+      "comment": {
+        "author": "reviewer",
+        "kind": "review",
+        "round": 1,
+        "verdict": "approved",
+        "head": "abc",
+        "findings": []
+      },
+      "expect": {
+        "action": "ask-human",
+        "reason": "merge_approval",
+        "link": "https://github.com/acme/app/pull/57"
+      },
+      "label": "approved"
+    }
+  ]
+}

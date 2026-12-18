@@ -1,0 +1,247 @@
+{
+  "name": "Typical review",
+  "issue": 42,
+  "body_hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+  "steps": [
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "review_request",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "round": 1
+      }
+    },
+    {
+      "comment": {
+        "author": "david",
+        "kind": "spec_approval",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "by": "david"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "drift-check",
+        "agent": "claude"
+      },
+      "label": "approved"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "drift",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "verdict": "minor",
+        "agent": "claude"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "build",
+        "agent": "claude",
+        "via": "launcher"
+      },
+      "label": "drift minor"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "pr_open",
+        "pr": 57,
+        "branch": "task/42-export",
+        "base": "milestone/v1",
+        "head": "3f2a9c1aa0",
+        "agent": "claude"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "full",
+        "agent": "codex",
+        "pr": 57,
+        "head": "3f2a9c1aa0"
+      },
+      "label": "pr open"
+    },
+    {
+      "comment": {
+        "author": "reviewer",
+        "kind": "review",
+        "round": 1,
+        "verdict": "changes",
+        "head": "3f2a9c1aa0",
+        "agent": "codex",
+        "findings": [
+          {
+            "id": "R1.1",
+            "severity": "blocking",
+            "file": "app/export.ts",
+            "line": 42,
+            "summary": "Zip entries use title, not slug"
+          },
+          {
+            "id": "R1.2",
+            "severity": "blocking",
+            "file": "app/export.ts",
+            "line": 88,
+            "summary": "Empty campaign produces an invalid zip"
+          },
+          {
+            "id": "R1.3",
+            "severity": "nit",
+            "file": "app/zip.ts",
+            "line": 10,
+            "summary": "Rename helper"
+          }
+        ]
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "respond",
+        "findings": [
+          "R1.1",
+          "R1.2",
+          "R1.3"
+        ]
+      },
+      "label": "review"
+    },
+    {
+      "forge": {
+        "head": "3f2a9c1bb0"
+      },
+      "label": "developer pushes"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "response",
+        "head": "3f2a9c1bb0",
+        "agent": "claude",
+        "responses": [
+          {
+            "id": "R1.1",
+            "action": "fixed",
+            "note": "Uses the slug now."
+          },
+          {
+            "id": "R1.2",
+            "action": "fixed",
+            "note": "Empty campaigns get an empty zip."
+          },
+          {
+            "id": "R1.3",
+            "action": "declined",
+            "note": "matches existing naming"
+          }
+        ]
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "fix-check",
+        "head": "3f2a9c1bb0",
+        "findings": [
+          "R1.1",
+          "R1.2"
+        ]
+      },
+      "label": "response"
+    },
+    {
+      "comment": {
+        "author": "reviewer",
+        "kind": "fix_check",
+        "round": 2,
+        "head": "3f2a9c1bb0",
+        "agent": "codex",
+        "results": [
+          {
+            "id": "R1.1",
+            "result": "verified"
+          },
+          {
+            "id": "R1.2",
+            "result": "not_done",
+            "note": "Still invalid with zero posts."
+          }
+        ]
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "fix",
+        "findings": [
+          "R1.2"
+        ]
+      },
+      "label": "fix check 1"
+    },
+    {
+      "forge": {
+        "head": "3f2a9c1cc0"
+      },
+      "label": "developer pushes the fix"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "response",
+        "head": "3f2a9c1cc0",
+        "agent": "claude",
+        "responses": [
+          {
+            "id": "R1.2",
+            "action": "fixed",
+            "note": "Zero posts handled."
+          }
+        ]
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "fix-check",
+        "head": "3f2a9c1cc0",
+        "findings": [
+          "R1.2"
+        ]
+      },
+      "label": "fix response"
+    },
+    {
+      "comment": {
+        "author": "reviewer",
+        "kind": "fix_check",
+        "round": 3,
+        "head": "3f2a9c1cc0",
+        "agent": "codex",
+        "results": [
+          {
+            "id": "R1.2",
+            "result": "verified"
+          }
+        ]
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "qa",
+        "head": "3f2a9c1cc0"
+      },
+      "label": "fix check 2"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "qa",
+        "head": "3f2a9c1cc0",
+        "verdict": "pass"
+      },
+      "expect": {
+        "action": "merge",
+        "head": "3f2a9c1cc0",
+        "merger": "agent"
+      },
+      "label": "qa pass"
+    }
+  ]
+}

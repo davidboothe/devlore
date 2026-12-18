@@ -1,0 +1,205 @@
+{
+  "name": "Disputed blocker",
+  "issue": 42,
+  "body_hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+  "steps": [
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "review_request",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "round": 1
+      }
+    },
+    {
+      "comment": {
+        "author": "david",
+        "kind": "spec_approval",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "by": "david"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "drift-check",
+        "agent": "claude"
+      },
+      "label": "approved"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "drift",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "verdict": "minor",
+        "agent": "claude"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "build",
+        "agent": "claude",
+        "via": "launcher"
+      },
+      "label": "drift minor"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "pr_open",
+        "pr": 57,
+        "branch": "task/42-export",
+        "base": "milestone/v1",
+        "head": "3f2a9c1aa0",
+        "agent": "claude"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "full",
+        "agent": "codex",
+        "pr": 57,
+        "head": "3f2a9c1aa0"
+      },
+      "label": "pr open"
+    },
+    {
+      "comment": {
+        "author": "reviewer",
+        "kind": "review",
+        "round": 1,
+        "verdict": "changes",
+        "head": "3f2a9c1aa0",
+        "findings": [
+          {
+            "id": "R1.1",
+            "severity": "blocking",
+            "file": "server/api/export.ts",
+            "line": 5,
+            "summary": "Auth check missing"
+          },
+          {
+            "id": "R1.2",
+            "severity": "blocking",
+            "file": "app/export.ts",
+            "line": 88,
+            "summary": "Empty campaign produces an invalid zip"
+          }
+        ]
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "respond",
+        "findings": [
+          "R1.1",
+          "R1.2"
+        ]
+      },
+      "label": "review"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "response",
+        "head": "3f2a9c1aa0",
+        "responses": [
+          {
+            "id": "R1.1",
+            "action": "disputed",
+            "note": "The auth middleware covers every /api route."
+          },
+          {
+            "id": "R1.2",
+            "action": "disputed",
+            "note": "Empty campaigns can't be exported from the UI."
+          }
+        ]
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "tie-breaker",
+        "agent": "claude",
+        "findings": [
+          "R1.1",
+          "R1.2"
+        ]
+      },
+      "label": "disputes"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "ruling",
+        "rulings": [
+          {
+            "id": "R1.1",
+            "ruling": "DROP",
+            "reason": "covered by middleware"
+          },
+          {
+            "id": "R1.2",
+            "ruling": "FIX",
+            "reason": "the API can still be called"
+          }
+        ]
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "fix",
+        "findings": [
+          "R1.2"
+        ]
+      },
+      "label": "rulings"
+    },
+    {
+      "forge": {
+        "head": "3f2a9c1bb0"
+      }
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "response",
+        "head": "3f2a9c1bb0",
+        "responses": [
+          {
+            "id": "R1.2",
+            "action": "fixed",
+            "note": "Handled."
+          }
+        ]
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "fix-check",
+        "findings": [
+          "R1.2"
+        ]
+      },
+      "label": "fixed"
+    },
+    {
+      "comment": {
+        "author": "reviewer",
+        "kind": "fix_check",
+        "round": 2,
+        "head": "3f2a9c1bb0",
+        "results": [
+          {
+            "id": "R1.2",
+            "result": "verified"
+          }
+        ]
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "qa",
+        "head": "3f2a9c1bb0"
+      },
+      "label": "verified"
+    }
+  ]
+}

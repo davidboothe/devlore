@@ -140,6 +140,7 @@ Every comment devlore writes starts with one machine-readable line, followed by 
   - `spec_start`: a spec is started; records the original request's hash (`request_hash`), with the request text in the comment.
   - `spec_submit`: a spec is submitted for AI review at a body hash, with the author's `done` / `declined` outcome for each change request.
   - `spec_review`: the AI spec review's result at a body hash: `passed`, or `gaps` sorted as answered, author's call and human's.
+  - `pr_open`: the developer opened the issue's PR; records the PR number, its branch, target branch and head, so `next` finds the PR from the issue.
 - **Where events live:** issue comments (spec lifecycle: review requests, change requests, approvals, drift, escalations) and PR comments and reviews (findings, responses, rulings, fix checks, QA, merge approval). The spec itself is the issue body, with its own header block (see spec.md, coming next).
 - **Who may write which event (trust rules).** The reducer only accepts an event from an allowed author:
   - Agent events must be authored by a devlore identity account.

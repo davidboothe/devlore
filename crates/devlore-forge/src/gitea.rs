@@ -79,6 +79,8 @@
 //! - **Statuses** come from `/commits/{sha}/statuses`; the newest status per
 //!   context wins. Gitea's `warning` counts as `Failure` and `skipped` as
 //!   `Success`.
+//! - **Files** are `GET /contents/{path}?ref={branch}` (base64); a 404 is
+//!   `None`.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -1205,6 +1207,15 @@ impl Forge for GiteaForge {
         Ok(MergeResult {
             sha: merged.merge_commit_sha.filter(|s| !s.is_empty()),
         })
+    }
+
+    fn file_get(&self, branch: &str, path: &str) -> Result<Option<String>> {
+        let rest = crate::contents::request_path(branch, path, enc)?;
+        match self.get::<Value>(&rest) {
+            Ok(value) => crate::contents::decode(path, value).map(Some),
+            Err(ForgeError::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<LabelsEnsured> {

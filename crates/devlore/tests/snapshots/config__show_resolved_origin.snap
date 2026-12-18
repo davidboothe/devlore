@@ -13,6 +13,7 @@ identities.reviewer.user: reviewer                                           # p
 workflow.brainstorm: true                                                    # preset base
 workflow.drift_check: true                                                   # preset base
 workflow.qa: true                                                            # preset base
+workflow.review.fix_check_limit: 2                                           # default
 spec.ai_review: required                                                     # preset base
 spec.ac.levels: [unit, route, story, qa]                                     # preset base
 spec.ac.test_id_pattern: "\\[#{issue}-AC{n}\\]"                              # preset base

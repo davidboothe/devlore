@@ -19,6 +19,14 @@
 //! comments must point at a changed line, and the clock ticks one second per
 //! write so edits are visible in `updated_at`.
 //!
+//! The merge-gate knobs: [`FakeHub::push_commit`] moves a PR's head,
+//! [`FakeHub::set_status`] sets a CI status on a SHA,
+//! [`FakeHub::set_mergeable`] makes a PR conflict (or "still computing"),
+//! [`FakeHub::merges`] lists the merges done, and [`FakeHub::put_file`] /
+//! [`FakeHub::delete_file`] commit files that [`Forge::file_get`] reads
+//! (a branch starts with its base's files; a merge copies the head's files
+//! onto the base).
+//!
 //! Permissions are what [`FakeHub::set_permission`] set; a login never set
 //! is [`Permission::None`]. [`FakeHub::fail_next_permission`] makes the next
 //! `permission` call fail with a 5xx.
@@ -71,6 +79,9 @@ struct PrRec {
     frozen_head: Option<String>,
     base: String,
     merged: bool,
+    /// What [`FakeHub::set_mergeable`] set; `None` means the default (open
+    /// PRs are mergeable).
+    mergeable: Option<Option<bool>>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +99,19 @@ struct Branch {
     sha: String,
     /// Files changed against the base, with their line counts.
     changed: BTreeMap<String, u64>,
+    /// Every file on the branch, with its text ([`Forge::file_get`]).
+    files: BTreeMap<String, String>,
+}
+
+/// A merge the hub performed, as [`FakeHub::merges`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeMerge {
+    pub pr: u64,
+    pub method: MergeMethod,
+    /// The head SHA that was merged (the expected head the caller passed).
+    pub head: String,
+    /// The login whose handle merged.
+    pub by: String,
 }
 
 #[derive(Debug, Default)]
@@ -104,6 +128,7 @@ struct World {
     branches: BTreeMap<String, Branch>,
     statuses: BTreeMap<String, Vec<CheckStatus>>,
     reviews: Vec<(u64, Review)>,
+    merges: Vec<FakeMerge>,
     faults: VecDeque<FakeFault>,
     permissions: BTreeMap<String, Permission>,
     /// 5xx statuses the next `permission` calls fail with.
@@ -203,7 +228,11 @@ impl World {
             head_ref: pr.head_ref.clone(),
             head_sha: self.head_sha(pr),
             base: pr.base.clone(),
-            mergeable: Some(!pr.merged && rec.state == IssueState::Open),
+            mergeable: if pr.merged || rec.state != IssueState::Open {
+                Some(false)
+            } else {
+                pr.mergeable.unwrap_or(Some(true))
+            },
             author: rec.author.clone(),
         }
     }
@@ -269,6 +298,7 @@ impl FakeHub {
                 Branch {
                     sha,
                     changed: BTreeMap::new(),
+                    files: BTreeMap::new(),
                 },
             );
         }
@@ -315,9 +345,9 @@ impl FakeHub {
         lines: u64,
     ) -> Result<String> {
         let mut w = self.lock();
-        if !w.branches.contains_key(base) {
+        let Some(base_files) = w.branches.get(base).map(|b| b.files.clone()) else {
             return Err(ForgeError::not_found(format!("branch `{base}`")));
-        }
+        };
         if w.branches.contains_key(branch) {
             return Err(ForgeError::Rejected {
                 status: 422,
@@ -327,14 +357,78 @@ impl FakeHub {
         let sha = w.sha();
         let mut changed = BTreeMap::new();
         changed.insert(path.to_string(), lines);
+        let mut files = base_files;
+        files.insert(
+            path.to_string(),
+            (1..=lines).map(|i| format!("line {i}\n")).collect(),
+        );
         w.branches.insert(
             branch.to_string(),
             Branch {
                 sha: sha.clone(),
                 changed,
+                files,
             },
         );
         Ok(sha)
+    }
+
+    /// Commits `path` with `text` to `branch` (a push that writes one file,
+    /// e.g. `.devlore/config.yaml` on `main`), returning the new head SHA.
+    /// Any branch's PR head moves with it. On a branch other than the
+    /// default one the file also counts as changed, so inline comments may
+    /// point at its lines.
+    pub fn put_file(&self, branch: &str, path: &str, text: &str) -> Result<String> {
+        let mut w = self.lock();
+        if !w.branches.contains_key(branch) {
+            return Err(ForgeError::not_found(format!("branch `{branch}`")));
+        }
+        let sha = w.sha();
+        let default = branch == self.default_branch;
+        let b = w.branches.get_mut(branch).expect("checked above");
+        b.sha = sha.clone();
+        b.files.insert(path.to_string(), text.to_string());
+        if !default {
+            b.changed
+                .insert(path.to_string(), text.lines().count().max(1) as u64);
+        }
+        Ok(sha)
+    }
+
+    /// Deletes `path` from `branch` (a commit), returning the new head SHA.
+    /// Deleting a missing file is `NotFound`.
+    pub fn delete_file(&self, branch: &str, path: &str) -> Result<String> {
+        let mut w = self.lock();
+        let sha = w.sha();
+        let b = w
+            .branches
+            .get_mut(branch)
+            .ok_or_else(|| ForgeError::not_found(format!("branch `{branch}`")))?;
+        if b.files.remove(path).is_none() {
+            return Err(ForgeError::not_found(format!("`{path}` on `{branch}`")));
+        }
+        b.changed.remove(path);
+        b.sha = sha.clone();
+        Ok(sha)
+    }
+
+    /// Sets what `pr_get` reports as PR `n`'s `mergeable` while it is open:
+    /// `Some(false)` for a conflict (and `merge` then fails with
+    /// `NotMergeable`), `None` for "still computing". Merged and closed PRs
+    /// always read `Some(false)`.
+    pub fn set_mergeable(&self, n: u64, mergeable: Option<bool>) -> Result<()> {
+        let mut w = self.lock();
+        w.pr(n)?;
+        if let Some(pr) = w.issues.get_mut(&n).and_then(|rec| rec.pr.as_mut()) {
+            pr.mergeable = Some(mergeable);
+        }
+        Ok(())
+    }
+
+    /// Every merge the hub performed, oldest first. A merge refused (head
+    /// moved, not mergeable) isn't listed.
+    pub fn merges(&self) -> Vec<FakeMerge> {
+        self.lock().merges.clone()
     }
 
     /// Adds a commit to `branch` (a push), returning the new head SHA.
@@ -698,6 +792,7 @@ impl Forge for FakeForge {
                 frozen_head: None,
                 base: new.base.clone(),
                 merged: false,
+                mergeable: None,
             }),
         };
         w.issues.insert(n, rec);
@@ -815,7 +910,7 @@ impl Forge for FakeForge {
         Ok(self.lock().statuses.get(sha).cloned().unwrap_or_default())
     }
 
-    fn merge(&self, n: u64, _method: MergeMethod, expected_head: &str) -> Result<MergeResult> {
+    fn merge(&self, n: u64, method: MergeMethod, expected_head: &str) -> Result<MergeResult> {
         let mut w = self.lock();
         let (rec, pr) = w.pr(n)?;
         if pr.merged || rec.state == IssueState::Closed {
@@ -830,12 +925,29 @@ impl Forge for FakeForge {
                 actual,
             });
         }
+        if pr.mergeable == Some(Some(false)) {
+            return Err(ForgeError::NotMergeable {
+                message: format!("pull request #{n} has conflicts"),
+            });
+        }
         let base = pr.base.clone();
+        let head_files = w
+            .branches
+            .get(&pr.head_ref)
+            .map(|b| b.files.clone())
+            .unwrap_or_default();
         w.tick();
         let sha = w.sha();
         if let Some(b) = w.branches.get_mut(&base) {
             b.sha = sha.clone();
+            b.files.extend(head_files);
         }
+        w.merges.push(FakeMerge {
+            pr: n,
+            method,
+            head: actual.clone(),
+            by: self.login.clone(),
+        });
         if let Some(rec) = w.issues.get_mut(&n) {
             rec.state = IssueState::Closed;
             if let Some(pr) = rec.pr.as_mut() {
@@ -844,6 +956,25 @@ impl Forge for FakeForge {
             }
         }
         Ok(MergeResult { sha: Some(sha) })
+    }
+
+    fn file_get(&self, branch: &str, path: &str) -> Result<Option<String>> {
+        // The same path rules as the real backends.
+        crate::contents::request_path(branch, path, |s| s.to_string())?;
+        let w = self.lock();
+        let Some(b) = w.branches.get(branch) else {
+            return Ok(None);
+        };
+        if b.files.contains_key(path) {
+            return Ok(b.files.get(path).cloned());
+        }
+        let dir = format!("{path}/");
+        if b.files.keys().any(|f| f.starts_with(&dir)) {
+            return Err(ForgeError::invalid(format!(
+                "`{path}` is a directory, not a file"
+            )));
+        }
+        Ok(None)
     }
 
     fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<LabelsEnsured> {
@@ -950,6 +1081,137 @@ mod tests {
             agent.merge(pr.number, MergeMethod::Squash, &second),
             Err(ForgeError::NotMergeable { .. })
         ));
+    }
+
+    fn open_pr(hub: &FakeHub, agent: &FakeForge, branch: &str) -> (u64, String) {
+        let head = hub.branch_with_commit(branch, "main", "f.txt", 2).unwrap();
+        let pr = agent
+            .pr_create(&NewPr {
+                title: "p".into(),
+                body: String::new(),
+                head: branch.into(),
+                base: "main".into(),
+            })
+            .unwrap();
+        (pr.number, head)
+    }
+
+    #[test]
+    fn files_are_per_branch_and_merge_onto_the_base() {
+        let hub = FakeHub::new();
+        let agent = hub.login("agent");
+        hub.put_file("main", ".devlore/config.yaml", "merger: human\n")
+            .unwrap();
+        let (n, _) = open_pr(&hub, &agent, "b");
+        // The branch starts with main's files, then changes one.
+        assert_eq!(
+            agent
+                .file_get("b", ".devlore/config.yaml")
+                .unwrap()
+                .as_deref(),
+            Some("merger: human\n")
+        );
+        let head = hub
+            .put_file("b", ".devlore/config.yaml", "merger: agent\n")
+            .unwrap();
+        assert_eq!(agent.pr_get(n).unwrap().head_sha, head);
+        // The target branch still has its own text.
+        assert_eq!(
+            agent
+                .file_get("main", ".devlore/config.yaml")
+                .unwrap()
+                .as_deref(),
+            Some("merger: human\n")
+        );
+        assert_eq!(
+            agent.file_get("b", "f.txt").unwrap().as_deref(),
+            Some("line 1\nline 2\n")
+        );
+        assert_eq!(agent.file_get("main", "f.txt").unwrap(), None);
+        assert_eq!(agent.file_get("nope", "f.txt").unwrap(), None);
+        assert!(matches!(
+            agent.file_get("main", ".devlore"),
+            Err(ForgeError::Invalid { .. })
+        ));
+        assert!(matches!(
+            agent.file_get("main", "/etc/passwd"),
+            Err(ForgeError::Invalid { .. })
+        ));
+        agent.merge(n, MergeMethod::Merge, &head).unwrap();
+        assert_eq!(
+            agent
+                .file_get("main", ".devlore/config.yaml")
+                .unwrap()
+                .as_deref(),
+            Some("merger: agent\n")
+        );
+        hub.delete_file("main", "f.txt").unwrap();
+        assert_eq!(agent.file_get("main", "f.txt").unwrap(), None);
+        assert!(hub.delete_file("main", "f.txt").is_err());
+    }
+
+    #[test]
+    fn merges_are_recorded_with_method_head_and_login() {
+        let hub = FakeHub::new();
+        let agent = hub.login("agent");
+        let (n, head) = open_pr(&hub, &agent, "b");
+        assert!(agent.merge(n, MergeMethod::Squash, "stale").is_err());
+        assert!(hub.merges().is_empty(), "a refused merge is not recorded");
+        agent.merge(n, MergeMethod::Squash, &head).unwrap();
+        assert_eq!(
+            hub.merges(),
+            [FakeMerge {
+                pr: n,
+                method: MergeMethod::Squash,
+                head,
+                by: "agent".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_push_after_the_gates_were_read_fails_the_merge_with_head_moved() {
+        let hub = FakeHub::new();
+        let agent = hub.login("agent");
+        let (n, _) = open_pr(&hub, &agent, "b");
+        let checked = agent.pr_get(n).unwrap().head_sha;
+        hub.set_status(&checked, "test", CheckState::Success);
+        let pushed = hub.push_commit("b").unwrap();
+        assert_eq!(
+            agent.merge(n, MergeMethod::Squash, &checked).unwrap_err(),
+            ForgeError::HeadMoved {
+                expected: checked.clone(),
+                actual: pushed.clone(),
+            }
+        );
+        let pr = agent.pr_get(n).unwrap();
+        assert_eq!(pr.state, PrState::Open);
+        assert_eq!(pr.head_sha, pushed);
+        assert!(hub.merges().is_empty());
+        // Statuses belong to a SHA: the new head has none yet.
+        assert!(agent.statuses(&pushed).unwrap().is_empty());
+        assert_eq!(agent.statuses(&checked).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn mergeable_can_be_set_and_a_conflict_refuses_the_merge() {
+        let hub = FakeHub::new();
+        let agent = hub.login("agent");
+        let (n, head) = open_pr(&hub, &agent, "b");
+        assert_eq!(agent.pr_get(n).unwrap().mergeable, Some(true));
+        hub.set_mergeable(n, None).unwrap();
+        assert_eq!(agent.pr_get(n).unwrap().mergeable, None);
+        hub.set_mergeable(n, Some(false)).unwrap();
+        assert_eq!(agent.pr_get(n).unwrap().mergeable, Some(false));
+        assert!(matches!(
+            agent.merge(n, MergeMethod::Squash, &head),
+            Err(ForgeError::NotMergeable { .. })
+        ));
+        hub.set_mergeable(n, Some(true)).unwrap();
+        agent.merge(n, MergeMethod::Squash, &head).unwrap();
+        let pr = agent.pr_get(n).unwrap();
+        assert_eq!((pr.state, pr.mergeable), (PrState::Merged, Some(false)));
+        assert!(hub.set_mergeable(999, Some(true)).is_err());
     }
 
     #[test]

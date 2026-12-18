@@ -1993,3 +1993,55 @@ fn an_unknown_permission_is_a_decode_error() {
     let err = forge(&script).permission("agent").unwrap_err();
     assert!(matches!(err, ForgeError::Decode { .. }), "{err:?}");
 }
+
+// Files
+
+#[test]
+fn file_get_reads_the_recorded_target_branch_config() {
+    let script = recording("file_get");
+    let gitea = forge(&script);
+    assert_eq!(
+        gitea
+            .file_get("main", ".devlore/config.yaml")
+            .unwrap()
+            .as_deref(),
+        Some("merge:\n  rules:\n    - branch: main\n      merger: human\n")
+    );
+    // The branch is one query value: `milestone/v1` is encoded, and its 404
+    // is `None`.
+    assert_eq!(
+        gitea
+            .file_get("milestone/v1", ".devlore/config.yaml")
+            .unwrap(),
+        None
+    );
+    script.assert_done();
+}
+
+#[test]
+fn file_get_on_a_directory_or_a_symlink_is_invalid() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/contents/docs?ref=main",
+            Reply::json(200, json!([{ "type": "file", "name": "a.md" }])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/contents/link?ref=main",
+            Reply::json(200, json!({ "type": "symlink", "target": "docs/a.md" })),
+        );
+    let gitea = forge(&script);
+    for path in ["docs", "link"] {
+        assert!(matches!(
+            gitea.file_get("main", path),
+            Err(ForgeError::Invalid { .. })
+        ));
+    }
+    assert!(matches!(
+        gitea.file_get("main", "/abs"),
+        Err(ForgeError::Invalid { .. })
+    ));
+    script.assert_done();
+}

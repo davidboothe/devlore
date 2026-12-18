@@ -143,11 +143,13 @@ impl Trust {
         Trust::new(logins, agent)
     }
 
-    fn is_identity(&self, login: &str) -> bool {
+    /// Whether `login` is a devlore identity (case is ignored).
+    pub fn is_identity(&self, login: &str) -> bool {
         self.identities.contains(&login.to_lowercase())
     }
 
-    fn is_agent(&self, login: &str) -> bool {
+    /// Whether `login` is the agent identity (case is ignored).
+    pub fn is_agent(&self, login: &str) -> bool {
         self.agent.as_deref() == Some(login.to_lowercase().as_str())
     }
 }

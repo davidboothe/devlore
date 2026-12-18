@@ -1,0 +1,40 @@
+[
+  {
+    "method": "GET",
+    "path": "/api/v1/repos/o/r/contents/.devlore/config.yaml?ref=main",
+    "status": 200,
+    "body": {
+      "name": "config.yaml",
+      "path": ".devlore/config.yaml",
+      "sha": "5b1d3c6f0e8a4f6a0b5e3a9d4c2f1e0d9c8b7a65",
+      "last_commit_sha": "08d948377aab94681d6623d74ca1ae502175f4af",
+      "type": "file",
+      "size": 55,
+      "encoding": "base64",
+      "content": "bWVyZ2U6CiAgcnVsZXM6CiAgICAtIGJyYW5jaDogbWFpbgogICAgICBtZXJnZXI6IGh1bWFuCg==",
+      "target": null,
+      "url": "http://gitea.test/api/v1/repos/o/r/contents/.devlore/config.yaml?ref=main",
+      "html_url": "http://gitea.test/o/r/src/branch/main/.devlore/config.yaml",
+      "git_url": "http://gitea.test/api/v1/repos/o/r/git/blobs/5b1d3c6f0e8a4f6a0b5e3a9d4c2f1e0d9c8b7a65",
+      "download_url": "http://gitea.test/o/r/raw/branch/main/.devlore/config.yaml",
+      "submodule_git_url": null,
+      "_links": {
+        "self": "http://gitea.test/api/v1/repos/o/r/contents/.devlore/config.yaml?ref=main",
+        "git": "http://gitea.test/api/v1/repos/o/r/git/blobs/5b1d3c6f0e8a4f6a0b5e3a9d4c2f1e0d9c8b7a65",
+        "html": "http://gitea.test/o/r/src/branch/main/.devlore/config.yaml"
+      }
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/api/v1/repos/o/r/contents/.devlore/config.yaml?ref=milestone%2Fv1",
+    "status": 404,
+    "body": {
+      "errors": [
+        "object does not exist [id: , rel_path: .devlore]"
+      ],
+      "message": "GetContentsOrList",
+      "url": "http://gitea.test/api/swagger"
+    }
+  }
+]

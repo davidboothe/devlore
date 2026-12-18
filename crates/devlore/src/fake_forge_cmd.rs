@@ -60,7 +60,16 @@ pub fn push(cwd: &Path, base: Option<&str>) -> Result<Output, Failure> {
         return Err(fail("no branch is checked out: nothing to push"));
     }
     let range = format!("{base}...HEAD");
-    let changed = git(cwd, &["diff", "--name-only", "--diff-filter=d", &range])?;
+    let changed = git(
+        cwd,
+        &[
+            "diff",
+            "--name-only",
+            "--diff-filter=d",
+            "--end-of-options",
+            &range,
+        ],
+    )?;
     let mut files = Vec::new();
     for path in changed.lines().filter(|l| !l.is_empty()) {
         let text = git(cwd, &["show", &format!("HEAD:{path}")])?;

@@ -19,6 +19,7 @@ The pure parts are in `devlore_core::run`: paths, branch names, the run record, 
 
 - **Path:** `<paths.worktrees>/<repo>/<issue>`, where `<repo>` is the name part of `forge.repo` (the main checkout's directory name when that is unset). `paths.worktrees` is required, e.g. `~/dev/worktrees`.
 - **Branch:** the PR's head branch once a PR exists. Before that it is `<branches.task_prefix><n>-<slug>` (`task/` by default), with the slug taken from the issue title: `task/42-export-campaign`.
+- **Git arguments:** the branch and the worktree path come from config and the forge, so each goes after `--end-of-options`, or as `-b`'s value. A task or target branch starting with `-` is refused before git runs: `git worktree add -b` hands the branch on to `git branch` without `--`, where it would be read as an option.
 - **Created from:** an existing task branch is reused (local first, then `origin/<branch>`). Otherwise the branch is created from the PR's target branch, or the default branch (`forge.default_branch`, else `main`) when there is no PR yet. `origin/<base>` is used when it exists, after a best-effort `git fetch origin`.
 - **Never the main checkout.** A worktree path that is the main checkout, or anywhere inside it, is refused. `start` also refuses any worktree whose git directory is the repository's own.
 
@@ -48,7 +49,8 @@ One run per worktree. The run record lives at `<worktree gitdir>/devlore/run.jso
 
 - **Agent and prompt:** the role's agent is `roles.<role>.agent`, and its command is `agents.<agent>.command`, split into words like a shell would (`codex exec`). The program must be on `PATH`, or be a path, before anything is created. Otherwise `run start` fails, naming the program and the config key. The prompt goes to the agent's stdin: the role text as `devlore role show <role>` prints it, a `---` line, and then the `next` action as one line of JSON, last.
 - **Logs:** stdout and stderr together go to `<paths.cache>/runs/<repo>/<issue>/<YYYYMMDDTHHMMSS>-<role>.log`, with the time in UTC. A run that starts in the same second as an earlier run of the same role (a crashed run started again at once) gets `<YYYYMMDDTHHMMSS>-<role>-2.log`, `-3`, and so on, so no two runs share a log. `paths.cache` defaults to `$XDG_CACHE_HOME/devlore`, else `~/.cache/devlore`.
-- **`via`:** `run start` refuses a role whose `roles.<role>.via` is `subagent`, because the orchestrator runs that role itself. So a role never runs both ways.
+- **`via`:** `run start` refuses a role whose `roles.<role>.via` is `subagent`, because the orchestrator runs that role itself. So a role never runs both ways. It also refuses a role whose `via` is unset (in config and in the `next` action), naming `roles.<role>.via`: the `devlore-build` skill stops and reports an action with no `via`, and `run start` doesn't guess either.
+- **Log files** are created with mode `0600`: they hold whatever the agent printed.
 
 ### The supervisor and its lock
 
@@ -89,6 +91,20 @@ Removed when the agent starts:
 - the token variables of every identity the role doesn't use: `DEVLORE_TOKEN_<ID>` and its `auth.<id>.env`, and any other `DEVLORE_TOKEN_*` that is set, unless an identity the role uses reads the same variable.
 
 This is hardening, not a boundary. The agent runs as the same OS user, so it could still read the human's keychain entry, token file or `gh` login, or another identity's keychain entry or token file, itself. devlore never hands these to it, and every write an agent makes goes through `devlore`, which only uses the identities' tokens (ADR 0006).
+
+So **role separation between agents rests on the role texts.** A developer agent that reads the reviewer's keychain entry or token file could submit a review as `reviewer`; nothing in the OS stops it, because every agent runs as the same user. What keeps a developer from reviewing its own work is that its role text tells it not to, and that every result is an event on the forge, attributed and visible to the human.
+
+### Launched runs can't record the human's decisions
+
+The supervisor sets `DEVLORE_RUN=<issue>:<role>` in the agent's environment. `spec approve`, `pr approve` and `escalation resolve` (the human's decisions, recorded by the agent identity with `"via": "chat"`) and `stage set` refuse inside a launched run, before they read or post anything, with exit status 1:
+
+```
+human decisions can't be recorded from a launched agent run; ask the human
+```
+
+A process is in a launched run when `DEVLORE_RUN` is set, or when its session id is the supervisor pid of a live run under `<paths.worktrees>/<repo>/`. The supervisor calls `setsid` first, so its pid is the session id of the watchdog, the agent and everything they start: moving them to the run's process group changes their group, not their session. So an agent that clears the variable is still caught. Without `paths.worktrees`, only the variable is checked.
+
+This is hardening against an agent that a prompt injection (text in an issue, a PR or a file) or plain confusion talks into "approving", not a security boundary. A same-user process set on evading it can start a session of its own and drop the variable, or read the human's token itself. The real boundary is the human's own approval on the forge, with branch protection requiring it (stage 6).
 
 ## Commands
 

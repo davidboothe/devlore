@@ -444,6 +444,16 @@ pub fn find_program(program: &str, cwd: &Path) -> Option<PathBuf> {
 impl Launcher for LocalLauncher {
     fn prepare(&self, req: &WorktreeRequest) -> Result<Worktree, LaunchError> {
         let repo = &req.repo;
+        // `git worktree add -b <branch>` hands the branch on to `git branch`
+        // with no `--`: a name starting with `-` would be read as an option
+        // there (`-D` deletes the base branch). Git never names a branch so.
+        for (what, name) in [("task branch", &req.branch), ("target branch", &req.base)] {
+            if name.is_empty() || name.starts_with('-') {
+                return Err(other(format!(
+                    "refused: the {what} `{name}` is not a branch name git allows"
+                )));
+            }
+        }
         let main = main_checkout(repo).map_err(other)?;
         let path = absolute(repo, &req.path);
         refuse_main_checkout(main.as_deref(), &path)?;
@@ -481,11 +491,18 @@ impl Launcher for LocalLauncher {
             // Best effort: offline, the refs already fetched are used.
             let _ = git(repo, &["fetch", "--quiet", "origin"]);
         }
+        // Branch names and paths come from config and the forge: each goes
+        // after `--end-of-options`, or as `-b`'s value (which git takes as
+        // is, leading `-` and all), so none is ever read as an option.
         let b = req.branch.as_str();
         let p = path.to_string_lossy().into_owned();
         let remote_branch = format!("origin/{b}");
         let origin = if ref_exists(repo, &format!("refs/heads/{b}")) {
-            git(repo, &["worktree", "add", "--quiet", &p, b]).map_err(other)?;
+            git(
+                repo,
+                &["worktree", "add", "--quiet", "--end-of-options", &p, b],
+            )
+            .map_err(other)?;
             WorktreeOrigin::ExistingBranch
         } else if ref_exists(repo, &format!("refs/remotes/origin/{b}")) {
             git(
@@ -497,6 +514,7 @@ impl Launcher for LocalLauncher {
                     "--track",
                     "-b",
                     b,
+                    "--end-of-options",
                     &p,
                     &remote_branch,
                 ],
@@ -524,6 +542,7 @@ impl Launcher for LocalLauncher {
                     "--no-track",
                     "-b",
                     b,
+                    "--end-of-options",
                     &p,
                     &start,
                 ],

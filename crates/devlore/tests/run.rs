@@ -874,6 +874,57 @@ fn start_refuses_a_role_run_as_a_subagent() {
 }
 
 #[test]
+fn start_refuses_a_role_whose_via_is_unset() {
+    // The build skill stops and reports an action with no `via`; `run
+    // start` refuses it the same way. `qa` has no `roles.qa` at all here.
+    let w = World::new("cat > /dev/null", "");
+    let n = w.approved_issue();
+    let out = run(w.start_with(n, Some("qa"), None));
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(
+        out.stderr.contains("roles.qa.via is not set"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("roles.qa.via: launcher"),
+        "{}",
+        out.stderr
+    );
+    assert!(!w.worktree(n).exists());
+}
+
+#[test]
+fn a_task_branch_that_reads_as_an_option_is_refused() {
+    // `git worktree add -b <branch>` hands the branch to `git branch`
+    // without `--`: `-D…` there would delete the base branch.
+    let w = World::new("cat > /dev/null", "branches: { task_prefix: \"-D\" }\n");
+    let n = w.approved_issue();
+    let out = w.start(n);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(
+        out.stderr.contains("is not a branch name git allows"),
+        "{}",
+        out.stderr
+    );
+    assert!(!w.worktree(n).exists());
+    git(&w.repo, &["rev-parse", "--verify", "refs/heads/main"]);
+}
+
+#[test]
+fn a_runs_log_is_readable_only_by_the_user() {
+    let w = World::new("cat > /dev/null\necho secret-ish output", "");
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    w.wait_stopped(n);
+    let logs = w.logs(n);
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    let mode = fs::metadata(&logs[0]).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+}
+
+#[test]
 fn start_refuses_when_next_is_not_a_role_to_run() {
     let w = World::new("cat > /dev/null", "");
     let issue = w
@@ -1160,16 +1211,20 @@ fn a_run_started_in_process_leaves_no_zombie_supervisor() {
 fn an_agent_gets_only_its_roles_identity_tokens() {
     // A supervisor that has both identities' tokens, as `devlore run
     // start` would when both are in the environment.
+    // The human's (`DEVLORE_TOKEN_HUMAN`, and `GH_TOKEN`, which `gh` reads)
+    // too: no role ever gets them. Every agent is told it is a launched run.
     let w = World::new(
         "cat > /dev/null\necho \"REVIEWER=${DEVLORE_TOKEN_REVIEWER:-unset} \
-         AGENT=${DEVLORE_TOKEN_AGENT:-unset}\"",
+         AGENT=${DEVLORE_TOKEN_AGENT:-unset} HUMAN=${DEVLORE_TOKEN_HUMAN:-unset} \
+         GH=${GH_TOKEN:-unset} RUN=${DEVLORE_RUN:-unset}\"",
         "",
     );
     let wrapper = agent_script(
         &w.tmp.path().join("agents"),
         "supervisor-with-tokens",
         &format!(
-            "export DEVLORE_TOKEN_REVIEWER=reviewer-token DEVLORE_TOKEN_AGENT=agent-token\n\
+            "export DEVLORE_TOKEN_REVIEWER=reviewer-token DEVLORE_TOKEN_AGENT=agent-token \
+             DEVLORE_TOKEN_HUMAN=human-token GH_TOKEN=gh-token\n\
              exec '{SUPERVISOR}' \"$@\""
         ),
     );
@@ -1182,14 +1237,21 @@ fn an_agent_gets_only_its_roles_identity_tokens() {
     ok(w.start_with(n, None, None));
     w.wait_stopped(n);
     let log = ok(run_cmd::log(&w.config, &w.env, n)).stdout;
-    assert!(log.contains("REVIEWER=unset AGENT=agent-token"), "{log}");
+    assert!(
+        log.contains(&format!(
+            "REVIEWER=unset AGENT=agent-token HUMAN=unset GH=unset RUN={n}:developer"
+        )),
+        "{log}"
+    );
 
     // The reviewer submits as `reviewer` too.
     ok(w.start_with(n, Some("reviewer"), None));
     w.wait_stopped(n);
     let log = ok(run_cmd::log(&w.config, &w.env, n)).stdout;
     assert!(
-        log.contains("REVIEWER=reviewer-token AGENT=agent-token"),
+        log.contains(&format!(
+            "REVIEWER=reviewer-token AGENT=agent-token HUMAN=unset GH=unset RUN={n}:reviewer"
+        )),
         "{log}"
     );
 }

@@ -562,8 +562,11 @@ fn pinned_head(g: &Gathered, arg: &str) -> Result<String, Failure> {
     Ok(pr.head.clone())
 }
 
-/// Refuses a `--by` that is empty or names a devlore identity.
+/// Refuses inside a launched agent run
+/// ([`crate::run_cmd::refuse_in_launched_run`]), and a `--by` that is empty
+/// or names a devlore identity.
 fn check_by(config: &Config, by: &str) -> Result<String, Failure> {
+    crate::run_cmd::refuse_in_launched_run(config)?;
     let by = by.trim();
     if by.is_empty() {
         return Err(fail("--by needs the human's forge login"));
@@ -1482,7 +1485,8 @@ fn plural_names(names: &[&str], one: &str, many: &str) -> String {
 }
 
 /// `devlore stage set <issue> <stage>`: checks the guards on entering the
-/// stage and sets its label; refuses naming each guard that failed.
+/// stage and sets its label; refuses naming each guard that failed. Refused
+/// inside a launched agent run, like the human's decisions.
 pub fn stage_set(
     agent: &dyn Forge,
     config: &Config,
@@ -1490,6 +1494,7 @@ pub fn stage_set(
     n: u64,
     name: &str,
 ) -> Result<Output, Failure> {
+    crate::run_cmd::refuse_in_launched_run(config)?;
     let target = Stage::from_name(name).ok_or_else(|| {
         let names: Vec<&str> = Stage::ALL.iter().map(|s| s.as_str()).collect();
         fail(format!(

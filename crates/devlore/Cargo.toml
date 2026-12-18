@@ -30,7 +30,7 @@ rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rpassword.workspace = true
-shell-words = "1"
+shell-words.workspace = true
 
 [dev-dependencies]
 # Builds the binary the tests run with `test-fake-forge`. Dev-dependency
@@ -45,4 +45,4 @@ assert_cmd.workspace = true
 insta.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-fs4 = "1"
+fs4.workspace = true

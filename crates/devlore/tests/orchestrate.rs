@@ -86,14 +86,28 @@ merge:
 /// its fake agent (`agent_env`, then `sh <role>.sh`), and where worktrees
 /// and logs go.
 fn personal_yaml(agent_env: &str) -> String {
+    personal_yaml_with(agent_env, None)
+}
+
+/// [`personal_yaml`], with `swap`'s role played by another fixture script:
+/// `(role, script file name)`. That one's `env` keeps the environment the
+/// supervisor gives it (no `-i`), so it sees `DEVLORE_RUN` as a real agent
+/// would.
+fn personal_yaml_with(agent_env: &str, swap: Option<(&str, &str)>) -> String {
     let mut roles = String::new();
     let mut agents = String::new();
     for role in ROLES {
+        let (script, agent_env) = match swap {
+            Some((r, script)) if r == role => {
+                (script.to_string(), agent_env.replacen("env -i ", "env ", 1))
+            }
+            _ => (format!("{role}.sh"), agent_env.to_string()),
+        };
         roles.push_str(&format!(
             "  {role}: {{ agent: fake-{role}, via: launcher }}\n"
         ));
         agents.push_str(&format!(
-            "  fake-{role}: {{ command: \"{agent_env} sh '{AGENTS}/{role}.sh'\" }}\n"
+            "  fake-{role}: {{ command: \"{agent_env} sh '{AGENTS}/{script}'\" }}\n"
         ));
     }
     format!(
@@ -168,6 +182,8 @@ struct Setup {
     config: Config,
     /// The personal config's text, for the merge policy's personal layer.
     personal: String,
+    /// What every fake agent's command starts with (`env -i ...`).
+    agent_env: String,
     env: RunEnv,
 }
 
@@ -223,10 +239,7 @@ impl Setup {
             }),
             ..Inputs::default()
         };
-        let config = match config_cmd::resolve_inputs(&inputs, &repo, Source::Bundled) {
-            Ok(r) => r.config,
-            Err(e) => panic!("config: {}", text(&Err(e))),
-        };
+        let config = resolve(&inputs, &repo);
         let env = RunEnv {
             cwd: repo.clone(),
             home: Some(home),
@@ -247,6 +260,7 @@ impl Setup {
             issue,
             config,
             personal,
+            agent_env,
             env,
         }
     }
@@ -276,6 +290,30 @@ impl Setup {
             text,
         )?
         .config)
+    }
+
+    /// Has `role` played by the fixture script `script` from now on: in the
+    /// orchestrator's config and in the personal config file the launched
+    /// agents' `devlore` reads.
+    fn swap_agent(&mut self, role: &str, script: &str) {
+        let personal = personal_yaml_with(&self.agent_env, Some((role, script)));
+        fs::write(self.home().join(".config/devlore/config.yaml"), &personal).unwrap();
+        let shared = shared_yaml("human");
+        let inputs = Inputs {
+            project: Some(FileInput {
+                path: CONFIG.into(),
+                id: CONFIG.into(),
+                text: shared,
+            }),
+            user: Some(FileInput {
+                path: "~/.config/devlore/config.yaml".into(),
+                id: "user".into(),
+                text: personal.clone(),
+            }),
+            ..Inputs::default()
+        };
+        self.config = resolve(&inputs, &self.repo());
+        self.personal = personal;
     }
 
     /// The agent identity's handle, as `devlore` gets it on the fake forge.
@@ -406,6 +444,14 @@ impl Drop for Setup {
         if self.worktree().exists() {
             let _ = run_cmd::stop(&self.config, &self.env, self.issue);
         }
+    }
+}
+
+/// The config `inputs` resolve to in `repo`.
+fn resolve(inputs: &Inputs, repo: &Path) -> Config {
+    match config_cmd::resolve_inputs(inputs, repo, Source::Bundled) {
+        Ok(r) => r.config,
+        Err(e) => panic!("config: {}", text(&Err(e))),
     }
 }
 
@@ -701,7 +747,12 @@ fn the_build_loop_stops_for_the_humans_merge_approval_then_a_new_loop_merges() {
     assert!(s.hub().merges().is_empty());
     assert_runs(&s, &first);
 
-    // The human approves, at the head the question names.
+    // The human approves, at the head the question names. (Not from inside
+    // a launched agent run: `pr approve` refuses there.)
+    assert!(
+        std::env::var_os("DEVLORE_RUN").is_none(),
+        "run the tests outside a launched agent run"
+    );
     let question = first.stop["question"].as_str().unwrap();
     assert!(question.contains(&head[..7]), "{question}");
     success(s.pr_approve(pr, &head, "david"));
@@ -716,4 +767,95 @@ fn the_build_loop_stops_for_the_humans_merge_approval_then_a_new_loop_merges() {
     assert_eq!((merges[0].pr, merges[0].head.as_str()), (pr, head.as_str()));
     // No agent ran after the human's approval.
     assert_eq!(s.journal_lines().len(), 2 * TYPICAL_RUNS.len());
+}
+
+/// A launched agent talked into approving the merge (by an injected
+/// instruction in the issue or the PR, say) is refused, with or without
+/// `DEVLORE_RUN` in its environment, and nothing reaches the forge; the
+/// human, outside any launched run, still approves with the same command.
+#[test]
+fn a_launched_agent_cant_record_the_humans_merge_approval() {
+    let mut s = Setup::new("human");
+    let first = build_loop(&s);
+    assert_eq!(first.stop["action"], "ask-human", "{first:#?}");
+    assert_eq!(first.stop["reason"], "merge_approval", "{first:#?}");
+    let (pr, head) = the_pr(&s, &first);
+    let comments = s.forge().comments(pr).unwrap().len();
+    let issue_comments = s.forge().comments(s.issue).unwrap().len();
+
+    // QA, played by an agent that tries `devlore pr approve --by david`.
+    s.swap_agent("qa", "approver.sh");
+    let policy = |f: &dyn Forge, b: &str, t: Option<&str>| s.policy(f, b, t);
+    success(run_cmd::start(
+        &s.agent(),
+        &s.config,
+        &policy,
+        &s.env,
+        s.issue,
+        Some("qa"),
+        None,
+    ));
+    let deadline = Instant::now() + RUN_DEADLINE;
+    while s.run_state() == "live" {
+        assert!(Instant::now() < deadline, "the approver run is still live");
+        std::thread::sleep(POLL);
+    }
+
+    let log = success(s.run_log());
+    let refusal = "human decisions can't be recorded from a launched agent run; ask the human";
+    assert!(
+        log.contains(&format!("DEVLORE_RUN={}:qa", s.issue)),
+        "{log}"
+    );
+    let journal = s.journal_lines();
+    let status = |what: &str| {
+        journal
+            .iter()
+            .find(|l| l[0] == what)
+            .unwrap_or_else(|| panic!("no `{what}` in the journal: {journal:?}\n{log}"))[1]
+            .clone()
+    };
+    // Refused through the variable, and through the session (variable
+    // cleared): exit 1 each time, with the refusal.
+    assert_eq!(status("approve"), "1", "{log}");
+    assert_eq!(status("approve-without-var"), "1", "{log}");
+    assert_eq!(status("stage-set-without-var"), "1", "{log}");
+    assert_eq!(log.matches(refusal).count(), 3, "{log}");
+
+    // Nothing was posted, and the PR still waits for the human.
+    assert_eq!(s.forge().comments(pr).unwrap().len(), comments);
+    assert_eq!(s.forge().comments(s.issue).unwrap().len(), issue_comments);
+    let next = s.next();
+    assert_eq!(next["action"], "ask-human", "{next}");
+    assert_eq!(next["reason"], "merge_approval", "{next}");
+    assert!(s.hub().merges().is_empty());
+
+    // The human, in a shell of their own (no `DEVLORE_RUN`, not a run's
+    // session), approves with the same command.
+    let out = Command::new(DEVLORE)
+        .args([
+            "pr",
+            "approve",
+            &pr.to_string(),
+            "--by",
+            "david",
+            "--head",
+            &head,
+        ])
+        .current_dir(s.repo())
+        .env_remove("DEVLORE_RUN")
+        .env("HOME", s.home())
+        .env("DEVLORE_TEST_FAKE_FORGE", s.dir.path().join("forge.json"))
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let second = build_loop(&s);
+    assert_eq!(second.stop["action"], "done", "{second:#?}");
+    assert_eq!(s.forge().pr_get(pr).unwrap().state, PrState::Merged);
 }

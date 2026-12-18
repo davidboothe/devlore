@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
 use nix::sys::signal::{kill, killpg};
-use nix::unistd::Pid;
+use nix::unistd::{Pid, getsid};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
@@ -67,6 +67,13 @@ fn proc_stat_fields(path: &Path) -> Option<Vec<String>> {
     // `pid (comm) state ppid pgrp ...`; comm may hold spaces and parens.
     let rest = &text[text.rfind(')')? + 1..];
     Some(rest.split_whitespace().map(String::from).collect())
+}
+
+/// This process's session id; `None` when the OS won't say.
+pub fn session_id() -> Option<u32> {
+    getsid(None)
+        .ok()
+        .and_then(|sid| u32::try_from(sid.as_raw()).ok())
 }
 
 /// What devlore checks about a process before it signals the group the
@@ -195,6 +202,11 @@ mod tests {
         assert!(process_info(child.id()).is_none());
         assert!(boot_id().is_some());
         assert_eq!(boot_id(), boot_id());
+    }
+
+    #[test]
+    fn this_process_has_a_session() {
+        assert!(session_id().is_some_and(|sid| sid > 0));
     }
 
     #[test]

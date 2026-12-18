@@ -321,6 +321,29 @@ pub fn agent_env_removals(config: &Config, role: &str, present: &[String]) -> Ve
     out
 }
 
+/// The variable every launched agent's environment carries, set by its
+/// supervisor: `<issue>:<role>` ([`launched_run_value`]). Commands that
+/// record a human's decision refuse while it is set.
+pub const LAUNCHED_RUN_VAR: &str = "DEVLORE_RUN";
+
+/// What those commands say when they refuse in a launched run.
+pub const LAUNCHED_RUN_REFUSAL: &str =
+    "human decisions can't be recorded from a launched agent run; ask the human";
+
+/// [`LAUNCHED_RUN_VAR`]'s value for a run: `42:reviewer`.
+pub fn launched_run_value(issue: u64, role: &str) -> String {
+    format!("{issue}:{role}")
+}
+
+/// Whether a process whose session id is `session` belongs to a launched
+/// run: each run's supervisor starts its own session, so its pid is the
+/// session id of the agent and of everything the agent starts (unless it
+/// starts a session of its own). `live_supervisors` are the supervisor pids
+/// of the live runs' records. An unknown session is no run's.
+pub fn in_launched_session(session: Option<u32>, live_supervisors: &[u32]) -> bool {
+    session.is_some_and(|sid| live_supervisors.contains(&sid))
+}
+
 /// How long ago something happened, for `run status`'s STARTED column:
 /// `12s ago`, `4m ago`, `1h ago`, `3d ago`.
 pub fn ago_short(seconds: i64) -> String {
@@ -405,6 +428,17 @@ mod tests {
         let p = prompt("# Reviewer\n\nReview.\n\n", "{\"action\": \"run-role\"}\n");
         assert!(p.starts_with("# Reviewer\n\nReview.\n\n---\n"), "{p}");
         assert!(p.ends_with("\n\n{\"action\": \"run-role\"}\n"), "{p}");
+    }
+
+    #[test]
+    fn a_session_led_by_a_live_runs_supervisor_is_a_launched_run() {
+        assert_eq!(launched_run_value(42, "reviewer"), "42:reviewer");
+        assert!(in_launched_session(Some(4810), &[4700, 4810]));
+        // The human's shell leads its own session: no supervisor's pid.
+        assert!(!in_launched_session(Some(1234), &[4700, 4810]));
+        assert!(!in_launched_session(Some(4810), &[]));
+        // getsid failed: nothing to match.
+        assert!(!in_launched_session(None, &[4810]));
     }
 
     #[test]

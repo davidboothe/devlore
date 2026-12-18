@@ -11,8 +11,8 @@
 //!
 //! `start` refuses a role whose `roles.<role>.via` is `subagent` (the
 //! orchestrator runs it itself), so the two ways of running a role never
-//! overlap. The agent reads the role's text (as `devlore role show`
-//! prints it) and then the `next` action as JSON on stdin; it makes every
+//! overlap, and one whose `via` is unset (config doesn't say how it runs).
+//! The agent reads the role's text (as `devlore role show` prints it) and then the `next` action as JSON on stdin; it makes every
 //! write through `devlore`, so `next` and the guards still decide.
 
 use std::path::{Path, PathBuf};
@@ -22,12 +22,12 @@ use devlore_core::build::next::{Action, Mode, Role, RunRole};
 use devlore_core::config::Config;
 use devlore_core::config::model::{Launcher as LauncherKind, Via};
 use devlore_core::run::{
-    self as core_run, RunRecord, agent_env_removals, ago_long, ago_short, log_file_name,
-    task_branch, task_prefix,
+    self as core_run, LAUNCHED_RUN_REFUSAL, LAUNCHED_RUN_VAR, RunRecord, agent_env_removals,
+    ago_long, ago_short, in_launched_session, log_file_name, task_branch, task_prefix,
 };
 use devlore_forge::Forge;
 use devlore_launch::local::{self, find_program, main_checkout};
-use devlore_launch::process::{now, seconds_since};
+use devlore_launch::process::{now, seconds_since, session_id};
 use devlore_launch::{
     LaunchError, Launcher, Liveness, LocalLauncher, RunRequest, StopResult, WorktreeOrigin,
     WorktreeRequest,
@@ -116,6 +116,10 @@ impl RunEnv {
 
 /// Where this repository's runs go.
 struct Places {
+    /// `paths.worktrees` as configured (`~` unexpanded).
+    worktrees_setting: String,
+    /// The repository's name.
+    repo: String,
     /// `<paths.worktrees>/<repo>`, expanded.
     worktrees: PathBuf,
     /// `<cache>/runs/<repo>`, expanded.
@@ -123,8 +127,30 @@ struct Places {
 }
 
 impl Places {
-    fn worktree(&self, issue: u64) -> PathBuf {
-        self.worktrees.join(issue.to_string())
+    /// `<paths.worktrees>/<repo>/<issue>`, expanded: the path
+    /// `devlore_core::run::worktree_path` computes.
+    fn worktree(&self, env: &RunEnv, issue: u64) -> PathBuf {
+        env.expand(&core_run::worktree_path(
+            &self.worktrees_setting,
+            &self.repo,
+            issue,
+        ))
+    }
+
+    /// The issues that have a worktree directory under
+    /// `<paths.worktrees>/<repo>/`, in order.
+    fn issues(&self) -> std::io::Result<Vec<u64>> {
+        let mut issues: Vec<u64> = match std::fs::read_dir(&self.worktrees) {
+            Ok(entries) => entries
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| e.file_name().to_str()?.parse().ok())
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        issues.sort_unstable();
+        Ok(issues)
     }
 }
 
@@ -161,8 +187,10 @@ fn places(config: &Config, env: &RunEnv) -> Result<Places, Failure> {
             .ok_or_else(|| fail("paths.cache is not set and there is no home directory"))?,
     };
     Ok(Places {
+        worktrees_setting: worktrees.to_string(),
         worktrees: env.expand(&core_run::repo_worktrees(worktrees, &repo)),
         logs: cache.join("runs").join(&repo),
+        repo,
     })
 }
 
@@ -368,11 +396,23 @@ pub fn start(
 
     // Which agent, and how it is started.
     let via = role_config.and_then(|r| r.via).or(action.via);
-    if via == Some(Via::Subagent) {
-        return Err(fail(format!(
-            "refused: roles.{role}.via is `subagent`: the orchestrator runs {role} itself \
-             as a sub-agent. To run it through the launcher, set roles.{role}.via: launcher"
-        )));
+    match via {
+        Some(Via::Launcher) => {}
+        Some(Via::Subagent) => {
+            return Err(fail(format!(
+                "refused: roles.{role}.via is `subagent`: the orchestrator runs {role} itself \
+                 as a sub-agent. To run it through the launcher, set roles.{role}.via: launcher"
+            )));
+        }
+        // The build skill stops and reports an action with no `via`; so
+        // does `run start`, rather than guess.
+        None => {
+            return Err(fail(format!(
+                "refused: roles.{role}.via is not set, so config doesn't say how {role} \
+                 runs: set roles.{role}.via: launcher to run it through `devlore run start` \
+                 (or `subagent` to have the orchestrator run it itself)"
+            )));
+        }
     }
     let agent = role_config
         .and_then(|r| r.agent.as_deref())
@@ -412,7 +452,7 @@ pub fn start(
 
     // The worktree, refusing before touching it if a run is live there.
     let launcher = env.launcher();
-    let path = places.worktree(issue);
+    let path = places.worktree(env, issue);
     if path.exists() {
         let liveness = launcher.liveness(&path);
         if liveness.is_live() {
@@ -618,23 +658,19 @@ pub fn status(config: &Config, env: &RunEnv, issue: Option<u64>) -> Result<Outpu
     let places = places(config, env)?;
     let launcher = env.launcher();
     let rows = match issue {
-        Some(n) => vec![row(env, n, &launcher.liveness(&places.worktree(n)), true)],
+        Some(n) => vec![row(
+            env,
+            n,
+            &launcher.liveness(&places.worktree(env, n)),
+            true,
+        )],
         None => {
-            let mut issues: Vec<u64> = match std::fs::read_dir(&places.worktrees) {
-                Ok(entries) => entries
-                    .flatten()
-                    .filter(|e| e.path().is_dir())
-                    .filter_map(|e| e.file_name().to_str()?.parse().ok())
-                    .collect(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => {
-                    return Err(fail(format!(
-                        "could not list {}: {e}",
-                        env.tilde(&places.worktrees)
-                    )));
-                }
-            };
-            issues.sort_unstable();
+            let issues = places.issues().map_err(|e| {
+                fail(format!(
+                    "could not list {}: {e}",
+                    env.tilde(&places.worktrees)
+                ))
+            })?;
             if issues.is_empty() {
                 return Ok(Output::ok(format!(
                     "No issue worktrees in {}\n",
@@ -643,7 +679,7 @@ pub fn status(config: &Config, env: &RunEnv, issue: Option<u64>) -> Result<Outpu
             }
             issues
                 .into_iter()
-                .map(|n| row(env, n, &launcher.liveness(&places.worktree(n)), false))
+                .map(|n| row(env, n, &launcher.liveness(&places.worktree(env, n)), false))
                 .collect()
         }
     };
@@ -653,7 +689,7 @@ pub fn status(config: &Config, env: &RunEnv, issue: Option<u64>) -> Result<Outpu
 /// `devlore run stop <issue>`.
 pub fn stop(config: &Config, env: &RunEnv, issue: u64) -> Result<Output, Failure> {
     let places = places(config, env)?;
-    let path = places.worktree(issue);
+    let path = places.worktree(env, issue);
     let shown = env.tilde(&path);
     let launcher = env.launcher();
     let liveness = launcher.liveness(&path);
@@ -698,7 +734,7 @@ pub fn stop(config: &Config, env: &RunEnv, issue: u64) -> Result<Output, Failure
 /// `devlore run log <issue>`: the latest run's log, as it is.
 pub fn log(config: &Config, env: &RunEnv, issue: u64) -> Result<Output, Failure> {
     let places = places(config, env)?;
-    let liveness = env.launcher().liveness(&places.worktree(issue));
+    let liveness = env.launcher().liveness(&places.worktree(env, issue));
     let path = match liveness.record() {
         Some(r) => PathBuf::from(&r.log),
         None => {
@@ -723,10 +759,58 @@ pub fn log(config: &Config, env: &RunEnv, issue: u64) -> Result<Output, Failure>
     Ok(Output::ok(String::from_utf8_lossy(&text).into_owned()))
 }
 
+// ---------------------------------------------------------------------------
+// Launched runs never record a human's decision
+
+/// Refuses, posting nothing, when this process runs inside a launched
+/// agent run: the commands that record a human's decision (`spec approve`,
+/// `pr approve`, `escalation resolve`) and `stage set` call it first, so an
+/// agent that a prompt injection or confusion talks into "approving" is
+/// stopped.
+///
+/// It is a launched run when [`LAUNCHED_RUN_VAR`] is set (each supervisor
+/// sets it for its agent), or when this process's session id is the
+/// supervisor pid of a live run under `<paths.worktrees>/<repo>/` (each
+/// supervisor leads its own session, so that catches an agent that
+/// cleared the variable). Without `paths.worktrees` only the variable is
+/// checked.
+///
+/// Hardening against injected or confused agents, not a security boundary:
+/// a same-user process set on evading it can start a session of its own.
+/// The boundary is the human's native approval and branch protection.
+pub fn refuse_in_launched_run(config: &Config) -> Result<(), Failure> {
+    let launched = std::env::var_os(LAUNCHED_RUN_VAR).is_some()
+        || in_launched_session(session_id(), &live_supervisors(config));
+    if launched {
+        return Err(Failure::Rendered(LAUNCHED_RUN_REFUSAL.to_string()));
+    }
+    Ok(())
+}
+
+/// The supervisor pids of the live runs (or runs that count as live) under
+/// `<paths.worktrees>/<repo>/`; none when that can't be worked out.
+fn live_supervisors(config: &Config) -> Vec<u32> {
+    let Ok(env) = RunEnv::from_process() else {
+        return Vec::new();
+    };
+    let Ok(places) = places(config, &env) else {
+        return Vec::new();
+    };
+    let launcher = env.launcher();
+    places
+        .issues()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| launcher.liveness(&places.worktree(&env, n)))
+        .filter(Liveness::is_live)
+        .filter_map(|l| l.record().and_then(|r| r.supervisor))
+        .collect()
+}
+
 /// The run record file of an issue's worktree, for tests and tools.
 pub fn record_path(config: &Config, env: &RunEnv, issue: u64) -> Result<PathBuf, Failure> {
     let places = places(config, env)?;
-    local::run_dir(&places.worktree(issue))
+    local::run_dir(&places.worktree(env, issue))
         .map(|d| d.join(local::RECORD))
         .map_err(fail)
 }

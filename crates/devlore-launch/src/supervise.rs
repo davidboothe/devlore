@@ -3,7 +3,10 @@
 //! The supervisor reads a [`SuperviseRequest`] (JSON) on stdin, then:
 //!
 //! 1. starts its own session, so it outlives the `run start` that spawned
-//!    it and no terminal signal reaches it;
+//!    it and no terminal signal reaches it; its pid is then the session id
+//!    of the watchdog, the agent and whatever they start (`process_group`
+//!    changes the group, never the session), which is how a command tells
+//!    it runs inside a launched run even without `DEVLORE_RUN`;
 //! 2. opens `<gitdir>/devlore/run.json` and takes an exclusive `flock` on it,
 //!    held until it exits (if another process holds it, it says
 //!    [`BUSY`] and exits), and at once rewrites the record as this run's,
@@ -12,7 +15,8 @@
 //! 3. starts the **watchdog** (`devlore run supervise --watchdog`) as the
 //!    leader of a new process group, then the agent in that group: its
 //!    command, in the worktree, the prompt on stdin, stdout and stderr to
-//!    the log, without the environment variables the request removes;
+//!    the log, without the environment variables the request removes and
+//!    with `DEVLORE_RUN=<issue>:<role>` (the log is created mode 0600);
 //! 4. writes the record (pids, the boot id and the leader's start time
 //!    included) in place on the locked file, and says `ready <record>` on
 //!    stdout: `run start` returns then;
@@ -64,12 +68,13 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
-use devlore_core::run::{Outcome, RunEnd, RunRecord};
+use devlore_core::run::{LAUNCHED_RUN_VAR, Outcome, RunEnd, RunRecord, launched_run_value};
 use fs4::FileExt;
 use nix::sys::signal::{SigSet, SigmaskHow, Signal, killpg, sigprocmask};
 use nix::unistd::{Pid, getpgrp, setsid};
@@ -238,7 +243,13 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
             format!("could not create {}: {e}", dir.display()),
         ));
     }
-    let log = match OpenOptions::new().create(true).append(true).open(&log_path) {
+    // Only the user reads a log: it holds whatever the agent printed.
+    let log = match OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&log_path)
+    {
         Ok(log) => log,
         Err(e) => {
             return Err(fail_run(
@@ -303,6 +314,12 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
     for var in &req.env_remove {
         cmd.env_remove(var);
     }
+    // Marks the agent's environment as a launched run's: the commands that
+    // record a human's decision refuse there.
+    cmd.env(
+        LAUNCHED_RUN_VAR,
+        launched_run_value(req.record.issue, &req.record.role),
+    );
     let mut agent = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {

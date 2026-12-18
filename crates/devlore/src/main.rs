@@ -574,8 +574,8 @@ fn spec(command: SpecCommand) -> Result<Output, Failure> {
 }
 
 /// The target branch's shared config, resolved as the project layer.
-fn policy(branch: &str, text: Option<&str>) -> Result<Config, Failure> {
-    Ok(config_cmd::resolve_for_branch(branch, text)?.config)
+fn policy(forge: &dyn Forge, branch: &str, text: Option<&str>) -> Result<Config, Failure> {
+    Ok(config_cmd::resolve_for_branch(forge, branch, text)?.config)
 }
 
 /// The branch checked out in the working directory.

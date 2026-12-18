@@ -19,6 +19,11 @@
 //! [`PolicyFn`]. It then calls the pure functions in
 //! `devlore_core::build` and writes.
 //!
+//! - Events are judged by the target branch's config (the default branch's
+//!   before a PR exists): its identities decide which markers count, so a
+//!   PR can't add an identity. Writes use the worktree's identities, whose
+//!   tokens the command holds. A local preset that config extends is read
+//!   from the same branch on the forge, never from disk.
 //! - Every submit parses and validates its file against the PR's current
 //!   state **before** writing anything; a refusal writes nothing.
 //! - Build events live as conversation comments: `pr_open`, `drift` and
@@ -77,7 +82,7 @@ use crate::{Failure, InputFile, Output};
 /// branch and the text of its `.devlore/config.yaml` (`None` when it has
 /// none). The binary resolves it as the project layer in place of the
 /// worktree's file; tests resolve it from the text alone.
-pub type PolicyFn<'a> = &'a dyn Fn(&str, Option<&str>) -> Result<Config, Failure>;
+pub type PolicyFn<'a> = &'a dyn Fn(&dyn Forge, &str, Option<&str>) -> Result<Config, Failure>;
 
 /// The roles, as `roles.<id>` names them.
 const DEVELOPER: &str = "developer";
@@ -104,9 +109,14 @@ pub struct Gathered {
     pub pr: Option<PrInfo>,
     /// CI statuses at the PR head.
     pub checks: Vec<CoreCheckStatus>,
-    /// The shared config on the PR's target branch (the worktree's before a
-    /// PR exists).
+    /// The shared config on the PR's target branch (the default branch's
+    /// before a PR exists).
     pub policy: Config,
+    /// Who judged the events: identities from [`Gathered::policy`].
+    pub trust: Trust,
+    /// Set when the target branch has no `.devlore/config.yaml` but the
+    /// worktree has a config: gates and the merger fall back to defaults.
+    pub policy_warning: Option<String>,
     pub settings: MergeSettings,
     pub links: BTreeMap<String, String>,
     /// Warnings for stderr: permission lookups that failed.
@@ -130,6 +140,27 @@ impl Gathered {
             merge_settings: self.settings,
             finding_links: &self.links,
         }
+    }
+
+    /// The warnings, then the policy warning when there is one: for the
+    /// commands that compute gates or the merger.
+    fn policy_stderr(&self) -> String {
+        let mut text = self.warnings.clone();
+        if let Some(w) = &self.policy_warning {
+            text.push_str(w);
+        }
+        text
+    }
+
+    /// Refuses a `--by` that the judging config names as an identity.
+    fn check_by(&self, by: &str) -> Result<(), Failure> {
+        if self.trust.is_identity(by) {
+            return Err(fail(format!(
+                "`{by}` is a devlore identity on the target branch; --by names the human \
+                 who decided"
+            )));
+        }
+        Ok(())
     }
 
     /// The PR, which must be open.
@@ -209,19 +240,66 @@ pub fn gather(
 ) -> Result<Gathered, Failure> {
     let issue = forge.issue_get(n).map_err(forge_err)?;
     let issue_comments = forge.comments(n).map_err(forge_err)?;
-    let base_trust = Trust::from_config(config);
     let issue_events = to_reducer(&issue_comments);
+
+    // Events are judged by the shared config on the target branch (ADR
+    // 0020), never the worktree's: a PR can't add an identity to make an
+    // outsider's markers count. Before a PR exists that is the default
+    // branch. Only when the branch has no `.devlore/config.yaml` at all
+    // are the identities the worktree's (see `policy_warning`).
+    let default_branch = config
+        .forge
+        .as_ref()
+        .and_then(|f| f.default_branch.clone())
+        .unwrap_or_else(|| "main".into());
+    let load_policy = |branch: &str| -> Result<(Config, bool), Failure> {
+        let text = forge.file_get(branch, CONFIG_PATH).map_err(forge_err)?;
+        let resolved = policy(forge, branch, text.as_deref())?;
+        Ok((resolved, text.is_some()))
+    };
+    let judge_trust = |policy: &Config, has_file: bool| {
+        Trust::from_config(if has_file { policy } else { config })
+    };
+    let (mut policy_config, mut has_file) = load_policy(&default_branch)?;
+    let mut base_trust = judge_trust(&policy_config, has_file);
     // `pr_open` lives on the issue: it names the PR whose comments to read.
     let pr_number = build_reduce::reduce(&issue_events, &base_trust)
         .pr
         .map(|p| p.pr);
-    let (pr, pr_comments, reviews) = match pr_number {
+    let pr = pr_number
+        .map(|p| forge.pr_get(p).map_err(forge_err))
+        .transpose()?;
+    let mut policy_branch = default_branch;
+    if let Some(p) = &pr
+        && p.base != policy_branch
+    {
+        (policy_config, has_file) = load_policy(&p.base)?;
+        policy_branch = p.base.clone();
+        base_trust = judge_trust(&policy_config, has_file);
+        let again = build_reduce::reduce(&issue_events, &base_trust)
+            .pr
+            .map(|p| p.pr);
+        if again != pr_number {
+            return Err(fail(format!(
+                "#{n}'s PR depends on which branch's identities judge it (PR #{} targets \
+                 {}): check the issue's `pr_open` events",
+                p.number, p.base
+            )));
+        }
+    }
+    let policy_warning = (!has_file && config.identities.is_some()).then(|| {
+        format!(
+            "warning: {policy_branch} has no {CONFIG_PATH}: merge rules, required checks and \
+             QA fall back to devlore's defaults (every merge needs a human, no required \
+             checks), and devlore identities are taken from this worktree's config\n"
+        )
+    });
+    let (pr_comments, reviews) = match &pr {
         Some(p) => (
-            Some(forge.pr_get(p).map_err(forge_err)?),
-            forge.comments(p).map_err(forge_err)?,
-            forge.reviews(p).map_err(forge_err)?,
+            forge.comments(p.number).map_err(forge_err)?,
+            forge.reviews(p.number).map_err(forge_err)?,
         ),
-        None => (None, Vec::new(), Vec::new()),
+        None => (Vec::new(), Vec::new()),
     };
     let mut all: Vec<Comment> = issue_comments.iter().chain(&pr_comments).cloned().collect();
     all.sort_by_key(|c| (c.created_at, c.id));
@@ -243,7 +321,7 @@ pub fn gather(
     let mut logins = spec_reduce::permission_lookups(&issue_events, &base_trust);
     logins.extend(build_reduce::permission_lookups(&all, &base_trust));
     logins.extend(natives.iter().map(|a| a.author.to_lowercase()));
-    let mut trust = base_trust.clone();
+    let mut trust = base_trust;
     let mut warnings = String::new();
     for login in logins {
         let permission = match forge.permission(&login) {
@@ -280,13 +358,7 @@ pub fn gather(
             .collect(),
         _ => Vec::new(),
     };
-    let policy = match &pr {
-        Some(p) => {
-            let text = forge.file_get(&p.base, CONFIG_PATH).map_err(forge_err)?;
-            policy(&p.base, text.as_deref())?
-        }
-        None => config.clone(),
-    };
+    let policy = policy_config;
 
     let milestone = match &issue.milestone {
         Some(m) => {
@@ -305,7 +377,7 @@ pub fn gather(
     let mut links = BTreeMap::new();
     if let Some(p) = &pr {
         for c in reviews.iter().flat_map(|r| &r.comments) {
-            if c.id == 0 || !base_trust.is_identity(&c.author) {
+            if c.id == 0 || !trust.is_identity(&c.author) {
                 continue;
             }
             if let Some(id) = inline_finding_id(&c.body) {
@@ -331,6 +403,8 @@ pub fn gather(
         },
         links,
         warnings,
+        trust,
+        policy_warning,
     })
 }
 
@@ -1038,6 +1112,7 @@ pub fn pr_approve(
 ) -> Result<Output, Failure> {
     let by = check_by(config, by)?;
     let g = gather_pr(agent, config, policy, pr)?;
+    g.check_by(&by)?;
     let head = g.open_pr()?.head.clone();
     let payload = MergeApproval {
         head: head.clone(),
@@ -1078,6 +1153,7 @@ pub fn escalation_resolve(
     let by = check_by(config, by)?;
     let text = notes_text(notes)?;
     let g = gather(agent, config, policy, n)?;
+    g.check_by(&by)?;
     let limit = g.ctx(config).fix_check_limit();
     let resolution = g
         .build
@@ -1189,7 +1265,7 @@ pub fn next_cmd(
     };
     Ok(Output {
         stdout,
-        stderr: g.warnings,
+        stderr: g.policy_stderr(),
         success: true,
     })
 }
@@ -1348,7 +1424,7 @@ pub fn stage_set(
     }
     Ok(Output {
         stdout,
-        stderr: g.warnings,
+        stderr: g.policy_stderr(),
         success: true,
     })
 }
@@ -1395,7 +1471,7 @@ pub fn pr_merge(
             short(&a.head, HEAD)
         ));
     }
-    let mut stderr = g.warnings.clone();
+    let mut stderr = g.policy_stderr();
     if let Some(refusal) = decision.refusal() {
         stdout.push_str(&refusal.message());
         stdout.push('\n');

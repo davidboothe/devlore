@@ -420,6 +420,13 @@ pub fn reduce(comments: &[Comment], trust: &Trust) -> BuildState {
 fn human_author(author: &str, by: &str, via: Option<&str>, trust: &Trust) -> Result<(), String> {
     let chat = via == Some(VIA_CHAT) && trust.is_agent(author);
     if chat {
+        // The human named in chat can't be an identity: an agent can't
+        // approve or decide in its own name.
+        if trust.is_identity(by) {
+            return Err(format!(
+                "chat event names `{by}`, a devlore identity, as the human"
+            ));
+        }
         return Ok(());
     }
     if trust.is_agent(author) {

@@ -57,6 +57,9 @@ fn main_yaml(main_merger: &str, extra: &str) -> String {
         "\
 version: 1
 extends: base
+identities:
+  agent: {{ user: agent }}
+  reviewer: {{ user: reviewer }}
 workflow: {{ qa: false }}
 merge:
   method: squash
@@ -88,8 +91,17 @@ fn resolve(path: &str, text: Option<&str>) -> Config {
 }
 
 /// The policy resolver: the target branch's file as the project layer.
-fn policy(branch: &str, text: Option<&str>) -> Result<Config, Failure> {
-    Ok(resolve(&format!("{CONFIG} on {branch}"), text))
+/// The policy resolver the binary uses, without the personal layers.
+fn policy(forge: &dyn Forge, branch: &str, text: Option<&str>) -> Result<Config, Failure> {
+    Ok(config_cmd::resolve_for_branch_with(
+        Inputs::default(),
+        Path::new(FIXTURES),
+        Source::Bundled,
+        forge,
+        branch,
+        text,
+    )?
+    .config)
 }
 
 const POLICY: PolicyFn<'static> = &policy;
@@ -150,15 +162,23 @@ fn notes(text: &str) -> InputFile {
 }
 
 fn world(worktree_extra: &str, main: &str) -> World {
+    world_from(&worktree_yaml(worktree_extra), Some(main))
+}
+
+/// A world from the worktree's whole config file, and `main`'s (`None`:
+/// main has no `.devlore/config.yaml`).
+fn world_from(worktree: &str, main: Option<&str>) -> World {
     let hub = FakeHub::new();
-    hub.put_file("main", CONFIG, main).unwrap();
+    if let Some(main) = main {
+        hub.put_file("main", CONFIG, main).unwrap();
+    }
     hub.set_permission("david", Permission::Write);
     World {
         agent: hub.login("agent"),
         reviewer: hub.login("reviewer"),
         david: hub.login("david"),
         hub,
-        config: resolve(CONFIG, Some(&worktree_yaml(worktree_extra))),
+        config: resolve(CONFIG, Some(worktree)),
     }
 }
 
@@ -493,7 +513,7 @@ fn submits_refuse_bad_files_before_writing_anything() {
         ),
     ));
     assert!(
-        r.stderr.contains("only fixed or verified findings"),
+        r.stderr.contains("only fixed findings can be fix-checked"),
         "{}",
         r.stderr
     );
@@ -868,7 +888,10 @@ merge:
 ";
     let w = world(loosening, &main_yaml("human", ""));
     let (n, pr) = w.with_pr();
-    let branch_config = format!("version: 1\nextends: base\n{loosening}");
+    let branch_config = format!(
+        "version: 1\nextends: base\nidentities:\n  agent: {{ user: agent }}\n  \
+         reviewer: {{ user: reviewer }}\n{loosening}"
+    );
     w.hub.put_file(BRANCH, CONFIG, &branch_config).unwrap();
     w.review(pr, json!([]));
     let head = w.head(pr);
@@ -1400,4 +1423,144 @@ fn commands_refuse_a_pr_that_devlore_did_not_open() {
         "{}",
         r.stderr
     );
+}
+
+// ---------------------------------------------------------------------------
+// The target branch judges (ADR 0020)
+
+const IDENTITIES: &str = "identities:\n  agent: { user: agent }\n  reviewer: { user: reviewer }\n";
+
+/// A local preset the target branch's config extends is read from that
+/// branch on the forge: a PR editing the preset (or a stale copy on local
+/// disk) can't loosen the rules, and a missing preset fails closed.
+#[test]
+fn local_presets_of_the_target_branch_are_read_from_that_branch() {
+    let main = format!("version: 1\nextends: ./presets/house.yaml\n{IDENTITIES}");
+    let house_human = "\
+extends: base
+workflow: { qa: false }
+merge:
+  rules:
+    - { target: main, merger: human }
+";
+    let house_agent = house_human.replace("merger: human", "merger: agent");
+    let w = world(QA_OFF, &main);
+    w.hub
+        .put_file("main", ".devlore/presets/house.yaml", house_human)
+        .unwrap();
+    let (_, pr) = w.approved_pr();
+    // The PR's branch loosens the preset: main's copy still rules.
+    w.hub
+        .put_file(BRANCH, ".devlore/presets/house.yaml", &house_agent)
+        .unwrap();
+    w.fix_check(pr, json!([]));
+    let r = w.merge(pr);
+    assert_eq!(r.code, 1, "{r:?}");
+    assert!(
+        r.stdout
+            .contains("Merger for main: human (rule `main` in .devlore/config.yaml on main)"),
+        "{}",
+        r.stdout
+    );
+    w.assert_open_and_unmerged(pr);
+
+    // Main loosens it itself: then an agent merges.
+    w.hub
+        .put_file("main", ".devlore/presets/house.yaml", &house_agent)
+        .unwrap();
+    let r = w.merge(pr);
+    assert!(r.stdout.contains("Merger for main: agent"), "{}", r.stdout);
+
+    // A preset missing on main, or a path leaving the repository: every
+    // command refuses, rather than fall back to defaults or the disk.
+    for (extends, why) in [
+        (
+            "./presets/gone.yaml",
+            ".devlore/presets/gone.yaml is not on main",
+        ),
+        ("../../outside.yaml", "leaves the repository"),
+    ] {
+        let w = world(
+            QA_OFF,
+            &format!("version: 1\nextends: {extends}\n{IDENTITIES}"),
+        );
+        let n = w
+            .agent
+            .issue_create(&NewIssue {
+                title: "t".into(),
+                body: "b".into(),
+                ..NewIssue::default()
+            })
+            .unwrap()
+            .number;
+        let r = run(build_cmd::next_cmd(&w.agent, &w.config, POLICY, n, true));
+        assert_eq!(r.code, 1, "{r:?}");
+        assert!(r.stderr.contains(why), "{}", r.stderr);
+    }
+}
+
+/// A PR's branch (the worktree) adding an identity doesn't make that
+/// account's markers count: identities come from the target branch.
+#[test]
+fn an_identity_added_by_the_pr_branch_does_not_make_its_markers_count() {
+    let worktree = worktree_yaml(QA_ON).replace(
+        "  reviewer: { user: reviewer }\n",
+        "  reviewer: { user: reviewer }\n  helper: { user: mallory }\n",
+    );
+    let w = world_from(&worktree, Some(&main_yaml("agent", "")));
+    let (n, pr) = w.approved_pr();
+    let head = w.head(pr);
+    let mallory = w.hub.login("mallory");
+    w.post_event(
+        &mallory,
+        pr,
+        EventKind::Qa,
+        json!({"head": head, "verdict": "pass"}),
+    );
+    assert_eq!(w.next_json(n)["role"], "qa");
+    let g = build_cmd::gather(&w.agent, &w.config, POLICY, n).unwrap();
+    assert!(
+        g.build
+            .ignored
+            .iter()
+            .any(|i| i.author == "mallory" && i.reason.contains("not a devlore identity")),
+        "{:?}",
+        g.build.ignored
+    );
+    let r = w.merge(pr);
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stdout.contains(&format!("✗ no QA at {}", &head[..7])),
+        "{}",
+        r.stdout
+    );
+    w.assert_open_and_unmerged(pr);
+}
+
+/// No `.devlore/config.yaml` on the target branch: the commands that
+/// compute gates or the merger warn, and the merger is a human.
+#[test]
+fn a_target_branch_without_config_warns_and_needs_a_human() {
+    let w = world_from(&worktree_yaml(QA_OFF), None);
+    let (n, pr) = w.approved_pr();
+    let warning = "warning: main has no .devlore/config.yaml: merge rules, required checks and QA \
+                   fall back to devlore's defaults";
+    let next = ok(build_cmd::next_cmd(&w.agent, &w.config, POLICY, n, true));
+    assert!(next.stderr.contains(warning), "{}", next.stderr);
+    let stage = run(build_cmd::stage_set(
+        &w.agent, &w.config, POLICY, n, "review",
+    ));
+    assert!(stage.stderr.contains(warning), "{stage:?}");
+    let r = w.merge(pr);
+    assert!(r.stderr.contains(warning), "{}", r.stderr);
+    assert!(
+        r.stdout
+            .contains("Merger for main: human (no rule in .devlore/config.yaml on main matches)"),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(r.code, 1);
+    // Commands that compute no gates don't warn.
+    let f = ok(build_cmd::findings(&w.agent, &w.config, POLICY, pr));
+    assert!(!f.stderr.contains("warning"), "{}", f.stderr);
 }

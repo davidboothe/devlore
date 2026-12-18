@@ -95,14 +95,21 @@ pub struct Context<'a> {
 pub const DEFAULT_FIX_CHECK_LIMIT: u32 = 2;
 
 impl Context<'_> {
-    /// `workflow.review.fix_check_limit` from the worktree config.
+    /// `workflow.review.fix_check_limit`: the lower of the worktree's and
+    /// the target branch's, where set, so a PR can't raise its own limit
+    /// and put off an escalation.
     pub fn fix_check_limit(&self) -> u32 {
-        self.config
-            .workflow
-            .as_ref()
-            .and_then(|w| w.review.as_ref())
-            .and_then(|r| r.fix_check_limit)
-            .and_then(|n| u32::try_from(n).ok())
+        let limit = |c: &Config| {
+            c.workflow
+                .as_ref()
+                .and_then(|w| w.review.as_ref())
+                .and_then(|r| r.fix_check_limit)
+                .map(|n| u32::try_from(n.max(0)).unwrap_or(u32::MAX))
+        };
+        [limit(self.config), limit(self.policy)]
+            .into_iter()
+            .flatten()
+            .min()
             .unwrap_or(DEFAULT_FIX_CHECK_LIMIT)
     }
 

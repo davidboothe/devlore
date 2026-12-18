@@ -285,9 +285,30 @@ fn fix_check_limit_escalates_and_resolving_returns_to_the_developer() {
     assert_eq!((r.role, r.mode), (Role::Developer, Some(Mode::Fix)));
     assert_eq!(r.findings, ["R1.1"]);
 
-    // A limit of 3 doesn't escalate after two.
+    // A limit of 3, on the target branch and in the worktree, doesn't
+    // escalate after two.
+    let set_limit = |c: &mut Config, n: i64| {
+        c.workflow
+            .as_mut()
+            .unwrap()
+            .review
+            .as_mut()
+            .unwrap()
+            .fix_check_limit = Some(n);
+    };
     let mut lenient = world.clone();
-    lenient
+    set_limit(&mut lenient.config, 3);
+    set_limit(&mut lenient.policy, 3);
+    assert_eq!(describe(&lenient.next().to_json()), "developer fix");
+}
+
+/// A PR can't raise its own fix check limit: the lower of the worktree's
+/// and the target branch's applies.
+#[test]
+fn a_pr_raising_the_fix_check_limit_does_not_put_off_the_escalation() {
+    let h = History::parse(FIX_CHECK_LIMIT);
+    let mut world = world_at(&h, "fails twice");
+    world
         .config
         .workflow
         .as_mut()
@@ -295,8 +316,18 @@ fn fix_check_limit_escalates_and_resolving_returns_to_the_developer() {
         .review
         .as_mut()
         .unwrap()
-        .fix_check_limit = Some(3);
-    assert_eq!(describe(&lenient.next().to_json()), "developer fix");
+        .fix_check_limit = Some(5);
+    assert_eq!(world.with_context(|ctx| ctx.fix_check_limit()), 2);
+    let Action::AskHuman(ask) = world.next() else {
+        panic!("expected ask-human, got {}", world.next().to_json())
+    };
+    assert_eq!(ask.reason, AskReason::Escalation);
+    assert!(
+        world
+            .gates()
+            .iter()
+            .any(|g| g.gate == Gate::NoOpenEscalation && !g.pass)
+    );
 }
 
 /// The Clean pass, up to its review approved at `3f2a9c1aa0`.
@@ -431,6 +462,68 @@ fn merge_approval_trust_rules() {
     let mut w = base;
     w.apply(&json!({"forge": {"native_approval": {"author": "reviewer", "head": head}}}));
     assert_eq!(w.next().name(), "ask-human");
+}
+
+/// A chat event from the agent identity may not name an identity as the
+/// human.
+#[test]
+fn a_chat_event_naming_an_identity_as_the_human_does_not_count() {
+    let h = History::parse(HUMAN_MERGE_ON_MAIN);
+    let base = world_at(&h, "gates pass");
+    for by in ["reviewer", "Agent"] {
+        let mut w = base.clone();
+        w.apply(
+            &json!({"comment": {"author": "agent", "kind": "merge_approval",
+            "head": "3f2a9c1aa0", "by": by, "via": "chat"}}),
+        );
+        assert_eq!(w.next().name(), "ask-human", "{by}");
+        let ignored = w.build().ignored;
+        assert_eq!(ignored.len(), 1);
+        assert!(
+            ignored[0].reason.contains("a devlore identity"),
+            "{ignored:?}"
+        );
+    }
+}
+
+/// `verified` is terminal: a fix check may not report on a verified
+/// finding, and the reducer ignores one that does.
+#[test]
+fn a_fix_check_on_a_verified_finding_is_refused_and_ignored() {
+    let h = History::parse(TYPICAL_REVIEW);
+    let mut world = world_at(&h, "fix check 1");
+    let state = world.build();
+    assert_eq!(
+        state.finding("R1.1").unwrap().status,
+        FindingStatus::Verified
+    );
+    let fc = FixCheck {
+        round: state.next_round,
+        head: "h".into(),
+        results: vec![FixCheckResult {
+            id: "R1.1".into(),
+            result: FixResult::NotDone,
+            note: "Broke again.".into(),
+        }],
+        findings: vec![],
+        agent: None,
+    };
+    let text = err_text(validate_fix_check(&fc, &state));
+    assert!(
+        text.contains("R1.1: it is verified: only fixed findings"),
+        "{text}"
+    );
+    world.apply(
+        &json!({"comment": {"author": "reviewer", "kind": "fix_check",
+        "round": state.next_round, "head": "h",
+        "results": [{"id": "R1.1", "result": "not_done", "note": "Broke again."}]}}),
+    );
+    let after = world.build();
+    assert_eq!(
+        after.finding("R1.1").unwrap().status,
+        FindingStatus::Verified
+    );
+    assert_eq!(after.ignored.len(), 1);
 }
 
 // [#11-AC13]
@@ -965,6 +1058,16 @@ fn stage_guards_follow_the_diagram() {
     assert_eq!(fail(&review, Stage::Fixing), [Guard::WorkToFix]);
     let qa = world_at(&clean, "qa pass");
     assert!(fail(&qa, Stage::AwaitingMerge).is_empty());
+    // Awaiting merge also needs the required checks and mergeability, as
+    // the merge gates do.
+    let mut conflicts = qa.clone();
+    conflicts.apply(&json!({"forge": {"mergeable": false}}));
+    assert_eq!(fail(&conflicts, Stage::AwaitingMerge), [Guard::Mergeable]);
+    let mut ci = qa.clone();
+    ci.policy.merge.as_mut().unwrap().required_checks = Some(vec!["test".into()]);
+    assert_eq!(fail(&ci, Stage::AwaitingMerge), [Guard::RequiredChecksPass]);
+    ci.apply(&json!({"forge": {"checks": {"test": "success"}}}));
+    assert!(fail(&ci, Stage::AwaitingMerge).is_empty());
     assert_eq!(fail(&qa, Stage::Done), [Guard::Merged]);
     let merged = world_at(&clean, "merged");
     assert!(fail(&merged, Stage::Done).is_empty());

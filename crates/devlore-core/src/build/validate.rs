@@ -368,7 +368,7 @@ pub fn validate_rulings(rulings: &Rulings, state: &BuildState) -> Checked {
 
 /// Checks a fix check: the full review exists; its round is the PR's next
 /// ([`BuildState::next_round`]); every `fixed` finding has a result; results
-/// only for `fixed` or `verified` findings, once each; new findings as
+/// only for `fixed` findings (`verified` is terminal), once each; new findings as
 /// [`validate_findings`] in its round.
 pub fn validate_fix_check(fix_check: &FixCheck, state: &BuildState) -> Checked {
     let mut errors = Vec::new();
@@ -396,11 +396,13 @@ pub fn validate_fix_check(fix_check: &FixCheck, state: &BuildState) -> Checked {
         }
         match state.finding(&r.id) {
             None => errors.push(ValidationError::new(id, "no such finding on the PR")),
-            Some(f) if !matches!(f.status, FindingStatus::Fixed | FindingStatus::Verified) => {
+            Some(f) if f.status != FindingStatus::Fixed => {
+                // `verified` is terminal: a regression is a new finding.
                 errors.push(ValidationError::new(
                     id,
                     format!(
-                        "it is {}: only fixed or verified findings can be fix-checked",
+                        "it is {}: only fixed findings can be fix-checked (a regression \
+                         of a verified finding is a new finding)",
                         f.status
                     ),
                 ));

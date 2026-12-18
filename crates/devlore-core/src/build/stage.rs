@@ -119,6 +119,10 @@ pub enum Guard {
     QaPassedAtHead,
     /// No open escalation.
     NoOpenEscalation,
+    /// Every required CI check passes at the head.
+    RequiredChecksPass,
+    /// The forge reports the open PR as mergeable.
+    Mergeable,
     /// The PR merged, or the issue is closed.
     Merged,
 }
@@ -137,6 +141,8 @@ impl Guard {
             Guard::QaEnabled => "qa_enabled",
             Guard::QaPassedAtHead => "qa_passed_at_head",
             Guard::NoOpenEscalation => "no_open_escalation",
+            Guard::RequiredChecksPass => "required_checks_pass",
+            Guard::Mergeable => "mergeable",
             Guard::Merged => "merged",
         }
     }
@@ -180,6 +186,8 @@ pub fn guards_for(stage: Stage) -> &'static [Guard] {
             BlockingResolved,
             QaPassedAtHead,
             NoOpenEscalation,
+            RequiredChecksPass,
+            Mergeable,
         ],
         Stage::Done => &[Merged],
     }
@@ -293,6 +301,30 @@ pub fn check_guard(guard: Guard, ctx: &Context<'_>) -> GuardResult {
                 Some(e) => (false, e.summary()),
             }
         }
+        Guard::RequiredChecksPass => {
+            let checks = required_checks(ctx);
+            if checks.required.is_empty() {
+                (true, "none required".into())
+            } else if checks.passing() {
+                (true, format!("passing: {}", checks.required.join(", ")))
+            } else {
+                let mut parts: Vec<String> = checks
+                    .failing
+                    .iter()
+                    .map(|c| format!("{c} failing"))
+                    .collect();
+                parts.extend(checks.pending.iter().map(|c| format!("{c} pending")));
+                (false, parts.join(", "))
+            }
+        }
+        Guard::Mergeable => match ctx.open_pr() {
+            None => (false, "no open PR".into()),
+            Some(p) => match p.mergeable {
+                Some(true) => (true, "mergeable".into()),
+                Some(false) => (false, "not mergeable (conflicts)".into()),
+                None => (false, "mergeability not known yet".into()),
+            },
+        },
         Guard::Merged => {
             let merged = ctx.pr.is_some_and(|p| p.state == PrState::Merged);
             if merged {

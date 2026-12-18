@@ -23,6 +23,9 @@ use crate::types::{
 ///
 /// Writes that carry an event id are idempotent: see
 /// [`Forge::comment_create`].
+///
+/// A handle is `Send + Sync`: the milestone runner reads a milestone's
+/// issues from several threads through one handle.
 pub trait Forge: Send + Sync {
     /// What this backend does natively.
     fn capabilities(&self) -> Capabilities;

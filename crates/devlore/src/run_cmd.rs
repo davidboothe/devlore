@@ -404,7 +404,12 @@ pub fn start(
     let g = build_cmd::gather(forge, config, policy, issue)?;
     let next = devlore_core::build::next(&g.ctx(config));
     let pr_head = g.pr.as_ref().map(|p| (p.number, p.head.clone()));
-    let action = pick_action(next, role, mode, issue, pr_head)?;
+    let mut action = pick_action(next, role, mode, issue, pr_head)?;
+    if let Some(m) = &g.target.milestone {
+        action
+            .milestone
+            .get_or_insert_with(|| devlore_core::milestone::slug(&m.title));
+    }
     // The worktree's branch: the PR's head branch once there is a PR, made
     // from its target; before that the task branch, made from the branch
     // the PR will target (the milestone's branch for an issue in a started

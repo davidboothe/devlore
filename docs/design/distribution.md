@@ -58,7 +58,7 @@ The committed skill files are **thin stubs**. A stub holds only what an agent ne
 name: devlore-spec
 description: "Turn an idea or issue into a spec an agent can build without asking anything …"
 ---
-<!-- devlore:stub v1 -->
+<!-- devlore:stub v2 -->
 Run `devlore skill load spec` and follow the instructions it prints exactly.
 ```
 

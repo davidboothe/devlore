@@ -415,6 +415,85 @@ pub fn ago_long(seconds: i64) -> String {
     }
 }
 
+/// Which backend `doctor` reports a `launcher` or `presence` setting picks,
+/// and why (README, "Launchers and presence").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picked {
+    /// `local`, `orca` or `none`.
+    pub name: &'static str,
+    /// Why, e.g. `orca CLI not on PATH`.
+    pub reason: String,
+    /// The pick can't work with this binary (`orca` set explicitly).
+    pub unusable: bool,
+}
+
+/// The launcher `setting` (`None` reads as `auto`) picks, given whether the
+/// `orca` CLI is on `PATH`. `auto` picks Orca only when its CLI is there,
+/// and this binary has no Orca launcher yet, so it is `local` either way.
+pub fn pick_launcher(
+    setting: Option<crate::config::model::Launcher>,
+    orca_on_path: bool,
+) -> Picked {
+    use crate::config::model::Launcher;
+    match setting.unwrap_or(Launcher::Auto) {
+        Launcher::Local => Picked {
+            name: "local",
+            reason: "launcher: local".into(),
+            unusable: false,
+        },
+        Launcher::Orca => Picked {
+            name: "orca",
+            reason: "launcher: orca, which this devlore can't drive yet: set `launcher: local` \
+                     or `auto`"
+                .into(),
+            unusable: true,
+        },
+        Launcher::Auto if orca_on_path => Picked {
+            name: "local",
+            reason: "orca CLI found, but this devlore has no orca launcher yet".into(),
+            unusable: false,
+        },
+        Launcher::Auto => Picked {
+            name: "local",
+            reason: "orca CLI not on PATH".into(),
+            unusable: false,
+        },
+    }
+}
+
+/// The presence backend `setting` (`None` reads as `auto`) picks, as
+/// [`pick_launcher`] does.
+pub fn pick_presence(
+    setting: Option<crate::config::model::Presence>,
+    orca_on_path: bool,
+) -> Picked {
+    use crate::config::model::Presence;
+    match setting.unwrap_or(Presence::Auto) {
+        Presence::None => Picked {
+            name: "none",
+            reason: "presence: none".into(),
+            unusable: false,
+        },
+        Presence::Orca => Picked {
+            name: "orca",
+            reason: "presence: orca, which this devlore can't drive yet: set `presence: none` \
+                     or `auto`"
+                .into(),
+            unusable: true,
+        },
+        Presence::Auto if orca_on_path => Picked {
+            name: "none",
+            reason: "orca CLI found, but this devlore has no orca presence yet".into(),
+            unusable: false,
+        },
+        Presence::Auto => Picked {
+            name: "none",
+            reason: "orca CLI not on PATH".into(),
+            unusable: false,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,84 +619,5 @@ mod tests {
         assert_eq!(ago_long(3600), "1 hour ago");
         assert_eq!(ago_long(7300), "2 hours ago");
         assert_eq!(ago_long(-3), "0 sec ago");
-    }
-}
-
-/// Which backend `doctor` reports a `launcher` or `presence` setting picks,
-/// and why (README, "Launchers and presence").
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Picked {
-    /// `local`, `orca` or `none`.
-    pub name: &'static str,
-    /// Why, e.g. `orca CLI not on PATH`.
-    pub reason: String,
-    /// The pick can't work with this binary (`orca` set explicitly).
-    pub unusable: bool,
-}
-
-/// The launcher `setting` (`None` reads as `auto`) picks, given whether the
-/// `orca` CLI is on `PATH`. `auto` picks Orca only when its CLI is there,
-/// and this binary has no Orca launcher yet, so it is `local` either way.
-pub fn pick_launcher(
-    setting: Option<crate::config::model::Launcher>,
-    orca_on_path: bool,
-) -> Picked {
-    use crate::config::model::Launcher;
-    match setting.unwrap_or(Launcher::Auto) {
-        Launcher::Local => Picked {
-            name: "local",
-            reason: "launcher: local".into(),
-            unusable: false,
-        },
-        Launcher::Orca => Picked {
-            name: "orca",
-            reason: "launcher: orca, which this devlore can't drive yet: set `launcher: local` \
-                     or `auto`"
-                .into(),
-            unusable: true,
-        },
-        Launcher::Auto if orca_on_path => Picked {
-            name: "local",
-            reason: "orca CLI found, but this devlore has no orca launcher yet".into(),
-            unusable: false,
-        },
-        Launcher::Auto => Picked {
-            name: "local",
-            reason: "orca CLI not on PATH".into(),
-            unusable: false,
-        },
-    }
-}
-
-/// The presence backend `setting` (`None` reads as `auto`) picks, as
-/// [`pick_launcher`] does.
-pub fn pick_presence(
-    setting: Option<crate::config::model::Presence>,
-    orca_on_path: bool,
-) -> Picked {
-    use crate::config::model::Presence;
-    match setting.unwrap_or(Presence::Auto) {
-        Presence::None => Picked {
-            name: "none",
-            reason: "presence: none".into(),
-            unusable: false,
-        },
-        Presence::Orca => Picked {
-            name: "orca",
-            reason: "presence: orca, which this devlore can't drive yet: set `presence: none` \
-                     or `auto`"
-                .into(),
-            unusable: true,
-        },
-        Presence::Auto if orca_on_path => Picked {
-            name: "none",
-            reason: "orca CLI found, but this devlore has no orca presence yet".into(),
-            unusable: false,
-        },
-        Presence::Auto => Picked {
-            name: "none",
-            reason: "orca CLI not on PATH".into(),
-            unusable: false,
-        },
     }
 }

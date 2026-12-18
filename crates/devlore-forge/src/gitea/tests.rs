@@ -2204,6 +2204,11 @@ fn protection_apply_creates_a_missing_rule_and_patches_an_existing_one() {
     script
         .expect(
             Method::Get,
+            "/api/v1/repos/o/r/branch_protections?limit=50",
+            Reply::json(200, json!([])),
+        )
+        .expect(
+            Method::Get,
             "/api/v1/repos/o/r/branch_protections/main",
             Reply::json(404, json!({ "message": "not found" })),
         )
@@ -2211,6 +2216,14 @@ fn protection_apply_creates_a_missing_rule_and_patches_an_existing_one() {
             Method::Post,
             "/api/v1/repos/o/r/branch_protections",
             Reply::json(201, protection_json()),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branch_protections?limit=50",
+            Reply::json(
+                200,
+                json!([{ "rule_name": "main" }, { "rule_name": "milestone/*" }]),
+            ),
         )
         .expect(
             Method::Get,
@@ -2232,14 +2245,14 @@ fn protection_apply_creates_a_missing_rule_and_patches_an_existing_one() {
     milestone.push = Allow::only(["agent", "david"]);
     milestone.merge = Allow::only(["agent", "david"]);
     forge(&script).protection_apply(&[main, milestone]).unwrap();
-    let created = sent_json(&script, 1);
+    let created = sent_json(&script, 2);
     assert_eq!(created["rule_name"], "main");
     assert_eq!(created["enable_push"], false);
     assert_eq!(created["enable_merge_whitelist"], true);
     assert_eq!(created["merge_whitelist_usernames"], json!(["david"]));
     assert_eq!(created["enable_approvals_whitelist"], true);
     assert_eq!(created["required_approvals"], 1);
-    let patched = sent_json(&script, 3);
+    let patched = sent_json(&script, 5);
     assert!(patched.get("rule_name").is_none());
     assert_eq!(patched["enable_push_whitelist"], true);
     assert_eq!(
@@ -2247,5 +2260,33 @@ fn protection_apply_creates_a_missing_rule_and_patches_an_existing_one() {
         json!(["agent", "david"])
     );
     assert_eq!(patched["enable_approvals_whitelist"], false);
+    script.assert_done();
+}
+
+#[test]
+fn protection_apply_refuses_when_another_rule_matches_the_same_branches() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branch_protections?limit=50",
+            Reply::json(
+                200,
+                json!([{ "rule_name": "ma*" }, { "rule_name": "release" }]),
+            ),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branch_protections?limit=50",
+            Reply::json(200, json!([{ "rule_name": "ma*" }])),
+        );
+    let f = forge(&script);
+    assert_eq!(f.protection_overlaps("main").unwrap(), ["ma*"]);
+    let err = f
+        .protection_apply(&[BranchProtection::none("main")])
+        .unwrap_err();
+    assert!(matches!(err, ForgeError::Conflict { .. }), "{err:?}");
+    // Nothing was written.
+    assert!(script.requests().iter().all(|r| r.method == Method::Get));
     script.assert_done();
 }

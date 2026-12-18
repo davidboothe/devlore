@@ -124,7 +124,15 @@ pub type Handle = Result<Box<dyn Forge>, String>;
 
 /// A protected pattern and how it differs from config (empty: it
 /// matches), or why it couldn't be read.
-pub type PatternDrift = (String, Result<Vec<String>, String>);
+pub struct PatternDrift {
+    pub pattern: String,
+    /// What `forge protect` would tighten (empty: it matches), or why it
+    /// couldn't be read.
+    pub drift: Result<Vec<String>, String>,
+    /// Warnings `forge protect` can't fix (overlapping rules, gaps the
+    /// forge's protection leaves open).
+    pub notes: Vec<String>,
+}
 
 /// What `forge setup` needs.
 pub struct Setup<'a> {
@@ -212,13 +220,12 @@ pub fn setup(
             ),
         }
     } else {
-        report.row(
-            "Protection",
-            &[(
-                Mark::Skip,
-                "not applied: run `devlore forge protect` (or `forge setup --protect`)".into(),
-            )],
-        );
+        let mut text =
+            "not applied: run `devlore forge protect` (or `forge setup --protect`)".to_string();
+        if !s.humans.is_empty() {
+            text.push_str("; --human only counts with --protect, and was ignored");
+        }
+        report.row("Protection", &[(Mark::Skip, text)]);
     }
     let failed = report.failed() > 0;
     Ok(Output {
@@ -366,6 +373,31 @@ fn protect_rows(report: &mut Report, human: &dyn Forge, config: &Config, humans:
     let mut items = Vec::new();
     let mut details = Vec::new();
     for rule in &wanted.rules {
+        // Gitea applies one rule per branch: never add a rule that could
+        // hide (or be hidden by) one the forge already has.
+        match human.protection_overlaps(&rule.pattern) {
+            Ok(others) if !others.is_empty() => {
+                items.push((
+                    Mark::Fail,
+                    format!(
+                        "{}: not changed: protection rule(s) {} also match it, and the forge \
+                         applies one rule per branch; tighten that rule or remove the overlap \
+                         by hand",
+                        rule.pattern,
+                        others.join(", ")
+                    ),
+                ));
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                items.push((
+                    Mark::Fail,
+                    format!("{}: {}", rule.pattern, protect_error(e)),
+                ));
+                continue;
+            }
+        }
         let have = match human.protection_get(&rule.pattern) {
             Ok(h) => h,
             Err(e) => {
@@ -472,17 +504,58 @@ pub fn protection_drift(
         .and_then(|i| i.get("agent"))
         .and_then(|a| a.user.clone());
     let _: &BTreeSet<String> = &wanted.identities;
+    let support = forge.protection_support();
     Ok(wanted
         .rules
         .iter()
         .map(|rule| {
-            let drift = forge
-                .protection_get(&rule.pattern)
-                .map(|have| {
-                    protect::drift(have.as_ref(), rule, &wanted.identities, agent.as_deref())
-                })
-                .map_err(protect_error);
-            (rule.pattern.clone(), drift)
+            let pattern = rule.pattern.clone();
+            match forge.protection_overlaps(&rule.pattern) {
+                Ok(others) if !others.is_empty() => {
+                    return PatternDrift {
+                        pattern,
+                        drift: Ok(Vec::new()),
+                        notes: vec![format!(
+                            "protection rule(s) {} also match it, and the forge applies one \
+                             rule per branch: check which one protects it",
+                            others.join(", ")
+                        )],
+                    };
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return PatternDrift {
+                        pattern,
+                        drift: Err(protect_error(e)),
+                        notes: Vec::new(),
+                    };
+                }
+            }
+            let have = forge.protection_get(&rule.pattern).map_err(protect_error);
+            let mut notes = Vec::new();
+            // Where the forge can't say who merges (GitHub), a human rule
+            // still lets the machine account approve a PR it didn't push
+            // last (a human's) and merge it, unless code owners must review.
+            if let Ok(Some(h)) = &have
+                && !support.merge_lists
+                && rule.required_approvals > 0
+                && !h.require_code_owner_review
+            {
+                notes.push(
+                    "the forge can't limit who merges: the machine account could approve a \
+                     human's PR and merge it. Add a CODEOWNERS of humans and require Code \
+                     Owners review (forge.md, protection gaps)"
+                        .to_string(),
+                );
+            }
+            let drift = have.map(|have| {
+                protect::drift(have.as_ref(), rule, &wanted.identities, agent.as_deref())
+            });
+            PatternDrift {
+                pattern,
+                drift,
+                notes,
+            }
         })
         .collect())
 }
@@ -517,26 +590,105 @@ fn git_in(root: &std::path::Path, args: &[&str], stdin: Option<&[u8]>) -> Result
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Where a git remote URL points: host (lowercase), port when one is
+/// given, the path before `owner/repo`, and `owner/repo`. `ssh` is true
+/// for SSH remotes, whose port and path don't relate to the web URL.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RemoteLocation {
+    pub ssh: bool,
+    pub host: String,
+    pub port: Option<String>,
+    pub prefix: String,
+    pub repo: String,
+}
+
+/// Parses a git remote URL or a forge web URL (`http(s)://`, `ssh://`,
+/// `user@host:path`) into a [`RemoteLocation`].
+pub fn remote_location(url: &str) -> Option<RemoteLocation> {
+    let url = url.trim();
+    let (ssh, authority, path) = if let Some((scheme, rest)) = url.split_once("://") {
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        (scheme.eq_ignore_ascii_case("ssh"), authority, path)
+    } else {
+        let (authority, path) = url.split_once(':')?;
+        (true, authority, path)
+    };
+    let hostport = authority.rsplit('@').next()?;
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            (h, Some(p.to_string()))
+        }
+        _ => (hostport, None),
+    };
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let (prefix, repo) = if parts.len() >= 2 {
+        (
+            parts[..parts.len() - 2].join("/"),
+            format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]),
+        )
+    } else {
+        (parts.join("/"), String::new())
+    };
+    Some(RemoteLocation {
+        ssh,
+        host: host.to_lowercase(),
+        port,
+        prefix,
+        repo,
+    })
+}
+
+/// Whether push URL `remote` is repository `repo` on the forge at web URL
+/// `forge_url`: same host (scheme aside); for HTTP(S) remotes also the
+/// same port and sub-path.
+pub fn remote_is_forge_repo(remote: &str, forge_url: &str, repo: &str) -> bool {
+    let (Some(r), Some(f)) = (
+        remote_location(remote),
+        remote_location(&format!("{forge_url}/x/y")),
+    ) else {
+        return false;
+    };
+    r.repo.eq_ignore_ascii_case(repo)
+        && r.host == f.host
+        && (r.ssh || (r.port == f.port && r.prefix == f.prefix))
+}
+
+/// `url` with any user name or token taken out, for messages.
+fn redact(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let host = authority.rsplit('@').next().unwrap_or(authority);
+            format!("{scheme}://{host}/{path}")
+        }
+        None => url.to_string(),
+    }
+}
+
 /// Makes the orphan branch with git where the forge's API can't (Gitea):
-/// a commit with no parent holding `files`, pushed to `origin`, which must
-/// be the configured repository. Nothing in the checkout changes.
+/// a commit with no parent holding `files`, pushed (never forced) to
+/// `origin`'s push URL, which must be repository `repo` on the forge at
+/// `forge_url`. The push goes to that verified URL itself, not to the
+/// remote's name. Nothing in the checkout changes.
 pub fn git_orphan(
     root: &std::path::Path,
+    forge_url: &str,
     repo: &str,
     branch: &str,
     files: &[(String, Vec<u8>)],
     message: &str,
 ) -> Result<(), String> {
-    let origin = git_in(root, &["remote", "get-url", "origin"], None)
+    let push_url = git_in(root, &["remote", "get-url", "--push", "origin"], None)
         .map_err(|_| "no git remote `origin` to push the assets branch to".to_string())?;
-    let want = repo;
-    match crate::init_cmd::parse_remote(&origin) {
-        Some((_, _, found)) if found.eq_ignore_ascii_case(want) => {}
-        _ => {
-            return Err(format!(
-                "git remote `origin` isn't {want}: create the orphan branch {branch} there by                  hand (`git switch --orphan {branch}`, commit a README, push)"
-            ));
-        }
+    if !remote_is_forge_repo(&push_url, forge_url, repo) {
+        return Err(format!(
+            "git remote `origin` pushes to {}, not {repo} on {forge_url}: create the orphan \
+             branch {branch} there by hand (`git switch --orphan {branch}`, commit a README, \
+             push)",
+            redact(&push_url)
+        ));
     }
     let mut tree = String::new();
     for (path, bytes) in files {
@@ -547,23 +699,50 @@ pub fn git_orphan(
         tree.push_str(&format!("100644 blob {blob}\t{path}\n"));
     }
     let tree = git_in(root, &["mktree"], Some(tree.as_bytes()))?;
-    let ident = [
-        "-c",
-        "user.name=devlore",
-        "-c",
-        "user.email=devlore@localhost",
-        "-c",
-        "commit.gpgsign=false",
-    ];
-    let has_name = git_in(root, &["config", "user.name"], None).is_ok();
-    let mut args: Vec<&str> = if has_name {
-        vec!["-c", "commit.gpgsign=false"]
-    } else {
-        ident.to_vec()
-    };
+    // The user's own identity when git has one, else devlore's.
+    let has_identity = git_in(root, &["config", "user.name"], None).is_ok()
+        && git_in(root, &["config", "user.email"], None).is_ok();
+    let mut args: Vec<&str> = vec!["-c", "commit.gpgsign=false"];
+    if !has_identity {
+        args.extend([
+            "-c",
+            "user.name=devlore",
+            "-c",
+            "user.email=devlore@localhost",
+        ]);
+    }
     args.extend(["commit-tree", &tree, "-m", message]);
     let commit = git_in(root, &args, None)?;
     let refspec = format!("{commit}:refs/heads/{branch}");
-    git_in(root, &["push", "--quiet", "origin", &refspec], None)?;
+    git_in(root, &["push", "--quiet", &push_url, &refspec], None)
+        .map_err(|e| e.replace(&push_url, &redact(&push_url)))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_configured_forge_and_repo_pass() {
+        let forge = "http://fynix-dev:3000";
+        let ok = |remote: &str| remote_is_forge_repo(remote, forge, "Fynix/app");
+        assert!(ok("http://fynix-dev:3000/Fynix/app.git"));
+        assert!(ok("https://david:t0k@FYNIX-DEV:3000/fynix/app"));
+        assert!(ok("git@fynix-dev:Fynix/app.git"));
+        assert!(ok("ssh://git@fynix-dev:2222/Fynix/app.git"));
+        // A mirror with the same owner/repo on another host.
+        assert!(!ok("http://mirror.example:3000/Fynix/app.git"));
+        assert!(!ok("git@github.com:Fynix/app.git"));
+        // Another port or sub-path on the same host.
+        assert!(!ok("http://fynix-dev:4000/Fynix/app.git"));
+        assert!(!ok("http://fynix-dev:3000/sub/Fynix/app.git"));
+        assert!(!ok("http://fynix-dev:3000/Fynix/other.git"));
+        assert!(remote_is_forge_repo(
+            "https://git.example.com/gitea/o/r.git",
+            "https://git.example.com/gitea",
+            "o/r"
+        ));
+        assert_eq!(redact("http://u:secret@h/o/r"), "http://h/o/r");
+    }
 }

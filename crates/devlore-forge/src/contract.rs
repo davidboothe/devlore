@@ -669,6 +669,7 @@ pub fn protection_round_trips<X: ContractFixture>(fx: &X) {
         dismiss_stale_approvals: true,
         block_on_rejected_reviews: true,
         require_last_push_approval: true,
+        require_code_owner_review: false,
         allow_force_push: false,
         allow_deletion: false,
         bypass: Default::default(),

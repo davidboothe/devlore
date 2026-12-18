@@ -184,6 +184,13 @@ pub trait Forge {
     /// the forge has first, so protection only gets stricter
     /// (`devlore_core::protect::tighten`).
     fn protection_apply(&self, rules: &[BranchProtection]) -> Result<()>;
+    /// Other protection the forge has that can apply to branches
+    /// `pattern` matches **instead of** devlore's rule for it, by name.
+    /// Gitea applies one rule per branch (the first match), so another
+    /// rule that matches the same branches can hide devlore's, or be
+    /// hidden by it: callers refuse to write then. On GitHub rulesets
+    /// stack (every one applies), so there are none.
+    fn protection_overlaps(&self, pattern: &str) -> Result<Vec<String>>;
 
     // Labels
 

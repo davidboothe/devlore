@@ -1294,7 +1294,8 @@ impl Forge for GiteaForge {
             BranchStart::From(base) => base,
             BranchStart::Orphan { .. } => {
                 return Err(ForgeError::Unsupported {
-                    what: "orphan branches: Gitea's API can't make a commit without a parent;                            push one with git"
+                    what: "orphan branches: Gitea's API can't make a commit without a parent; \
+                           push one with git"
                         .into(),
                 });
             }
@@ -1330,8 +1331,34 @@ impl Forge for GiteaForge {
         }
     }
 
+    fn protection_overlaps(&self, pattern: &str) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Named {
+            rule_name: String,
+        }
+        let all: Vec<Named> = self.get_all("/branch_protections")?;
+        Ok(all
+            .into_iter()
+            .map(|r| r.rule_name)
+            .filter(|other| devlore_core::protect::gitea_rules_overlap(pattern, other))
+            .collect())
+    }
+
     fn protection_apply(&self, rules: &[BranchProtection]) -> Result<()> {
         for rule in rules {
+            // Never let devlore's rule and another one fight over a branch:
+            // Gitea applies only one of them.
+            let others = self.protection_overlaps(&rule.pattern)?;
+            if !others.is_empty() {
+                return Err(ForgeError::Conflict {
+                    message: format!(
+                        "protection rule(s) {} also match `{}`, and Gitea applies one rule per \
+                         branch",
+                        others.join(", "),
+                        rule.pattern
+                    ),
+                });
+            }
             let mut body = protection_body(rule);
             let path = format!("/branch_protections/{}", enc(&rule.pattern));
             match self.get::<Value>(&path) {
@@ -1436,6 +1463,7 @@ fn protection_body(rule: &BranchProtection) -> Value {
         "required_approvals": rule.required_approvals,
         "dismiss_stale_approvals": rule.dismiss_stale_approvals,
         "block_on_rejected_reviews": rule.block_on_rejected_reviews,
+        "block_on_codeowner_reviews": rule.require_code_owner_review,
         "enable_force_push": rule.allow_force_push,
     });
     match &rule.push {
@@ -1546,6 +1574,7 @@ struct RawProtection {
     approvals_whitelist_teams: Vec<String>,
     dismiss_stale_approvals: bool,
     block_on_rejected_reviews: bool,
+    block_on_codeowner_reviews: bool,
     enable_bypass_allowlist: bool,
     #[serde(deserialize_with = "list")]
     bypass_allowlist_usernames: Vec<String>,
@@ -1589,6 +1618,7 @@ impl RawProtection {
             dismiss_stale_approvals: self.dismiss_stale_approvals,
             block_on_rejected_reviews: self.block_on_rejected_reviews,
             require_last_push_approval: false,
+            require_code_owner_review: self.block_on_codeowner_reviews,
             allow_force_push: self.enable_force_push,
             allow_deletion: false,
             bypass: if self.enable_bypass_allowlist {

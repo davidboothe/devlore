@@ -508,14 +508,19 @@ pub fn version_satisfies(version: &str, range: &str) -> Result<bool, String> {
     for part in range.split([',', ' ']).filter(|p| !p.trim().is_empty()) {
         any = true;
         let part = part.trim();
-        let (op, rest) = [">=", "<=", "==", ">", "<", "=", "^", "~"]
+        if part.starts_with(['^', '~']) {
+            return Err(format!(
+                "`{range}`: `^` and `~` aren't supported; use >=, >, <=, < or ="
+            ));
+        }
+        let (op, rest) = [">=", "<=", "==", ">", "<", "="]
             .iter()
             .find_map(|op| part.strip_prefix(op).map(|r| (*op, r)))
             .unwrap_or((">=", part));
         let want =
             parse_version(rest).ok_or_else(|| format!("`{range}` is not a version range"))?;
         let ok = match op {
-            ">=" | "^" | "~" => have >= want,
+            ">=" => have >= want,
             ">" => have > want,
             "<=" => have <= want,
             "<" => have < want,
@@ -628,6 +633,8 @@ mod tests {
         assert_eq!(version_satisfies("0.6.2", ">=0.4, <0.7"), Ok(true));
         assert_eq!(version_satisfies("0.7.0", ">=0.4, <0.7"), Ok(false));
         assert!(version_satisfies("0.6.2", "soon").is_err());
+        assert!(version_satisfies("0.6.2", "^0.6").is_err());
+        assert!(version_satisfies("0.6.2", "~0.6").is_err());
         assert_eq!(min_range("0.6.2"), ">=0.6");
     }
 }

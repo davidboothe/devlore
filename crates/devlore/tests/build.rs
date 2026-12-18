@@ -1159,6 +1159,9 @@ impl Forge for PushBeforeMerge {
     ) -> devlore_forge::Result<Option<devlore_forge::BranchProtection>> {
         self.inner.protection_get(pattern)
     }
+    fn protection_overlaps(&self, pattern: &str) -> devlore_forge::Result<Vec<String>> {
+        self.inner.protection_overlaps(pattern)
+    }
     fn protection_apply(
         &self,
         rules: &[devlore_forge::BranchProtection],

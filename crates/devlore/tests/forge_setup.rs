@@ -540,3 +540,72 @@ fn next_warns_when_the_target_config_has_no_identities() {
         out.stderr
     );
 }
+
+#[test]
+fn protect_refuses_a_pattern_another_rule_already_covers() {
+    let w = world();
+    // A glob rule that already protects main more strictly.
+    let mut glob = BranchProtection::none("ma*");
+    glob.required_approvals = 2;
+    w.hub.set_protection(glob.clone());
+    let out = forge_cmd::protect_cmd(&w.david, &w.config, POLICY, &[]).unwrap();
+    assert!(!out.success, "{}", out.stdout);
+    assert!(
+        out.stdout
+            .contains("✗ main: not changed: protection rule(s) ma* also match it"),
+        "{}",
+        out.stdout
+    );
+    assert_eq!(w.david.protection_get("main").unwrap(), None);
+    assert_eq!(w.david.protection_get("ma*").unwrap(), Some(glob));
+    // milestone/* doesn't overlap it, and is protected.
+    assert!(w.david.protection_get("milestone/*").unwrap().is_some());
+    let doctor_out = doctor(&w, vec![token("agent", &w.agent), token("human", &w.david)]);
+    assert!(
+        doctor_out
+            .stdout
+            .contains("! main: protection rule(s) ma* also match it"),
+        "{}",
+        doctor_out.stdout
+    );
+}
+
+#[test]
+fn doctor_on_github_warns_that_merges_are_not_restricted_without_code_owner_review() {
+    let hub = FakeHub::with_capabilities(devlore_forge::Capabilities {
+        native_review_state: false,
+        native_sub_issues: true,
+    });
+    hub.put_file("main", ".devlore/config.yaml", SHARED)
+        .unwrap();
+    hub.set_permission("agent", Permission::Write);
+    hub.set_permission("reviewer", Permission::Write);
+    hub.set_permission("david", Permission::Admin);
+    let w = World {
+        agent: hub.login("agent"),
+        reviewer: hub.login("reviewer"),
+        david: hub.login("david"),
+        hub,
+        config: resolve(&format!("{SHARED}human: {{ user: david }}\n")),
+    };
+    let out = forge_cmd::protect_cmd(&w.david, &w.config, POLICY, &[]).unwrap();
+    assert!(out.success, "{}", out.stdout);
+    let main = w.david.protection_get("main").unwrap().unwrap();
+    assert_eq!(main.push, Allow::no_one());
+    assert_eq!(main.merge, Allow::Anyone);
+    assert!(main.require_last_push_approval);
+    let tokens = vec![token("agent", &w.agent), token("human", &w.david)];
+    let text = doctor(&w, tokens).stdout;
+    assert!(
+        text.contains("! main: the forge can't limit who merges: the machine account could"),
+        "{text}"
+    );
+    // With code-owner review required (by hand), the warning goes.
+    let mut owned = main;
+    owned.require_code_owner_review = true;
+    w.hub.set_protection(owned);
+    let tokens = vec![token("agent", &w.agent), token("human", &w.david)];
+    let text = doctor(&w, tokens).stdout;
+    assert!(!text.contains("can't limit who merges"), "{text}");
+    assert!(text.contains("✓ main"), "{text}");
+}

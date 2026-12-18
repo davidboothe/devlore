@@ -1087,6 +1087,7 @@ fn forge(command: ForgeCommand) -> Result<Output, Failure> {
             let orphan = |branch: &str, files: &[(String, Vec<u8>)], message: &str| {
                 forge_cmd::git_orphan(
                     &root,
+                    &target.url,
                     &format!("{}/{}", target.owner, target.repo),
                     branch,
                     files,
@@ -1105,7 +1106,8 @@ fn forge(command: ForgeCommand) -> Result<Output, Failure> {
         ForgeCommand::Protect { humans } => {
             let human = handle(&config, devlore_forge::auth::HUMAN).map_err(|why| {
                 Failure::Message(format!(
-                    "forge protect acts as the human (protection needs repository admin                      rights, which no identity should have): {why}"
+                    "forge protect acts as the human (protection needs repository admin \
+                     rights, which no identity should have): {why}"
                 ))
             })?;
             forge_cmd::protect_cmd(human.as_ref(), &config, policy, &humans)

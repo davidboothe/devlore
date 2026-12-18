@@ -235,7 +235,7 @@ fn setup(live: &Live, protect: bool) -> devlore::Output {
     let root = live.root();
     let repo = format!("{}/{}", live.org, live.repo);
     let orphan = |branch: &str, files: &[(String, Vec<u8>)], message: &str| {
-        forge_cmd::git_orphan(&root, &repo, branch, files, message)
+        forge_cmd::git_orphan(&root, &live.url, &repo, branch, files, message)
     };
     let s = Setup {
         agent: &live.agent,
@@ -422,5 +422,45 @@ fn gitea_protect_lets_only_humans_merge_main_and_the_agent_merge_milestones() {
     assert_eq!(
         live.protection("main")["merge_whitelist_usernames"],
         json!(["david"])
+    );
+}
+
+/// A glob rule that already protects `main` is never hidden by a new
+/// `main` rule: Gitea applies one rule per branch.
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
+fn gitea_protect_leaves_main_alone_when_a_glob_rule_covers_it() {
+    require_live();
+    let live = Live::new(true);
+    live.admin
+        .file_put(
+            "main",
+            ".devlore/config.yaml",
+            live.shared().as_bytes(),
+            "devlore config",
+        )
+        .unwrap();
+    let _: Value = live
+        .raw
+        .send_json(
+            Method::Post,
+            &format!("/repos/{}/{}/branch_protections", live.org, live.repo),
+            &json!({ "rule_name": "ma*", "required_approvals": 2 }),
+        )
+        .unwrap();
+    let out = forge_cmd::protect_cmd(&live.admin, &live.config(), POLICY, &[]).unwrap();
+    assert!(!out.success, "{}", out.stdout);
+    assert!(
+        out.stdout
+            .contains("✗ main: not changed: protection rule(s) ma* also match it"),
+        "{}",
+        out.stdout
+    );
+    assert_eq!(live.admin.protection_get("main").unwrap(), None);
+    assert_eq!(live.protection("ma*")["required_approvals"], 2);
+    // milestone/* doesn't overlap it and is protected.
+    assert_eq!(
+        live.protection("milestone/*")["enable_merge_whitelist"],
+        true
     );
 }

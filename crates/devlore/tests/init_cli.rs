@@ -515,3 +515,92 @@ fn interactive_init_asks_and_takes_enter_for_the_defaults() {
     assert!(config.contains("extends: webapp-nuxt\n"), "{config}");
     assert!(config.contains("  agent: { user: bot }\n"), "{config}");
 }
+
+#[test]
+fn init_refuses_to_write_through_a_link_that_leaves_the_repository() {
+    let repo = Repo::fresh_nuxt();
+    let outside = repo.dir.path().join("outside");
+    fs::create_dir_all(outside.join(".claude")).unwrap();
+    fs::write(outside.join(".claude/settings.json"), "{}\n").unwrap();
+    std::os::unix::fs::symlink("../outside/.claude", repo.root().join(".claude")).unwrap();
+    let out = repo.run(&["init", "--yes"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    // Nothing was written outside the repository.
+    assert_eq!(
+        fs::read_to_string(outside.join(".claude/settings.json")).unwrap(),
+        "{}\n"
+    );
+    let mut written: Vec<String> = fs::read_dir(outside.join(".claude"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    written.sort();
+    assert_eq!(written, ["settings.json"]);
+    assert!(
+        text.contains("  ✗ .claude is a link: devlore doesn't write through links: not written\n"),
+        "{text}"
+    );
+    assert!(
+        !text.contains(".claude/settings.json            (added"),
+        "{text}"
+    );
+    // What lies inside the repository was written.
+    assert!(
+        repo.root()
+            .join(".agents/skills/devlore-spec/SKILL.md")
+            .is_file()
+    );
+}
+
+#[test]
+fn init_never_downgrades_a_stub_from_a_newer_stub_set() {
+    let repo = Repo::fresh_nuxt();
+    ok(&repo.run(&["init", "--yes"]));
+    let newer = repo
+        .read(".agents/skills/devlore-spec/SKILL.md")
+        .replace("devlore:stub v1", "devlore:stub v3");
+    repo.write(".agents/skills/devlore-spec/SKILL.md", &newer);
+    for args in [&["init", "--yes"][..], &["init", "--refresh"][..]] {
+        let text = ok(&repo.run(args));
+        assert!(
+            text.contains(
+                "  ! .agents/skills/devlore-spec/SKILL.md is from stub set v3, newer than this \
+                 devlore's v1: left as it is (update devlore)\n"
+            ),
+            "{args:?}: {text}"
+        );
+        assert_eq!(repo.read(".agents/skills/devlore-spec/SKILL.md"), newer);
+    }
+}
+
+#[test]
+fn init_refuses_a_forge_url_with_a_token_in_it() {
+    let repo = Repo::fresh_nuxt();
+    let out = repo.run(&[
+        "init",
+        "--yes",
+        "--forge-kind",
+        "gitea",
+        "--repo",
+        "o/r",
+        "--forge-url",
+        "http://agent:s3cr3t@gitea.lan:3000",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("holds a user name or token"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("s3cr3t"));
+    assert!(!repo.root().join(".devlore/config.yaml").exists());
+}
+
+#[test]
+fn init_says_answer_flags_are_ignored_when_the_config_exists() {
+    let repo = Repo::fresh_nuxt();
+    ok(&repo.run(&["init", "--yes"]));
+    let text = ok(&repo.run(&["init", "--yes", "--preset", "base"]));
+    assert!(text.contains("flags were ignored"), "{text}");
+}

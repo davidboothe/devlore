@@ -152,6 +152,14 @@ pub fn parse_remote(url: &str) -> Option<(ForgeKind, Option<String>, String)> {
     Some((ForgeKind::Gitea, web, repo))
 }
 
+/// Whether `url` has userinfo (`scheme://user[:secret]@host`).
+fn has_userinfo(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.split('/')
+        .next()
+        .is_some_and(|authority| authority.contains('@'))
+}
+
 /// `git remote get-url origin` in `root`.
 fn origin_url(root: &Path) -> Option<String> {
     let out = std::process::Command::new("git")
@@ -226,13 +234,71 @@ fn read_opt(path: &Path) -> Result<Option<String>, Failure> {
     }
 }
 
+/// Why `init` won't write `rel` (relative to `root`): a link anywhere on
+/// its path (a link could send the write outside the repository), or a
+/// parent that resolves outside `root`. `None` when it's safe.
+fn unsafe_path(root: &Path, rel: &str) -> Option<String> {
+    let mut cur = root.to_path_buf();
+    let mut shown = PathBuf::new();
+    for part in Path::new(rel).components() {
+        cur.push(part);
+        shown.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Some(format!(
+                    "{} is a link: devlore doesn't write through links",
+                    shown.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    // The deepest existing ancestor must resolve inside the root.
+    let base = match root.canonicalize() {
+        Ok(b) => b,
+        Err(e) => return Some(format!("{}: {e}", root.display())),
+    };
+    let mut probe = root.join(rel);
+    while !probe.exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    match probe.canonicalize() {
+        Ok(real) if real.starts_with(&base) => None,
+        Ok(real) => Some(format!(
+            "{rel} resolves outside the repository ({})",
+            real.display()
+        )),
+        Err(e) => Some(format!("{rel}: {e}")),
+    }
+}
+
+/// Writes `text` to `rel` atomically: a temporary file in the same
+/// directory, then a rename over the old one, so a crash never leaves it
+/// half written. Callers check [`unsafe_path`] first.
 fn write_file(root: &Path, rel: &str, text: &str) -> Result<(), Failure> {
     let path = root.join(rel);
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)
-            .map_err(|e| Failure::Message(format!("could not create {}: {e}", dir.display())))?;
+    let dir = path.parent().unwrap_or(root);
+    fs::create_dir_all(dir)
+        .map_err(|e| Failure::Message(format!("could not create {}: {e}", dir.display())))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.devlore-{}.tmp", std::process::id()));
+    let result = fs::write(&tmp, text).and_then(|()| {
+        // Keep an existing file's mode.
+        if let Ok(meta) = fs::metadata(&path) {
+            fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        fs::rename(&tmp, &path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::write(&path, text).map_err(|e| Failure::Message(format!("could not write {rel}: {e}")))
+    result.map_err(|e| Failure::Message(format!("could not write {rel}: {e}")))
 }
 
 #[cfg(unix)]
@@ -260,6 +326,10 @@ struct Plan<'a> {
     root: &'a Path,
     changes: Vec<Change>,
     warnings: Vec<String>,
+    /// Writes refused (they would leave the repository): `init` exits 1.
+    refused: Vec<String>,
+    /// The binary's stub set version.
+    version: u32,
 }
 
 impl Plan<'_> {
@@ -274,13 +344,35 @@ impl Plan<'_> {
     /// Writes `text` to the owned file `rel`: created when missing,
     /// rewritten when it carries the marker and differs, left alone (and
     /// reported) when it has no marker.
+    /// Whether `rel` may be written; records a refusal when not.
+    fn safe(&mut self, rel: &str) -> bool {
+        match unsafe_path(self.root, rel) {
+            None => true,
+            Some(why) => {
+                self.refused.push(why);
+                false
+            }
+        }
+    }
+
     fn owned(&mut self, rel: &str, text: &str) -> Result<(), Failure> {
+        if !self.safe(rel) {
+            return Ok(());
+        }
         match read_opt(&self.root.join(rel))? {
             None => {
                 write_file(self.root, rel, text)?;
                 self.changed('+', rel, "");
             }
             Some(old) if old == text => {}
+            Some(old) if install::stub_version(&old).is_some_and(|v| v > self.version) => {
+                self.warnings.push(format!(
+                    "{rel} is from stub set v{}, newer than this devlore's v{}: left as it is \
+                     (update devlore)",
+                    install::stub_version(&old).unwrap_or_default(),
+                    self.version
+                ))
+            }
             Some(old) if install::stub_version(&old).is_some() => {
                 write_file(self.root, rel, text)?;
                 self.changed('~', rel, "");
@@ -294,6 +386,16 @@ impl Plan<'_> {
 
     /// Makes `rel` a link to `target`, unless something is there already.
     fn link(&mut self, rel: &str, target: &str) -> Result<(), Failure> {
+        // The parent must be a real folder in the repository; `rel` itself
+        // may be the link devlore manages.
+        let parent = Path::new(rel)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned());
+        if let Some(parent) = parent.filter(|p| !p.is_empty())
+            && !self.safe(&parent)
+        {
+            return Ok(());
+        }
         let path = self.root.join(rel);
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -405,6 +507,15 @@ fn answers(
     };
     if url.as_deref() == Some("") {
         return Err(missing("the Gitea's URL (--forge-url)"));
+    }
+    if let Some(u) = &url
+        && has_userinfo(u)
+    {
+        return Err(Failure::Message(
+            "the Gitea URL holds a user name or token (`user:token@host`); give it without \
+             one: the config is committed, and tokens go in with `devlore auth set`"
+                .into(),
+        ));
     }
     out.push_str(&format!(
         "{:<14}{}  {}{}{}\n",
@@ -572,6 +683,8 @@ pub fn init(
         root,
         changes: Vec::new(),
         warnings: Vec::new(),
+        refused: Vec::new(),
+        version: set.version,
     };
     let mut settings_changed = false;
     if opts.refresh {
@@ -579,12 +692,26 @@ pub fn init(
         wrappers(&mut plan, source, &set)?;
     } else {
         // 1. Config: written once, never rewritten.
+        if let Some(why) = unsafe_path(root, CONFIG) {
+            return Err(Failure::Message(format!("{why}; nothing was written")));
+        }
         if read_opt(&root.join(CONFIG))?.is_none() {
             let a = answers(root, opts, prompt, &mut head)?;
             let text = config_text(&a);
             check_config(&text, root, source)?;
             write_file(root, CONFIG, &text)?;
             plan.changed('+', CONFIG, "");
+        } else if opts.preset.is_some()
+            || opts.forge_kind.is_some()
+            || opts.forge_url.is_some()
+            || opts.repo.is_some()
+            || opts.agent_user.is_some()
+            || opts.reviewer_user.is_some()
+        {
+            plan.warnings.push(format!(
+                "{CONFIG} exists: --preset, --forge-*, --repo and the --*-user flags were \
+                 ignored (init never rewrites the config; edit it by hand)"
+            ));
         }
         // 2. Skill stubs, linked for Claude Code.
         stubs(&mut plan, source, &set)?;
@@ -592,8 +719,16 @@ pub fn init(
         // 3. Agent wrappers.
         wrappers(&mut plan, source, &set)?;
         // 4. Permissions.
-        let settings = read_opt(&root.join(CLAUDE_SETTINGS))?;
-        match install::allow_devlore(settings.as_deref()) {
+        let settings = if plan.safe(CLAUDE_SETTINGS) {
+            Some(read_opt(&root.join(CLAUDE_SETTINGS))?)
+        } else {
+            None
+        };
+        match settings
+            .as_ref()
+            .map(|s| install::allow_devlore(s.as_deref()))
+            .unwrap_or(Ok(None))
+        {
             Ok(Some(text)) => {
                 write_file(root, CLAUDE_SETTINGS, &text)?;
                 plan.changed(
@@ -610,8 +745,13 @@ pub fn init(
             )),
         }
         // 5. .gitignore.
-        let ignore = read_opt(&root.join(".gitignore"))?;
-        if let Some(text) = install::gitignore_add(ignore.as_deref(), install::LOCAL_CONFIG_IGNORE)
+        let ignore = if plan.safe(".gitignore") {
+            Some(read_opt(&root.join(".gitignore"))?)
+        } else {
+            None
+        };
+        if let Some(text) =
+            ignore.and_then(|i| install::gitignore_add(i.as_deref(), install::LOCAL_CONFIG_IGNORE))
         {
             write_file(root, ".gitignore", &text)?;
             plan.changed(
@@ -650,6 +790,9 @@ pub fn init(
     for w in &plan.warnings {
         stdout.push_str(&format!("  ! {w}\n"));
     }
+    for r in &plan.refused {
+        stdout.push_str(&format!("  ✗ {r}: not written\n"));
+    }
     if settings_changed {
         stdout.push_str(
             "\nCodex has no project permissions file devlore can write: allow `devlore` \
@@ -670,9 +813,14 @@ pub fn init(
             }
         }
     }
+    let success = plan.refused.is_empty();
     Ok(Initialized {
-        output: Output::ok(stdout),
-        run_forge_setup,
+        output: Output {
+            stdout,
+            stderr: String::new(),
+            success,
+        },
+        run_forge_setup: run_forge_setup && success,
     })
 }
 

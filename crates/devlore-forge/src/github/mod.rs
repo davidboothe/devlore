@@ -1017,6 +1017,11 @@ impl Forge for GitHubForge {
             .and_then(|r| protect::from_ruleset(pattern, &r)))
     }
 
+    fn protection_overlaps(&self, _pattern: &str) -> Result<Vec<String>> {
+        // Rulesets and branch protection stack: every one applies.
+        Ok(Vec::new())
+    }
+
     fn protection_apply(&self, rules: &[BranchProtection]) -> Result<()> {
         for rule in rules {
             let existing = self.ruleset(&rule.pattern)?;

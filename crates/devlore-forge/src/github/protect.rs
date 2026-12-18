@@ -74,6 +74,14 @@ pub(crate) fn from_ruleset(pattern: &str, ruleset: &Value) -> Option<BranchProte
     if ruleset["enforcement"].as_str() != Some("active") {
         return None;
     }
+    // A ruleset that excludes the pattern's own ref doesn't protect it.
+    let own = format!("refs/heads/{pattern}");
+    let excluded = ruleset["conditions"]["ref_name"]["exclude"]
+        .as_array()
+        .is_some_and(|ex| ex.iter().any(|r| r.as_str() == Some(own.as_str())));
+    if excluded {
+        return None;
+    }
     let mut p = BranchProtection::none(pattern);
     if let Some(pr) = rule(ruleset, "pull_request") {
         let params = &pr["parameters"];
@@ -85,6 +93,9 @@ pub(crate) fn from_ruleset(pattern: &str, ruleset: &Value) -> Option<BranchProte
             .as_bool()
             .unwrap_or(false);
         p.require_last_push_approval = params["require_last_push_approval"]
+            .as_bool()
+            .unwrap_or(false);
+        p.require_code_owner_review = params["require_code_owner_review"]
             .as_bool()
             .unwrap_or(false);
     }
@@ -121,32 +132,70 @@ pub(crate) fn ruleset_body(p: &BranchProtection, existing: Option<&Value>) -> Va
         rules.push(json!({ "type": "non_fast_forward" }));
     }
     if p.push == Allow::no_one() {
-        let old = existing
+        // Start from the parameters the ruleset has (keeping any devlore
+        // doesn't model, e.g. `required_reviewers`), and set only the
+        // modelled ones, which `p` already holds tightened.
+        let mut params = existing
             .and_then(|e| rule(e, "pull_request"))
-            .map(|r| r["parameters"].clone())
-            .unwrap_or(Value::Null);
-        let keep = |key: &str| old[key].as_bool().unwrap_or(false);
-        let mut params = json!({
-            "required_approving_review_count": p.required_approvals,
-            "dismiss_stale_reviews_on_push": p.dismiss_stale_approvals,
-            "require_code_owner_review": keep("require_code_owner_review"),
-            "require_last_push_approval": p.require_last_push_approval,
-            "required_review_thread_resolution": keep("required_review_thread_resolution"),
-        });
-        if let Some(methods) = old.get("allowed_merge_methods") {
-            params["allowed_merge_methods"] = methods.clone();
-        }
+            .and_then(|r| r["parameters"].as_object().cloned())
+            .unwrap_or_default();
+        let keep = |params: &serde_json::Map<String, Value>, key: &str| {
+            params.get(key).and_then(Value::as_bool).unwrap_or(false)
+        };
+        let thread_resolution = keep(&params, "required_review_thread_resolution");
+        params.insert(
+            "required_approving_review_count".into(),
+            json!(p.required_approvals),
+        );
+        params.insert(
+            "dismiss_stale_reviews_on_push".into(),
+            json!(p.dismiss_stale_approvals),
+        );
+        params.insert(
+            "require_code_owner_review".into(),
+            json!(p.require_code_owner_review),
+        );
+        params.insert(
+            "require_last_push_approval".into(),
+            json!(p.require_last_push_approval),
+        );
+        params.insert(
+            "required_review_thread_resolution".into(),
+            json!(thread_resolution),
+        );
         rules.push(json!({ "type": "pull_request", "parameters": params }));
     }
     let bypass: Vec<Value> = p.bypass.iter().filter_map(|b| parse_actor(b)).collect();
-    json!({
-        "name": ruleset_name(&p.pattern),
-        "target": "branch",
-        "enforcement": "active",
-        "conditions": { "ref_name": { "include": [format!("refs/heads/{}", p.pattern)], "exclude": [] } },
-        "rules": rules,
-        "bypass_actors": bypass,
-    })
+    // The refs it targets: devlore's pattern, plus whatever a human added.
+    let refs = |key: &str| -> Vec<Value> {
+        existing
+            .and_then(|e| e["conditions"]["ref_name"][key].as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut include = refs("include");
+    let own = json!(format!("refs/heads/{}", p.pattern));
+    if !include.contains(&own) {
+        include.insert(0, own);
+    }
+    let mut body = match existing {
+        Some(Value::Object(e)) => {
+            let mut b = serde_json::Map::new();
+            // Keep fields devlore doesn't set (e.g. other conditions).
+            if let Some(Value::Object(c)) = e.get("conditions") {
+                b.insert("conditions".into(), Value::Object(c.clone()));
+            }
+            Value::Object(b)
+        }
+        _ => json!({}),
+    };
+    body["name"] = json!(ruleset_name(&p.pattern));
+    body["target"] = json!("branch");
+    body["enforcement"] = json!("active");
+    body["conditions"]["ref_name"] = json!({ "include": include, "exclude": refs("exclude") });
+    body["rules"] = json!(rules);
+    body["bypass_actors"] = json!(bypass);
+    body
 }
 
 #[cfg(test)]
@@ -164,6 +213,7 @@ mod tests {
             dismiss_stale_approvals: true,
             block_on_rejected_reviews: false,
             require_last_push_approval: true,
+            require_code_owner_review: false,
             allow_force_push: false,
             allow_deletion: false,
             bypass: BTreeSet::new(),

@@ -1375,6 +1375,19 @@ impl Forge for FakeForge {
     }
 
     fn protection_support(&self) -> ProtectionSupport {
+        // A GitHub-like hub (no native review states) protects like
+        // GitHub's rulesets; otherwise like Gitea.
+        if !self.hub.capabilities.native_review_state {
+            return ProtectionSupport {
+                push_lists: false,
+                merge_lists: false,
+                approver_lists: false,
+                last_push_approval: true,
+                dismiss_stale: true,
+                block_on_rejected: false,
+                deletable_protected_branches: true,
+            };
+        }
         // Gitea-like: per-account lists, no last-push rule.
         ProtectionSupport {
             push_lists: true,
@@ -1389,6 +1402,21 @@ impl Forge for FakeForge {
 
     fn protection_get(&self, pattern: &str) -> Result<Option<BranchProtection>> {
         Ok(self.lock().protections.get(pattern).cloned())
+    }
+
+    fn protection_overlaps(&self, pattern: &str) -> Result<Vec<String>> {
+        if !self.hub.capabilities.native_review_state {
+            // GitHub-like: rulesets stack.
+            return Ok(Vec::new());
+        }
+        // Gitea-like: one rule per branch.
+        Ok(self
+            .lock()
+            .protections
+            .keys()
+            .filter(|other| devlore_core::protect::gitea_rules_overlap(pattern, other))
+            .cloned()
+            .collect())
     }
 
     fn protection_apply(&self, rules: &[BranchProtection]) -> Result<()> {

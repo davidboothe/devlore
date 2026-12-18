@@ -60,6 +60,9 @@ struct GitHubFixture {
     repo: String,
     agent: GitHubForge,
     reviewer: GitHubForge,
+    /// The repository admin (the human), from
+    /// `DEVLORE_LIVE_GITHUB_ADMIN_TOKEN` when set: protection.
+    admin: Option<GitHubForge>,
     /// In front of the agent's transport: AC3's faults.
     faults: Arc<FaultTransport>,
 }
@@ -99,6 +102,14 @@ impl GitHubFixture {
         let faults = Arc::new(FaultTransport::new(network.clone()));
         let agent_http =
             HttpClient::new(faults.clone(), API_URL).with_token("Bearer", Token::new(agent_token));
+        let admin = std::env::var("DEVLORE_LIVE_GITHUB_ADMIN_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| {
+                let http =
+                    HttpClient::new(network.clone(), API_URL).with_token("Bearer", Token::new(t));
+                GitHubForge::new(http, owner, repo)
+            });
         let reviewer_http =
             HttpClient::new(network, API_URL).with_token("Bearer", Token::new(reviewer_token));
         let agent = GitHubForge::new(agent_http, owner, repo);
@@ -117,6 +128,7 @@ impl GitHubFixture {
             repo: repo.to_string(),
             agent,
             reviewer,
+            admin,
             faults,
         }
     }
@@ -282,6 +294,10 @@ impl ContractFixture for GitHubFixture {
         Ok(())
     }
 
+    fn admin(&self) -> Option<&GitHubForge> {
+        self.admin.as_ref()
+    }
+
     fn shares_history(&self, a: &str, b: &str) -> Result<bool> {
         // GitHub answers 404 ("No common ancestor") for unrelated histories.
         match self.call(Method::Get, &format!("/compare/{b}...{a}"), None) {
@@ -432,4 +448,11 @@ fn github_file_put_creates_and_replaces() {
 fn github_labels_read_back() {
     contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::labels_read_back(&fx());
+}
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
+fn github_protection_round_trips() {
+    contract::require_live("DEVLORE_LIVE_GITHUB");
+    contract::protection_round_trips(&fx());
 }

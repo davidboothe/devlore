@@ -30,7 +30,7 @@ use devlore_forge::{Forge, IssueQuery, IssueState};
 
 use crate::build_cmd::{self, PolicyFn};
 use crate::content::Source;
-use crate::forge_cmd;
+use crate::forge_cmd::{self, PatternDrift};
 use crate::init_cmd;
 use crate::report::{Mark, Report};
 use crate::{Failure, Output};
@@ -351,8 +351,18 @@ fn protection_rows(
         }
     };
     let mut items = Vec::new();
-    for (pattern, result) in drift {
+    for PatternDrift {
+        pattern,
+        drift: result,
+        notes,
+    } in drift
+    {
+        let noted = !notes.is_empty();
+        for note in notes {
+            items.push((Mark::Warn, format!("{pattern}: {note}")));
+        }
         match result {
+            Ok(d) if d.is_empty() && noted => {}
             Ok(d) if d.is_empty() => items.push((Mark::Pass, pattern)),
             Ok(d) => items.push((
                 Mark::Warn,

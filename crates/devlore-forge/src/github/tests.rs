@@ -1734,6 +1734,7 @@ fn file_put_sends_the_existing_blob_sha() {
     script.assert_done();
 }
 
+// [#13-AC10]
 #[test]
 fn protection_apply_creates_a_ruleset_then_updates_it_in_place() {
     let script = scripted();
@@ -1789,5 +1790,76 @@ fn protection_apply_creates_a_ruleset_then_updates_it_in_place() {
     assert_eq!(f.protection_get("main").unwrap(), Some(rule.clone()));
     f.protection_apply(std::slice::from_ref(&rule)).unwrap();
     assert_eq!(body_json(&script.requests()[6]), full);
+    script.assert_done();
+}
+
+#[test]
+fn a_ruleset_update_keeps_parameters_rules_and_refs_devlore_does_not_model() {
+    let script = scripted();
+    // As GitHub returns a ruleset a human extended by hand.
+    let stored = json!({
+        "id": 7, "name": "devlore: main", "target": "branch", "enforcement": "active",
+        "conditions": { "ref_name": {
+            "include": ["refs/heads/main", "refs/heads/release"],
+            "exclude": ["refs/heads/main-old"] } },
+        "rules": [
+            { "type": "required_signatures" },
+            { "type": "pull_request", "parameters": {
+                "required_approving_review_count": 2,
+                "dismiss_stale_reviews_on_push": true,
+                "require_code_owner_review": true,
+                "require_last_push_approval": false,
+                "required_review_thread_resolution": true,
+                "required_reviewers": [{ "minimum_approvals": 1, "file_patterns": ["*"],
+                    "reviewer": { "id": 4, "type": "Team" } }],
+                "allowed_merge_methods": ["squash"] } }
+        ],
+        "bypass_actors": []
+    });
+    let list = json!([{ "id": 7, "name": "devlore: main" }]);
+    let rulesets = format!("{REPO}/rulesets?includes_parents=false&per_page=100");
+    script
+        .expect(Method::Get, &rulesets, Reply::json(200, list.clone()))
+        .expect(
+            Method::Get,
+            &format!("{REPO}/rulesets/7"),
+            Reply::json(200, stored.clone()),
+        )
+        .expect(Method::Get, &rulesets, Reply::json(200, list))
+        .expect(
+            Method::Get,
+            &format!("{REPO}/rulesets/7"),
+            Reply::json(200, stored),
+        )
+        .expect(
+            Method::Put,
+            &format!("{REPO}/rulesets/7"),
+            Reply::json(200, json!({})),
+        );
+    let (f, _) = forge(&script);
+    let mut rule = f.protection_get("main").unwrap().unwrap();
+    assert_eq!(rule.required_approvals, 2);
+    assert!(rule.require_code_owner_review);
+    // devlore tightens what it models.
+    rule.require_last_push_approval = true;
+    rule.allow_force_push = false;
+    f.protection_apply(std::slice::from_ref(&rule)).unwrap();
+    let sent = body_json(&script.requests()[4]);
+    assert_eq!(
+        sent["conditions"]["ref_name"],
+        json!({ "include": ["refs/heads/main", "refs/heads/release"],
+                "exclude": ["refs/heads/main-old"] })
+    );
+    let rules = sent["rules"].as_array().unwrap();
+    assert!(rules.iter().any(|r| r["type"] == "required_signatures"));
+    assert!(rules.iter().any(|r| r["type"] == "non_fast_forward"));
+    let pr = rules.iter().find(|r| r["type"] == "pull_request").unwrap();
+    let params = &pr["parameters"];
+    assert_eq!(params["required_approving_review_count"], 2);
+    assert_eq!(params["require_code_owner_review"], true);
+    assert_eq!(params["require_last_push_approval"], true);
+    assert_eq!(params["required_review_thread_resolution"], true);
+    assert_eq!(params["required_reviewers"][0]["reviewer"]["id"], 4);
+    assert_eq!(params["allowed_merge_methods"], json!(["squash"]));
     script.assert_done();
 }

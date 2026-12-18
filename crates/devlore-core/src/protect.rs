@@ -96,6 +96,11 @@ pub struct BranchProtection {
     /// The last push must be approved by someone other than its pusher
     /// (GitHub).
     pub require_last_push_approval: bool,
+    /// A code owner's review is required (`CODEOWNERS`). devlore never
+    /// turns it on itself (it would need a `CODEOWNERS` file) but keeps it
+    /// once a human has.
+    #[serde(default)]
+    pub require_code_owner_review: bool,
     /// Force pushes are allowed.
     pub allow_force_push: bool,
     /// The branch may be deleted.
@@ -117,6 +122,7 @@ impl BranchProtection {
             dismiss_stale_approvals: false,
             block_on_rejected_reviews: false,
             require_last_push_approval: false,
+            require_code_owner_review: false,
             allow_force_push: true,
             allow_deletion: true,
             bypass: BTreeSet::new(),
@@ -325,6 +331,7 @@ pub fn desired(config: &Config, humans: &[String]) -> Result<Desired, DesiredErr
                 dismiss_stale_approvals: false,
                 block_on_rejected_reviews: false,
                 require_last_push_approval: false,
+                require_code_owner_review: false,
                 allow_force_push: false,
                 allow_deletion: false,
                 bypass: BTreeSet::new(),
@@ -342,6 +349,7 @@ pub fn desired(config: &Config, humans: &[String]) -> Result<Desired, DesiredErr
                 dismiss_stale_approvals: true,
                 block_on_rejected_reviews: true,
                 require_last_push_approval: true,
+                require_code_owner_review: false,
                 allow_force_push: false,
                 allow_deletion: false,
                 bypass: BTreeSet::new(),
@@ -354,6 +362,38 @@ pub fn desired(config: &Config, humans: &[String]) -> Result<Desired, DesiredErr
         skipped,
         identities,
     })
+}
+
+/// Whether branch `name` matches a Gitea protection rule name `rule`
+/// (Gitea compiles it as a glob with `/` as separator: `*` and `?` stop at
+/// `/`, `**` doesn't). `None` when the rule uses glob syntax this doesn't
+/// read (`[...]`, `{a,b}`): callers treat that as a possible match.
+pub fn gitea_rule_matches(rule: &str, name: &str) -> Option<bool> {
+    if rule.contains(['[', ']', '{', '}', '\\']) {
+        return None;
+    }
+    fn go(p: &[u8], s: &[u8]) -> bool {
+        match p.first() {
+            None => s.is_empty(),
+            Some(b'*') if p.get(1) == Some(&b'*') => (0..=s.len()).any(|i| go(&p[2..], &s[i..])),
+            Some(b'*') => {
+                let stop = s.iter().position(|c| *c == b'/').unwrap_or(s.len());
+                (0..=stop).any(|i| go(&p[1..], &s[i..]))
+            }
+            Some(b'?') => s.first().is_some_and(|c| *c != b'/') && go(&p[1..], &s[1..]),
+            Some(c) => s.first() == Some(c) && go(&p[1..], &s[1..]),
+        }
+    }
+    Some(go(rule.as_bytes(), name.as_bytes()))
+}
+
+/// Whether two Gitea protection rules can apply to one branch: each is
+/// tried against a branch the other names (a glob's wildcards read as
+/// `x`). Unknown glob syntax counts as overlapping.
+pub fn gitea_rules_overlap(a: &str, b: &str) -> bool {
+    let sample = |r: &str| r.replace("**", "x").replace(['*', '?'], "x");
+    let hit = |rule: &str, name: &str| gitea_rule_matches(rule, name).unwrap_or(true);
+    a != b && (hit(a, &sample(b)) || hit(b, &sample(a)))
 }
 
 /// What [`tighten`] made of one rule.
@@ -408,7 +448,20 @@ fn tighten_allow(
                     Allow::Only(h.clone())
                 ));
             }
-            let extra: Vec<&String> = result.iter().filter(|l| !w.contains(*l)).collect();
+            let teams: Vec<&str> = result
+                .iter()
+                .filter_map(|l| l.strip_prefix("team:"))
+                .collect();
+            if !teams.is_empty() {
+                out.kept.push(format!(
+                    "{what}: team(s) {} (check none of them has an agent's account)",
+                    teams.join(", ")
+                ));
+            }
+            let extra: Vec<&String> = result
+                .iter()
+                .filter(|l| !w.contains(*l) && !l.starts_with("team:"))
+                .collect();
             if !extra.is_empty() {
                 let names: Vec<&str> = extra.iter().map(|s| s.as_str()).collect();
                 out.kept.push(format!("{what}: also {}", names.join(", ")));
@@ -467,6 +520,7 @@ pub fn tighten(
         block_on_rejected_reviews: have.block_on_rejected_reviews || want.block_on_rejected_reviews,
         require_last_push_approval: have.require_last_push_approval
             || want.require_last_push_approval,
+        require_code_owner_review: have.require_code_owner_review || want.require_code_owner_review,
         allow_force_push: have.allow_force_push && want.allow_force_push,
         allow_deletion: have.allow_deletion && want.allow_deletion,
         bypass,
@@ -526,6 +580,10 @@ pub fn drift(
             "the last push needn't be approved by someone else",
         ),
         (
+            have.require_code_owner_review != r.require_code_owner_review,
+            "a code owner's review isn't required",
+        ),
+        (
             have.allow_force_push != r.allow_force_push,
             "force pushes are allowed",
         ),
@@ -565,10 +623,27 @@ mod tests {
             dismiss_stale_approvals: true,
             block_on_rejected_reviews: true,
             require_last_push_approval: true,
+            require_code_owner_review: false,
             allow_force_push: false,
             allow_deletion: false,
             bypass: BTreeSet::new(),
         }
+    }
+
+    #[test]
+    fn gitea_globs_overlap_like_gitea_matches_them() {
+        assert_eq!(gitea_rule_matches("ma*", "main"), Some(true));
+        assert_eq!(gitea_rule_matches("*", "milestone/x"), Some(false));
+        assert_eq!(gitea_rule_matches("**", "milestone/x"), Some(true));
+        assert_eq!(gitea_rule_matches("[m]ain", "main"), None);
+        assert!(gitea_rules_overlap("main", "ma*"));
+        assert!(gitea_rules_overlap("main", "**"));
+        assert!(gitea_rules_overlap("milestone/*", "milestone/v1"));
+        assert!(gitea_rules_overlap("milestone/*", "**"));
+        assert!(!gitea_rules_overlap("milestone/*", "*"));
+        assert!(!gitea_rules_overlap("main", "release"));
+        assert!(!gitea_rules_overlap("main", "main"));
+        assert!(gitea_rules_overlap("main", "{main,dev}"));
     }
 
     #[test]
@@ -600,6 +675,20 @@ mod tests {
             "{t:?}"
         );
         assert!(t.kept.iter().any(|k| k.contains("required approvals: 2")));
+    }
+
+    #[test]
+    fn kept_team_entries_are_reported() {
+        let mut have = main_rule();
+        have.merge = Allow::only(["david", "team:bots"]);
+        let t = tighten(Some(&have), &main_rule(), &ids());
+        assert_eq!(t.result.merge, Allow::only(["david", "team:bots"]));
+        assert!(
+            t.kept
+                .iter()
+                .any(|k| k.contains("team(s) bots (check none")),
+            "{t:?}"
+        );
     }
 
     #[test]

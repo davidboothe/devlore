@@ -54,14 +54,88 @@ pub fn group_alive(pgid: u32) -> bool {
 
 /// The state letter and process group from a `/proc/<pid>/stat` file.
 fn proc_stat(path: &Path) -> Option<(char, u32)> {
+    let fields = proc_stat_fields(path)?;
+    let state = fields.first()?.chars().next()?;
+    let pgrp = fields.get(2)?.parse().ok()?;
+    Some((state, pgrp))
+}
+
+/// The fields of a `/proc/<pid>/stat` file after `pid (comm)`: field 3
+/// (the state) first.
+fn proc_stat_fields(path: &Path) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(path).ok()?;
     // `pid (comm) state ppid pgrp ...`; comm may hold spaces and parens.
     let rest = &text[text.rfind(')')? + 1..];
-    let mut fields = rest.split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    let _ppid = fields.next()?;
-    let pgrp = fields.next()?.parse().ok()?;
-    Some((state, pgrp))
+    Some(rest.split_whitespace().map(String::from).collect())
+}
+
+/// What devlore checks about a process before it signals the group the
+/// process leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
+    /// Its parent's pid.
+    pub ppid: u32,
+    /// When it started, as an opaque string that differs between two
+    /// processes that had the same pid: on Linux `/proc/<pid>/stat` field
+    /// 22 (clock ticks after boot), elsewhere `ps -o lstart=` (to the
+    /// second).
+    pub start: String,
+}
+
+/// Process `pid`'s parent and start time, zombie or not; `None` when there
+/// is no such process (or the OS won't say).
+///
+/// On Linux it reads `/proc/<pid>/stat`. Elsewhere (macOS) it runs
+/// `ps -o ppid=,lstart= -p <pid>`, the best that needs no `unsafe`
+/// (`proc_pidinfo` would): its start time is to the second.
+pub fn process_info(pid: u32) -> Option<ProcessInfo> {
+    if cfg!(target_os = "linux") {
+        let fields = proc_stat_fields(&PathBuf::from(format!("/proc/{pid}/stat")))?;
+        // Field 4 is the ppid, field 22 the start time.
+        return Some(ProcessInfo {
+            ppid: fields.get(1)?.parse().ok()?,
+            start: fields.get(19)?.clone(),
+        });
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-o", "ppid=,lstart=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let text = text.trim();
+    let (ppid, start) = text.split_once(char::is_whitespace)?;
+    Some(ProcessInfo {
+        ppid: ppid.parse().ok()?,
+        start: start.split_whitespace().collect::<Vec<_>>().join(" "),
+    })
+}
+
+/// This boot's identity, so a record written before a reboot is never
+/// taken for this boot's: on Linux `/proc/sys/kernel/random/boot_id`,
+/// elsewhere (macOS) `sysctl -n kern.boottime`. `None` when neither can
+/// be read; devlore then can't tell boots apart and stays cautious.
+pub fn boot_id() -> Option<String> {
+    let id = if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?
+    } else {
+        let out = std::process::Command::new("sysctl")
+            .args(["-n", "kern.boottime"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 /// The time now, as a run record and a log file name write it.
@@ -104,6 +178,23 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         assert!(!process_alive(pid));
+    }
+
+    #[test]
+    fn a_childs_parent_is_this_process_and_its_start_time_is_stable() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let info = process_info(child.id()).unwrap();
+        assert_eq!(info.ppid, std::process::id());
+        assert_eq!(process_info(child.id()).unwrap().start, info.start);
+        assert!(!info.start.is_empty());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(process_info(child.id()).is_none());
+        assert!(boot_id().is_some());
+        assert_eq!(boot_id(), boot_id());
     }
 
     #[test]

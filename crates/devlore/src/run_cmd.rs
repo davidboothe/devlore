@@ -241,18 +241,42 @@ fn live_refusal(env: &RunEnv, worktree: &Path, issue: u64, liveness: &Liveness) 
     if let Some(r) = liveness.record() {
         text.push_str(&format!("  {}\n", run_line(r)));
     }
-    if let Liveness::Live {
-        unknown: Some(why), ..
-    } = liveness
-    {
-        text.push_str(&format!(
-            "  devlore can't tell whether it is still running, so it counts as live: {why}\n"
-        ));
+    match liveness {
+        Liveness::Live {
+            unknown: Some(why), ..
+        } => {
+            text.push_str(&format!(
+                "  devlore can't tell whether it is still running, so it counts as live: {why}\n"
+            ));
+            text.push_str(&unknown_advice(env, worktree, liveness));
+        }
+        _ => text.push_str(&format!(
+            "Wait for it, or stop it with: devlore run stop {issue}"
+        )),
     }
-    text.push_str(&format!(
-        "Wait for it, or stop it with: devlore run stop {issue}"
-    ));
     Failure::Rendered(text)
+}
+
+/// What to do about a run devlore can't tell is live: `run stop` only
+/// signals a run it can verify, so it won't help. Two lines, no newline
+/// at the end.
+fn unknown_advice(env: &RunEnv, worktree: &Path, liveness: &Liveness) -> String {
+    let record = local::run_dir(worktree)
+        .map(|d| d.join(local::RECORD))
+        .map_or_else(
+            |_| format!("{}/<gitdir>/devlore/{}", env.tilde(worktree), local::RECORD),
+            |p| env.tilde(&p),
+        );
+    let group = liveness
+        .record()
+        .and_then(|r| r.pgid)
+        .map(|g| format!(" (process group {g})"))
+        .unwrap_or_default();
+    format!(
+        "`devlore run stop` only signals a run it can verify, so it can't end this one.\n\
+         Check that no agent is still working in {}{group}, then remove the run record: rm {record}",
+        env.tilde(worktree)
+    )
 }
 
 fn launch_failure(env: &RunEnv, issue: u64, err: LaunchError) -> Failure {
@@ -424,7 +448,7 @@ pub fn start(
                 prompt,
                 log,
                 started: time.rfc3339,
-                env_remove: agent_env_removals(config),
+                env_remove: agent_env_removals(config, role, &present_vars()),
             },
         )
         .map_err(|e| launch_failure(env, issue, e))?;
@@ -445,6 +469,13 @@ pub fn start(
         who(&record),
         env.tilde(Path::new(&record.log)),
     )))
+}
+
+/// The names of the environment variables set now.
+fn present_vars() -> Vec<String> {
+    std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .collect()
 }
 
 /// A log path no earlier run used: `<stamp>-<role>.log`, or, when a run
@@ -606,7 +637,19 @@ pub fn stop(config: &Config, env: &RunEnv, issue: u64) -> Result<Output, Failure
     let places = places(config, env)?;
     let path = places.worktree(issue);
     let shown = env.tilde(&path);
-    match env.launcher().stop(&path) {
+    let launcher = env.launcher();
+    let liveness = launcher.liveness(&path);
+    if let Liveness::Live {
+        unknown: Some(why), ..
+    } = &liveness
+    {
+        return Err(Failure::Rendered(format!(
+            "refused: can't tell whether the run in {shown} is live, so it wasn't signalled: \
+             {why}\n{}",
+            unknown_advice(env, &path, &liveness)
+        )));
+    }
+    match launcher.stop(&path) {
         Ok(StopResult::Stopped(record)) => {
             let how = record
                 .end

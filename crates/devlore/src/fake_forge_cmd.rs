@@ -1,4 +1,5 @@
-//! `devlore fake-forge push` (feature `test-fake-forge` only): a `git
+//! `devlore fake-forge push` (debug builds with feature `test-fake-forge`
+//! only): a `git
 //! push` to the file-backed fake forge, for fake agents in tests (issue
 //! #12, AC10 and AC11).
 //!

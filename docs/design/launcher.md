@@ -36,13 +36,15 @@ One run per worktree. The run record lives at `<worktree gitdir>/devlore/run.jso
   "pid": 48211,
   "pgid": 48210,
   "supervisor": 48209,
+  "boot_id": "662e1dd4-4e56-4d02-82e9-0b00e39fd125",
+  "leader_start": "1834521",
   "started": "2026-12-20T10:15:00Z",
   "log": "/home/me/.cache/devlore/runs/content-planner/42/20261220T101500-reviewer.log",
   "end": { "at": "2026-12-20T10:21:13Z", "outcome": "exited", "code": 0 }
 }
 ```
 
-`end` is written when the run ends. `outcome` is `exited` (with `code`), `killed` (with `signal`), `stopped-by-user`, or `failed` (the agent never started, with `error`). A record with no `end` belongs to a run that is still going, or whose supervisor was killed.
+`boot_id` is the boot the run started in (Linux: `/proc/sys/kernel/random/boot_id`; macOS: `sysctl -n kern.boottime`). `leader_start` is when the process group's leader started (Linux: field 22 of `/proc/<pgid>/stat`; macOS: `ps -o lstart=`, to the second). They tell this run's processes from later ones that got the same ids. `end` is written when the run ends. `outcome` is `exited` (with `code`), `killed` (with `signal`), `stopped-by-user`, or `failed` (the agent never started, with `error`). A record with no `end` belongs to a run that is still going, or whose supervisor was killed.
 
 - **Agent and prompt:** the role's agent is `roles.<role>.agent`, and its command is `agents.<agent>.command`, split into words like a shell would (`codex exec`). The program must be on `PATH`, or be a path, before anything is created. Otherwise `run start` fails, naming the program and the config key. The prompt goes to the agent's stdin: the role text as `devlore role show <role>` prints it, a `---` line, and then the `next` action as one line of JSON, last.
 - **Logs:** stdout and stderr together go to `<paths.cache>/runs/<repo>/<issue>/<YYYYMMDDTHHMMSS>-<role>.log`, with the time in UTC. A run that starts in the same second as an earlier run of the same role (a crashed run started again at once) gets `<YYYYMMDDTHHMMSS>-<role>-2.log`, `-3`, and so on, so no two runs share a log. `paths.cache` defaults to `$XDG_CACHE_HOME/devlore`, else `~/.cache/devlore`.
@@ -50,25 +52,28 @@ One run per worktree. The run record lives at `<worktree gitdir>/devlore/run.jso
 
 ### The supervisor and its lock
 
-`devlore run supervise` is a small process that runs in its own session. It takes an exclusive `flock` (through `fs4`) on `run.json` and holds it for the whole run. It rewrites the record in place on the locked file, because an atomic rename would move the record to a new inode without the lock. The OS frees the lock when the supervisor exits, however it exits, and on reboot.
+`devlore run supervise` is a small process that runs in its own session. It takes an exclusive `flock` (through `fs4`) on `run.json` and holds it for the whole run. The first thing it does under the lock is rewrite the record as its own run's, with no process ids and no `end`, so the previous run's ids are never read under the new run's lock. It rewrites the record in place on the locked file, because an atomic rename would move the record to a new inode without the lock. The OS frees the lock when the supervisor exits, however it exits, and on reboot.
 
 | The lock is | The run is |
 | --- | --- |
 | free | stopped (or there never was one) |
 | held | live |
 | impossible to check (the record can't be opened or locked), or held while the record can't be read | live, with the reason reported |
-| free, but the record has no `end` and its process group still has a running member | live, with the reason reported |
+| free, but the record has no `end` and its process group still has a running member | live, with the reason reported, unless the record is from another boot or the group's leader is a later process with the same pid (its start time isn't `leader_start`): then the group is someone else's, and the run is stopped |
 
-devlore never decides from a pid alone. The last row only ever makes devlore more cautious.
+devlore never decides from a pid alone. The last row only ever makes devlore more cautious. A record without `boot_id` or `leader_start` (written by an older devlore) can't be told apart from a later group, so it stays live.
 
-`run start` spawns the supervisor detached and sends it the run's details on a pipe. It returns when the supervisor writes `ready` on its stdout, which it does after it holds the lock, has started the agent and has written the record. If the supervisor exits before that, the start fails. Whatever the supervisor recorded then already has an `end`, so it never looks live.
+When a run counts as live only because devlore can't tell, `run stop` can't help: it only signals a run it can verify. So the refusal doesn't suggest it. It says to check that no agent is still working in the worktree (naming the process group), and then to remove the run record, with its path.
+
+`run start` spawns the supervisor detached and sends it the run's details on a pipe. A detached thread reaps the supervisor when it exits, so a long-lived caller (a test, the runner) is never left with zombies. `run start` returns when the supervisor writes `ready` on its stdout, which it does after it holds the lock, has started the agent and has written the record. If the supervisor exits before that, the start fails. Whatever the supervisor recorded then already has an `end`, so it never looks live.
 
 ### Process groups, stopping and orphans
 
 The supervisor first starts a **watchdog** (`devlore run supervise --watchdog`) as the leader of a new process group. It then starts the agent in that group, with its working directory set to the worktree. Everything the agent spawns joins the group too.
 
-- **When the agent exits,** the supervisor SIGKILLs whatever is left in the group, including the watchdog, and reaps the watchdog. It then writes `end` and exits, which frees the lock.
-- **`run stop <issue>`** only signals while the lock shows the run is live. While the lock is held, the supervisor hasn't reaped the group leader, so the group id can't belong to anyone else. `run stop` leaves a stop marker, sends SIGTERM to the group, waits up to 10 seconds, and then sends SIGKILL. The supervisor sees the marker and records `stopped by user`. If the supervisor couldn't record it, `run stop` writes it once the lock is free.
+- **When the agent exits,** the supervisor SIGKILLs whatever is left in the group, including the watchdog. It writes `end`, and only then reaps the watchdog and exits, which frees the lock. So a record with no `end` always names a group whose leader hasn't been reaped, and whose id therefore can't belong to anyone else.
+- **`run stop <issue>`** sends SIGTERM to the group, waits up to 10 seconds, and then sends SIGKILL. A held lock alone doesn't prove the recorded group is the run's: a `run status` or `run start` checking liveness holds the lock for an instant on a record that may have ended long ago, and a new supervisor holds it before it has written its own ids. So right before each signal, `run stop` checks the record it reads while the lock is held: it has no `end`, its supervisor is alive, the group's leader is that supervisor's child (Linux: `/proc/<pgid>/stat`; macOS: `ps -o ppid=`), and the leader started at `leader_start`. If the record doesn't check out, it looks again for a second (the lock may be a moment's), and then gives up without signalling anything. What remains is the instant between the last check and the signal.
+- **Stopped by user.** `run stop` leaves a stop marker right before its SIGTERM, and removes it if it sends none. The supervisor sees the marker when the agent exits and records `stopped by user`. A run that ends by itself before `run stop` signals it is recorded as it ended. If the supervisor couldn't record it, `run stop` writes `stopped by user` once the lock is free.
 - **If the supervisor is killed,** even with SIGKILL, the watchdog sees end-of-file on the pipe that only the supervisor writes to. It sends SIGTERM to the group, waits 2 seconds, and then sends SIGKILL to the group, itself included. So the agent never keeps working in a worktree that looks free. The watchdog blocks SIGTERM, SIGINT and SIGHUP. This works the same on Linux and macOS and needs no `unsafe` code.
 - **What still escapes:** a process that moves itself to another session or group (a daemon), and killing the supervisor and the watchdog together. The second case is caught by the last row of the liveness table. Windows process groups are out of scope (ADR 0024).
 
@@ -76,9 +81,14 @@ On Linux, "still running" is read from `/proc`, and a zombie doesn't count: in a
 
 ### What an agent inherits
 
-The agent inherits devlore's environment: `PATH`, `HOME`, and the identity tokens `devlore` reads when the agent runs `devlore … submit`. It does not inherit the variables that can hold the human's token: `DEVLORE_TOKEN_HUMAN`, the variable `human.env` names, and `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` and `GITEA_TOKEN`. Those are removed when the agent starts, unless an identity's `auth.<id>.env` names one of them.
+The agent inherits devlore's environment: `PATH`, `HOME`, and the tokens of the identities its role's `devlore` commands act as. Every build command acts as `agent`; `review submit`, `fixcheck submit` and `ruling submit` also act as `reviewer`. So the reviewer and the tie-breaker get `agent` and `reviewer`, and the developer, QA and the drift check get `agent` only (`devlore_core::run::role_identities`).
 
-The agent runs as the same OS user, so it could still read the human's keychain entry, token file or `gh` login itself. devlore never hands these to it, and every write an agent makes goes through `devlore`, which only uses the identities' tokens (ADR 0006).
+Removed when the agent starts:
+
+- the variables that can hold the human's token: `DEVLORE_TOKEN_HUMAN`, the variable `human.env` names, and `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` and `GITEA_TOKEN` (unless the `auth.<id>.env` of an identity the role uses names one of them);
+- the token variables of every identity the role doesn't use: `DEVLORE_TOKEN_<ID>` and its `auth.<id>.env`, and any other `DEVLORE_TOKEN_*` that is set, unless an identity the role uses reads the same variable.
+
+This is hardening, not a boundary. The agent runs as the same OS user, so it could still read the human's keychain entry, token file or `gh` login, or another identity's keychain entry or token file, itself. devlore never hands these to it, and every write an agent makes goes through `devlore`, which only uses the identities' tokens (ADR 0006).
 
 ## Commands
 
@@ -99,4 +109,4 @@ refused: a run is live in ~/dev/worktrees/content-planner/42
 Wait for it, or stop it with: devlore run stop 42
 ```
 
-When liveness can't be determined, one more line under the run says why. `run status` prints one row per worktree (ISSUE, ROLE, MODE, AGENT, STATE, STARTED, LOG). Below the rows, one `#<issue>: …` line per run says how it ended (`exit status 3`, `stopped by user`) or why it counts as live.
+When liveness can't be determined, one more line under the run says why, and in place of the `run stop` hint the refusal says to check the run's process group and then remove the run record (`rm <path>`). `run status` prints one row per worktree (ISSUE, ROLE, MODE, AGENT, STATE, STARTED, LOG). Below the rows, one `#<issue>: …` line per run says how it ended (`exit status 3`, `stopped by user`) or why it counts as live.

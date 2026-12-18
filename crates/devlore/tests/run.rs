@@ -334,6 +334,14 @@ impl Drop for Cleanup<'_> {
     }
 }
 
+/// `path` as the commands show it, the home directory as `~`.
+fn tilde(w: &World, path: &Path) -> String {
+    match path.strip_prefix(w.tmp.path()) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    }
+}
+
 /// Whether another process holds the lock on `path`.
 fn lock_held(path: &Path) -> bool {
     let file = fs::File::open(path).unwrap();
@@ -737,9 +745,19 @@ fn a_record_whose_lock_cant_be_checked_counts_as_live_and_start_is_refused() {
         "{}",
         out.stderr
     );
+    // `run stop` would refuse too: the refusal says what to do instead.
+    assert!(!out.stderr.contains("stop it with"), "{}", out.stderr);
     assert_eq!(
         lines[2],
-        format!("Wait for it, or stop it with: devlore run stop {n}")
+        "`devlore run stop` only signals a run it can verify, so it can't end this one."
+    );
+    assert!(
+        lines[3].ends_with(&format!(
+            "then remove the run record: rm {}",
+            tilde(&w, &path)
+        )),
+        "{}",
+        out.stderr
     );
     assert_eq!(w.logs(n), logs);
     assert_eq!(w.state(n), "live");
@@ -866,4 +884,258 @@ fn status_lists_every_issue_worktree() {
     assert!(lines[2].starts_with(&format!("{b}  ")), "{out}");
     assert!(lines[2].contains("no run"), "{out}");
     assert!(out.contains(&format!("#{a}: exit status 0")), "{out}");
+}
+
+// ---------------------------------------------------------------------------
+// Stopping only what is the run's
+
+/// An unrelated process in a process group of its own (as `setsid sleep
+/// 100` would be), killed when dropped.
+struct Unrelated(std::process::Child);
+
+impl Unrelated {
+    fn spawn() -> Unrelated {
+        use std::os::unix::process::CommandExt;
+        Unrelated(
+            Command::new("sleep")
+                .arg("100")
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+
+    /// Whether it is still running (not exited, not signalled).
+    fn running(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+
+impl Drop for Unrelated {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Rewrites issue `n`'s record with `change` applied.
+fn rewrite_record(w: &World, n: u64, change: impl FnOnce(&mut RunRecord)) {
+    let mut record = w.record(n);
+    change(&mut record);
+    fs::write(w.record_path(n), record.to_json()).unwrap();
+}
+
+/// A change to a run record.
+type Change = Box<dyn Fn(&mut RunRecord)>;
+
+/// A run that ended, so its worktree and record exist.
+fn ended_run(w: &World) -> u64 {
+    let n = w.approved_issue();
+    ok(w.start_with(n, None, None));
+    w.wait_stopped(n);
+    n
+}
+
+#[test]
+fn stop_never_signals_an_unrelated_group_named_by_a_locked_record() {
+    let w = World::new("cat > /dev/null", "");
+    let n = ended_run(&w);
+    let _c = w.cleanup(n);
+    let mut unrelated = Unrelated::spawn();
+    let mut fake_supervisor = Unrelated::spawn();
+    let marker = w.record_path(n).with_file_name("stop-requested");
+    let (pgid, fake) = (unrelated.pid(), fake_supervisor.pid());
+
+    // The reviewer's case: a record whose run ended, naming another
+    // process's group, while something else (a liveness check) holds the
+    // lock. Then a record with no end whose supervisor isn't the group
+    // leader's parent, and one whose leader started at another time.
+    let cases: [(&str, Change); 3] = [
+        (
+            "ended",
+            Box::new(move |r: &mut RunRecord| r.pgid = Some(pgid)),
+        ),
+        (
+            "not the supervisor's child",
+            Box::new(move |r: &mut RunRecord| {
+                r.end = None;
+                r.pgid = Some(pgid);
+                r.supervisor = Some(fake);
+                r.leader_start = None;
+            }),
+        ),
+        (
+            "a later leader",
+            Box::new(move |r: &mut RunRecord| {
+                r.end = None;
+                r.pgid = Some(pgid);
+                // The test process is the leader's parent here.
+                r.supervisor = Some(std::process::id());
+                r.leader_start = Some("1".into());
+            }),
+        ),
+    ];
+    for (what, change) in cases {
+        rewrite_record(&w, n, change);
+        let holder = fs::File::open(w.record_path(n)).unwrap();
+        FileExt::try_lock(&holder).unwrap();
+        let out = run(run_cmd::stop(&w.config, &w.env, n));
+        drop(holder);
+        assert_eq!(out.code, 1, "{what}: {out:?}");
+        assert!(
+            out.stderr.contains("nothing was signalled"),
+            "{what}: {}",
+            out.stderr
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            unrelated.running(),
+            "{what}: the unrelated group was signalled"
+        );
+        assert!(fake_supervisor.running(), "{what}");
+        // No signal, so no stop marker left for a later run to misread.
+        assert!(!marker.exists(), "{what}: the stop marker was left");
+    }
+}
+
+#[test]
+fn a_stale_record_naming_a_later_group_counts_as_stopped() {
+    // As after a reboot that gave the run's ids to other processes: no end,
+    // the supervisor gone, and the group id now another group's.
+    let w = World::new("cat > /dev/null\necho next run", "");
+    let n = ended_run(&w);
+    let _c = w.cleanup(n);
+    let unrelated = Unrelated::spawn();
+    let leader = devlore_launch::process::process_info(unrelated.pid()).unwrap();
+    let mut gone = Command::new("true").spawn().unwrap();
+    let dead = gone.id();
+    gone.wait().unwrap();
+
+    // The leader started at another time than the run's.
+    rewrite_record(&w, n, |r| {
+        r.end = None;
+        r.pgid = Some(unrelated.pid());
+        r.supervisor = Some(dead);
+        r.leader_start = Some("1".into());
+    });
+    assert_eq!(w.state(n), "stopped", "{}", w.status(n));
+    // Another boot's record, whatever the leader's start time.
+    rewrite_record(&w, n, |r| {
+        r.boot_id = Some("another-boot".into());
+        r.leader_start = Some(leader.start.clone());
+    });
+    assert_eq!(w.state(n), "stopped", "{}", w.status(n));
+    let out = w.start(n);
+    assert_eq!(out.code, 0, "{out:?}");
+    w.wait_stopped(n);
+    assert!(
+        ok(run_cmd::log(&w.config, &w.env, n))
+            .stdout
+            .contains("next run")
+    );
+}
+
+#[test]
+fn a_record_with_no_way_to_tell_its_group_apart_counts_as_live_and_says_what_to_do() {
+    // An older record (no boot id, no leader start time) whose supervisor
+    // is gone and whose group is running: devlore can't tell, so the run
+    // counts as live, and neither `run start` nor `run stop` points at a
+    // command that would refuse.
+    let w = World::new("cat > /dev/null", "");
+    let n = ended_run(&w);
+    let _c = w.cleanup(n);
+    let mut unrelated = Unrelated::spawn();
+    let mut gone = Command::new("true").spawn().unwrap();
+    let dead = gone.id();
+    gone.wait().unwrap();
+    rewrite_record(&w, n, |r| {
+        r.end = None;
+        r.pgid = Some(unrelated.pid());
+        r.supervisor = Some(dead);
+        r.boot_id = None;
+        r.leader_start = None;
+    });
+    assert_eq!(w.state(n), "live");
+    let path = tilde(&w, &w.record_path(n));
+
+    let out = run(w.start_with(n, None, None));
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(!out.stderr.contains("stop it with"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains(&format!(
+            "(process group {}), then remove the run record: rm {path}",
+            unrelated.pid()
+        )),
+        "{}",
+        out.stderr
+    );
+
+    let out = run(run_cmd::stop(&w.config, &w.env, n));
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(out.stderr.contains("wasn't signalled"), "{}", out.stderr);
+    assert!(out.stderr.contains(&format!("rm {path}")), "{}", out.stderr);
+    assert!(unrelated.running());
+
+    // Doing what it says frees the worktree.
+    fs::remove_file(w.record_path(n)).unwrap();
+    assert_eq!(w.state(n), "no run");
+    assert_eq!(w.start(n).code, 0);
+    w.wait_stopped(n);
+}
+
+#[test]
+fn a_run_started_in_process_leaves_no_zombie_supervisor() {
+    let w = World::new("cat > /dev/null", "");
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    w.wait_stopped(n);
+    let supervisor = w.record(n).supervisor.unwrap();
+    // Reaped: gone, not a zombie child of this process.
+    wait_until(10, "the supervisor to be reaped", || {
+        devlore_launch::process::process_info(supervisor)
+            .is_none_or(|p| p.ppid != std::process::id())
+    });
+}
+
+#[test]
+fn an_agent_gets_only_its_roles_identity_tokens() {
+    // A supervisor that has both identities' tokens, as `devlore run
+    // start` would when both are in the environment.
+    let w = World::new(
+        "cat > /dev/null\necho \"REVIEWER=${DEVLORE_TOKEN_REVIEWER:-unset} \
+         AGENT=${DEVLORE_TOKEN_AGENT:-unset}\"",
+        "",
+    );
+    let wrapper = agent_script(
+        &w.tmp.path().join("agents"),
+        "supervisor-with-tokens",
+        &format!(
+            "export DEVLORE_TOKEN_REVIEWER=reviewer-token DEVLORE_TOKEN_AGENT=agent-token\n\
+             exec '{SUPERVISOR}' \"$@\""
+        ),
+    );
+    let mut w = w;
+    w.env.supervisor = wrapper;
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+
+    // The developer acts as `agent` only.
+    ok(w.start_with(n, None, None));
+    w.wait_stopped(n);
+    let log = ok(run_cmd::log(&w.config, &w.env, n)).stdout;
+    assert!(log.contains("REVIEWER=unset AGENT=agent-token"), "{log}");
+
+    // The reviewer submits as `reviewer` too.
+    ok(w.start_with(n, Some("reviewer"), None));
+    w.wait_stopped(n);
+    let log = ok(run_cmd::log(&w.config, &w.env, n)).stdout;
+    assert!(
+        log.contains("REVIEWER=reviewer-token AGENT=agent-token"),
+        "{log}"
+    );
 }

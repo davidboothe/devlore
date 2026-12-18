@@ -6,17 +6,20 @@
 //!    it and no terminal signal reaches it;
 //! 2. opens `<gitdir>/devlore/run.json` and takes an exclusive `flock` on it,
 //!    held until it exits (if another process holds it, it says
-//!    [`BUSY`] and exits);
+//!    [`BUSY`] and exits), and at once rewrites the record as this run's,
+//!    with no process ids and no end, so a previous run's ids are never
+//!    read under this run's lock;
 //! 3. starts the **watchdog** (`devlore run supervise --watchdog`) as the
 //!    leader of a new process group, then the agent in that group: its
 //!    command, in the worktree, the prompt on stdin, stdout and stderr to
 //!    the log, without the environment variables the request removes;
-//! 4. writes the record (pids included) in place on the locked file, and
-//!    says `ready <record>` on stdout: `run start` returns then;
+//! 4. writes the record (pids, the boot id and the leader's start time
+//!    included) in place on the locked file, and says `ready <record>` on
+//!    stdout: `run start` returns then;
 //! 5. waits for the agent; then kills what is left of the group (anything
-//!    the agent left running, and the watchdog), reaps the watchdog, and
-//!    records how the run ended (`stopped by user` when `run stop` left
-//!    its marker), and exits, which frees the lock.
+//!    the agent left running, and the watchdog), records how the run ended
+//!    (`stopped by user` when `run stop` left its marker), and only then
+//!    reaps the watchdog and exits, which frees the lock.
 //!
 //! **Orphans.** If the supervisor itself is killed (SIGKILL included), the
 //! lock frees at once, and the agent must not keep working in the worktree
@@ -29,22 +32,34 @@
 //! Linux, and only reaches the agent, not what it spawned).
 //!
 //! Because the watchdog leads the group, the group id stays taken while it
-//! lives, and while the supervisor hasn't reaped it: nothing devlore
-//! signals by group id can be another process's group.
+//! lives, and while the supervisor hasn't reaped it. A held lock alone does
+//! not prove that (a `run status` holds the lock for an instant on a record
+//! that ended long ago, and a new supervisor holds it before it has
+//! written its own ids), so `run stop` signals only a group it has
+//! verified: the record read under the held lock has no `end`, its
+//! supervisor is alive, and the group's leader is that supervisor's child,
+//! started when the record says. The supervisor writes `end` before it
+//! reaps the watchdog, so a record without an end always names an
+//! unreaped leader.
 //!
 //! What still escapes: a process the agent moves to another session or
 //! group (a daemon), and killing the supervisor and the watchdog together.
 //! For the second, liveness looks at the record's group: if it still has
-//! running members after the lock freed, the run counts as live.
+//! running members after the lock freed, the run counts as live, unless
+//! the record is from another boot or the group's leader is a later
+//! process with the same pid (its start time differs): then the group is
+//! someone else's.
 //!
 //! **Environment.** The agent inherits devlore's environment (so `PATH`,
-//! `HOME`, and the identity tokens `devlore` itself reads when the agent
-//! runs `devlore ... submit`), minus the variables the request removes:
-//! the human's token variables (`devlore_core::run::agent_env_removals`).
-//! It runs as the same OS user, so it could still read the human's
-//! keychain entry, token file or `gh` login itself; devlore never hands
-//! them over, and every write an agent makes goes through `devlore`,
-//! which only ever uses the identities' tokens.
+//! `HOME`, and the token of each identity its role's `devlore` commands
+//! act as), minus the variables the request removes: the human's token
+//! variables, and the token variables of identities its role doesn't use
+//! (`devlore_core::run::agent_env_removals`). That is hardening, not a
+//! boundary: the agent runs as the same OS user, so it could still read
+//! the human's keychain entry, token file or `gh` login, or another
+//! identity's keychain entry, itself. devlore never hands them over, and
+//! every write an agent makes goes through `devlore`, which only ever uses
+//! the identities' tokens.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -60,7 +75,7 @@ use nix::unistd::{Pid, getpgrp, setsid};
 use serde::{Deserialize, Serialize};
 
 use crate::local::{RECORD, STOP_MARKER, write_record};
-use crate::process::now;
+use crate::process::{boot_id, now, process_info};
 
 /// The supervisor's first line once the run is live, followed by the
 /// record as one line of JSON.
@@ -171,47 +186,94 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
         .open(&path)
         .map_err(|e| failed(format!("could not open {}: {e}", path.display())))?;
     lock(&file)?;
+    // First thing under the lock: claim the record, so nothing reads the
+    // previous run's process ids while this one holds the lock.
+    let mut record = req.record.clone();
+    record.supervisor = Some(std::process::id());
+    record.boot_id = boot_id();
+    record.pid = None;
+    record.pgid = None;
+    record.leader_start = None;
+    record.end = None;
+    write_record(&file, &record)
+        .map_err(|e| failed(format!("could not write {}: {e}", path.display())))?;
     let marker = req.run_dir.join(STOP_MARKER);
     let _ = fs::remove_file(&marker);
 
-    let log_path = PathBuf::from(&req.record.log);
-    if let Some(dir) = log_path.parent() {
-        fs::create_dir_all(dir)
-            .map_err(|e| failed(format!("could not create {}: {e}", dir.display())))?;
-    }
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .map_err(|e| {
-            failed(format!(
-                "could not open the log {}: {e}",
-                log_path.display()
-            ))
-        })?;
-    let log_err = log
-        .try_clone()
-        .map_err(|e| failed(format!("could not open the log: {e}")))?;
+    // Fails the run before the agent started, recording why.
+    let fail_run = |record: &mut RunRecord, error: String| {
+        record.end = Some(RunEnd {
+            at: now().rfc3339,
+            outcome: Outcome::Failed {
+                error: error.clone(),
+            },
+        });
+        let _ = write_record(&file, record);
+        failed(error)
+    };
 
-    let exe = std::env::current_exe()
-        .map_err(|e| failed(format!("could not find the devlore binary: {e}")))?;
-    let mut watchdog = Command::new(exe)
+    let log_path = PathBuf::from(&req.record.log);
+    if let Some(dir) = log_path.parent()
+        && let Err(e) = fs::create_dir_all(dir)
+    {
+        return Err(fail_run(
+            &mut record,
+            format!("could not create {}: {e}", dir.display()),
+        ));
+    }
+    let log = match OpenOptions::new().create(true).append(true).open(&log_path) {
+        Ok(log) => log,
+        Err(e) => {
+            return Err(fail_run(
+                &mut record,
+                format!("could not open the log {}: {e}", log_path.display()),
+            ));
+        }
+    };
+    let log_err = match log.try_clone() {
+        Ok(l) => l,
+        Err(e) => {
+            return Err(fail_run(
+                &mut record,
+                format!("could not open the log: {e}"),
+            ));
+        }
+    };
+
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            return Err(fail_run(
+                &mut record,
+                format!("could not find the devlore binary: {e}"),
+            ));
+        }
+    };
+    let spawned = Command::new(exe)
         .args(["run", "supervise", "--watchdog"])
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| failed(format!("could not start the watchdog: {e}")))?;
+        .spawn();
+    let mut watchdog = match spawned {
+        Ok(w) => w,
+        Err(e) => {
+            return Err(fail_run(
+                &mut record,
+                format!("could not start the watchdog: {e}"),
+            ));
+        }
+    };
     // Held open until the run ends: its end-of-file is what wakes the
     // watchdog if this process dies.
     let watchdog_pipe = watchdog.stdin.take();
     let pgid = watchdog.id();
     let group = Pid::from_raw(pgid as i32);
-
-    let mut record = req.record.clone();
-    record.supervisor = Some(std::process::id());
     record.pgid = Some(pgid);
+    // Read while the watchdog is this process's unreaped child: its pid
+    // can't have been reused.
+    record.leader_start = process_info(pgid).map(|i| i.start);
 
     let program = req.command.first().cloned().unwrap_or_default();
     let mut cmd = Command::new(&program);
@@ -228,17 +290,11 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
         Ok(child) => child,
         Err(e) => {
             let _ = killpg(group, Signal::SIGKILL);
+            // `end` before the watchdog is reaped: see the end of the run.
+            let error = fail_run(&mut record, format!("could not start `{program}`: {e}"));
             let _ = watchdog.wait();
             drop(watchdog_pipe);
-            let error = format!("could not start `{program}`: {e}");
-            record.end = Some(RunEnd {
-                at: now().rfc3339,
-                outcome: Outcome::Failed {
-                    error: error.clone(),
-                },
-            });
-            let _ = write_record(&file, &record);
-            return Err(failed(error));
+            return Err(error);
         }
     };
     record.pid = Some(agent.id());
@@ -264,13 +320,9 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
 
     let status = agent.wait();
     // Whatever the agent left running in the worktree goes with it, and the
-    // watchdog with them. The watchdog isn't reaped until after this, so the
-    // group id is still this run's.
+    // watchdog with them. The watchdog isn't reaped yet, so the group id is
+    // still this run's.
     let _ = killpg(group, Signal::SIGKILL);
-    let _ = watchdog.wait();
-    drop(watchdog_pipe);
-    let _ = feeder.join();
-
     let outcome = if marker.exists() {
         Outcome::StoppedByUser
     } else {
@@ -281,8 +333,14 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
         at: now().rfc3339,
         outcome,
     });
-    write_record(&file, &record)
-        .map_err(|e| failed(format!("could not write {}: {e}", path.display())))?;
+    // `end` is written before the watchdog is reaped: from the moment the
+    // group id could go to another process, the record says the run ended,
+    // and `run stop` never signals a run whose record has an end.
+    let written = write_record(&file, &record);
+    let _ = watchdog.wait();
+    drop(watchdog_pipe);
+    let _ = feeder.join();
+    written.map_err(|e| failed(format!("could not write {}: {e}", path.display())))?;
     // Exiting closes the file, which frees the lock.
     Ok(())
 }

@@ -3,6 +3,11 @@
 //! `test-fake-forge` feature, act on one `FakeHub` through its state file
 //! (`DEVLORE_TEST_FAKE_FORGE`), each logged in as the account its command's
 //! identity is configured to use.
+//!
+//! The hook exists only in debug builds (`debug_assertions`), so these
+//! tests do too: `cargo test --release` leaves them out.
+
+#![cfg(debug_assertions)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -13,17 +13,28 @@
 //!   can't be checked, the record can't be read while locked): live, and
 //!   [`Liveness::Live::unknown`] says why. One more cautious case: the
 //!   lock is free but the record has no end (its supervisor was killed)
-//!   and the run's process group still has a running member: live.
+//!   and the run's process group still has a running member: live, unless
+//!   the record is from another boot, or the group's leader is a later
+//!   process that got the same pid (its start time isn't the recorded
+//!   one).
 //! - **Start** spawns the supervisor detached (its own session, stdin a
 //!   pipe that carries the request and then closes, stderr null) and
 //!   returns once it says `ready` on its stdout: by then it holds the lock
 //!   and the agent is running. A supervisor that exits before that fails
 //!   the start; whatever it recorded has an end, so it is never live.
-//! - **Stop** writes a stop marker the supervisor reads when the agent
-//!   exits, sends SIGTERM to the run's process group, waits, then SIGKILL.
-//!   It only signals while the lock shows the run is live: a held lock
-//!   means the supervisor hasn't reaped the group's leader, so the group id
-//!   can't have been reused.
+//! - **Stop** sends SIGTERM to the run's process group, waits, then
+//!   SIGKILL, leaving a stop marker (read by the supervisor when the agent
+//!   exits) just before the SIGTERM. A held lock alone doesn't prove the
+//!   recorded group is the run's: a `run status` or `run start` checking
+//!   liveness holds it for an instant on a record that ended long ago, and
+//!   a new supervisor holds it before it has written its own ids. So stop
+//!   signals only after checking, right before each signal, that the
+//!   record read while the lock is held has no `end`, that its supervisor
+//!   is alive, and that the group's leader is that supervisor's child
+//!   (`/proc/<pgid>/stat` on Linux, `ps` on macOS) and started when the
+//!   record says. The supervisor writes `end` before it reaps the leader,
+//!   so a record without an end names an unreaped leader. What remains is
+//!   the instant between the last check and the signal.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
@@ -38,7 +49,7 @@ use fs4::FileExt;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 
-use crate::process::{group_alive, now};
+use crate::process::{boot_id, group_alive, now, process_alive, process_info};
 use crate::supervise::{READY, SuperviseRequest};
 use crate::{
     LaunchError, Launcher, Liveness, RunRequest, StopResult, Worktree, WorktreeOrigin,
@@ -49,6 +60,9 @@ use crate::{
 pub const RECORD: &str = "run.json";
 /// The marker `run stop` leaves for the supervisor.
 pub const STOP_MARKER: &str = "stop-requested";
+/// How long `stop` looks again at a locked record that doesn't name a run
+/// it can signal (yet).
+const VERIFY_WAIT: Duration = Duration::from_secs(1);
 
 /// The `local` launcher.
 #[derive(Debug, Clone)]
@@ -262,7 +276,7 @@ fn record_liveness(run_dir: &Path) -> Liveness {
             let record = read_record(&file).ok();
             drop(file);
             match record {
-                Some(r) if r.end.is_none() && r.pgid.is_some_and(group_alive) => {
+                Some(r) if r.end.is_none() && r.pgid.is_some_and(|g| group_is_the_runs(&r, g)) => {
                     let pgid = r.pgid.unwrap_or_default();
                     Liveness::Live {
                         record: Some(r),
@@ -274,6 +288,78 @@ fn record_liveness(run_dir: &Path) -> Liveness {
                 record => Liveness::Stopped { record },
             }
         }
+    }
+}
+
+/// Whether process group `pgid`, recorded by a run whose supervisor is
+/// gone, still has running members that are the run's. Not when the record
+/// is from another boot, nor when the group's leader is a later process
+/// that got the same pid (its start time isn't the recorded one: while the
+/// run's group had members, its id couldn't go to a new process). Without
+/// a boot id or a start time to compare (an older record), any running
+/// member counts.
+fn group_is_the_runs(record: &RunRecord, pgid: u32) -> bool {
+    if let (Some(then), Some(now)) = (&record.boot_id, boot_id())
+        && *then != now
+    {
+        return false;
+    }
+    if !group_alive(pgid) {
+        return false;
+    }
+    match (&record.leader_start, process_info(pgid)) {
+        (Some(start), Some(leader)) => leader.start == *start,
+        _ => true,
+    }
+}
+
+/// Why the run a record names can't be signalled now, if it can't: the
+/// checks `stop` makes right before each signal. `Ok` is the process group.
+fn signallable(record: &RunRecord) -> Result<u32, String> {
+    if let Some(end) = &record.end {
+        return Err(format!("it ended ({})", end.outcome.describe()));
+    }
+    let (Some(pgid), Some(supervisor)) = (record.pgid, record.supervisor) else {
+        return Err("its record has no process group yet".into());
+    };
+    if let (Some(then), Some(now)) = (&record.boot_id, boot_id())
+        && *then != now
+    {
+        return Err("its record is from another boot".into());
+    }
+    if !process_alive(supervisor) {
+        return Err(format!("its supervisor (pid {supervisor}) is gone"));
+    }
+    let Some(leader) = process_info(pgid) else {
+        return Err(format!("its process group's leader (pid {pgid}) is gone"));
+    };
+    if leader.ppid != supervisor {
+        return Err(format!(
+            "pid {pgid} is not its supervisor's child (its parent is {})",
+            leader.ppid
+        ));
+    }
+    if let Some(start) = &record.leader_start
+        && leader.start != *start
+    {
+        return Err(format!("pid {pgid} is a later process than its leader"));
+    }
+    Ok(pgid)
+}
+
+/// The record read while another process holds its lock, when that record
+/// can be signalled. `Err` says why not; `Ok(None)` means the lock isn't
+/// held (the run stopped, or there is none).
+fn held_and_signallable(path: &Path) -> Result<Option<(RunRecord, u32)>, String> {
+    match try_lock(path) {
+        Lock::Held(file) => {
+            let record =
+                read_record(&file).map_err(|e| format!("its run record can't be read ({e})"))?;
+            let pgid = signallable(&record)?;
+            Ok(Some((record, pgid)))
+        }
+        Lock::Error(why) => Err(why),
+        Lock::Missing | Lock::Acquired(_) => Ok(None),
     }
 }
 
@@ -437,6 +523,8 @@ impl Launcher for LocalLauncher {
                 pid: None,
                 pgid: None,
                 supervisor: None,
+                boot_id: None,
+                leader_start: None,
                 started: run.started.clone(),
                 log: run.log.to_string_lossy().into_owned(),
                 end: None,
@@ -485,7 +573,12 @@ impl Launcher for LocalLauncher {
             }
         };
         if let Some(json) = line.trim_end().strip_prefix(READY) {
-            // The supervisor runs on; it is never waited for.
+            // The supervisor runs on. `start` never waits for it, but a
+            // long-lived caller (a test, the runner) must reap it when it
+            // exits, or it stays a zombie: a detached thread does.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
             return RunRecord::from_json(json.trim())
                 .map_err(|e| other(format!("the supervisor's record doesn't parse: {e}")));
         }
@@ -521,34 +614,59 @@ impl Launcher for LocalLauncher {
     }
 
     fn stop(&self, worktree: &Path) -> Result<StopResult, LaunchError> {
-        let liveness = self.liveness(worktree);
-        let (record, pgid) = match &liveness {
-            Liveness::Live {
-                record: Some(r),
-                unknown: None,
-            } => match r.pgid {
-                Some(pgid) => (r.clone(), pgid),
-                None => {
-                    return Err(other(
-                        "the live run's record has no process group: wait for it to end",
-                    ));
-                }
-            },
-            Liveness::Live {
-                unknown: Some(why), ..
-            } => {
-                return Err(other(format!(
-                    "can't tell whether the run in {} is live, so it wasn't signalled: {why}",
-                    worktree.display()
-                )));
-            }
-            _ => return Ok(StopResult::NotLive(liveness)),
-        };
+        if !worktree.join(".git").exists() {
+            return Ok(StopResult::NotLive(Liveness::NoRun));
+        }
         let dir = run_dir(worktree).map_err(other)?;
         let path = dir.join(RECORD);
-        fs::write(dir.join(STOP_MARKER), b"")
-            .map_err(|e| other(format!("could not write the stop marker: {e}")))?;
 
+        // A run to signal: the record read while its supervisor holds the
+        // lock, checked. A held lock on a record that doesn't check out may
+        // be a moment's (a liveness check, a supervisor about to write its
+        // ids): look again for a while before giving up.
+        let deadline = Instant::now() + VERIFY_WAIT;
+        let (record, pgid) = loop {
+            match held_and_signallable(&path) {
+                Ok(Some(found)) => break found,
+                Ok(None) => {
+                    let liveness = record_liveness(&dir);
+                    if let Liveness::Live {
+                        unknown: Some(why), ..
+                    } = &liveness
+                    {
+                        return Err(other(format!(
+                            "can't tell whether the run in {} is live, so it wasn't                              signalled: {why}",
+                            worktree.display()
+                        )));
+                    }
+                    if liveness.is_live() && Instant::now() >= deadline {
+                        return Err(other(format!(
+                            "the run record {} is locked, but nothing was signalled: no \
+                             record devlore could verify was read while it was",
+                            path.display()
+                        )));
+                    }
+                    if liveness.is_live() {
+                        // Held again by now: look again.
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    return Ok(StopResult::NotLive(liveness));
+                }
+                Err(why) if Instant::now() >= deadline => {
+                    return Err(other(format!(
+                        "the run record {} is locked, but nothing was signalled: {why}",
+                        path.display()
+                    )));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        };
+        let same = |found: &Result<Option<(RunRecord, u32)>, String>| {
+            matches!(found, Ok(Some((r, g)))
+                if *g == pgid && r.supervisor == record.supervisor && r.started == record.started)
+        };
+        let group = Pid::from_raw(i32::try_from(pgid).map_err(|_| other("bad process group"))?);
         let held = || matches!(try_lock(&path), Lock::Held(_));
         let wait_free = |limit: Duration| {
             let deadline = Instant::now() + limit;
@@ -560,13 +678,28 @@ impl Launcher for LocalLauncher {
             }
             !held()
         };
-        let group = Pid::from_raw(i32::try_from(pgid).map_err(|_| other("bad process group"))?);
-        let mut freed = !held();
-        if !freed {
+
+        // The marker just before the SIGTERM, and only if it is sent: a run
+        // that ends by itself meanwhile is recorded as it ended.
+        let marker = dir.join(STOP_MARKER);
+        fs::write(&marker, b"")
+            .map_err(|e| other(format!("could not write the stop marker: {e}")))?;
+        let mut signalled = false;
+        if same(&held_and_signallable(&path)) {
             let _ = killpg(group, Signal::SIGTERM);
-            freed = wait_free(self.stop_grace);
+            signalled = true;
+        } else {
+            let _ = fs::remove_file(&marker);
         }
-        if !freed && held() {
+        // Not signalled: the run ended by itself; its supervisor is about
+        // to free the lock.
+        let mut freed = if signalled {
+            wait_free(self.stop_grace)
+        } else {
+            wait_free(VERIFY_WAIT);
+            true
+        };
+        if !freed && same(&held_and_signallable(&path)) {
             let _ = killpg(group, Signal::SIGKILL);
             freed = wait_free(Duration::from_secs(5));
         }
@@ -580,10 +713,10 @@ impl Launcher for LocalLauncher {
 
         // The supervisor records how the run ended; if it couldn't (it was
         // killed itself), say it here.
-        match try_lock(&path) {
+        let result = match try_lock(&path) {
             Lock::Acquired(file) => {
                 let mut current = read_record(&file).unwrap_or(record);
-                if current.end.is_none() {
+                if current.end.is_none() && signalled {
                     current.end = Some(RunEnd {
                         at: now().rfc3339,
                         outcome: Outcome::StoppedByUser,
@@ -593,10 +726,20 @@ impl Launcher for LocalLauncher {
                         let _ = write_record(&rw, &current);
                     }
                 }
-                let _ = fs::remove_file(dir.join(STOP_MARKER));
-                Ok(StopResult::Stopped(current))
+                if signalled {
+                    StopResult::Stopped(current)
+                } else {
+                    StopResult::NotLive(Liveness::Stopped {
+                        record: Some(current),
+                    })
+                }
             }
-            _ => Ok(StopResult::Stopped(record)),
+            _ if signalled => StopResult::Stopped(record),
+            _ => StopResult::NotLive(self.liveness(worktree)),
+        };
+        if signalled {
+            let _ = fs::remove_file(&marker);
         }
+        Ok(result)
     }
 }

@@ -333,17 +333,20 @@ pub fn identity_forge(config: &Config, identity: &str) -> Result<Box<dyn Forge>,
 
 /// Names the state file of a fake forge (`FakeHub::open`) every command
 /// acts on instead of the configured backend. Test-only: read only in
-/// builds with the `test-fake-forge` feature, which release builds never
-/// enable.
-#[cfg(feature = "test-fake-forge")]
+/// debug builds with the `test-fake-forge` feature. A build with dev
+/// dependencies (`cargo test`, `cargo build --all-targets`) turns the
+/// feature on, release profile included, so `debug_assertions` keeps the
+/// hook out of every release binary.
+#[cfg(all(feature = "test-fake-forge", debug_assertions))]
 pub const TEST_FAKE_FORGE_ENV: &str = "DEVLORE_TEST_FAKE_FORGE";
 
-/// With `DEVLORE_TEST_FAKE_FORGE` set (feature `test-fake-forge` only): a
+/// With `DEVLORE_TEST_FAKE_FORGE` set (debug builds with feature
+/// `test-fake-forge` only): a
 /// handle on that file-backed fake forge, logged in as the account
 /// `request`'s identity is configured to use (`identities.<id>.user` or
 /// `human.user`, else the identity's name). No token is looked up; the
 /// caller's account checks run as for a real forge.
-#[cfg(feature = "test-fake-forge")]
+#[cfg(all(feature = "test-fake-forge", debug_assertions))]
 fn test_fake_forge(
     config: &Config,
     request: &TokenRequest,
@@ -362,8 +365,9 @@ fn test_fake_forge(
     Ok(Some(Box::new(hub.login(&login))))
 }
 
-/// Without the `test-fake-forge` feature there is no fake forge.
-#[cfg(not(feature = "test-fake-forge"))]
+/// Without the `test-fake-forge` feature, and in every release build,
+/// there is no fake forge.
+#[cfg(not(all(feature = "test-fake-forge", debug_assertions)))]
 fn test_fake_forge(
     _config: &Config,
     _request: &TokenRequest,

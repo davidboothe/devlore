@@ -1,33 +1,51 @@
 //! `contract` tests for issue #12's orchestration (AC10, AC11): one issue
-//! goes from an approved spec to a merged PR with nothing but separate
-//! `devlore` processes, as an orchestrating agent following the
+//! goes from an approved spec to a merged PR, with the orchestrator's loop
+//! (`next`, `run start`, `run status`, `run log`, `pr merge`, `pr approve`)
+//! run in-process through the library's commands (`build_cmd`, `run_cmd`)
+//! against the fake forge, as an orchestrating agent following the
 //! `devlore-build` skill would run them.
 //!
-//! - The forge is the file-backed fake (`DEVLORE_TEST_FAKE_FORGE`), shared
-//!   by the test, every `devlore` process and the fake agents.
+//! - The forge is the file-backed fake ([`FakeHub::open`] on one state
+//!   file), shared by the test's commands and the fake agents' `devlore`
+//!   processes (`DEVLORE_TEST_FAKE_FORGE`).
 //! - The fake agents are the shell scripts in `tests/fixtures/agents/`, one
 //!   per role, configured as `agents.<x>.command` with every role
-//!   `via: launcher`. They submit the Typical review history's results
-//!   (three findings; R1.1 fixed and verified; R1.2 fixed, failing its
-//!   first fix check, then verified; R1.3 a nit, declined) through the
-//!   real `devlore` commands, and the developer commits in its worktree and
-//!   pushes with `devlore fake-forge push` (the test-only `git push` to the
-//!   fake). Each journals where it ran, and whether another fake agent was
-//!   running, to `$FAKE_AGENT_JOURNAL`.
+//!   `via: launcher`. Launched agents are separate processes, so they run
+//!   the real `devlore` binary (the run's supervisor is that binary too).
+//!   Each command starts with `env -i` and names everything the agent
+//!   sees: the built binary first on `PATH`, the scratch `HOME`, the fake
+//!   forge's state file and the journal. They submit the Typical review
+//!   history's results (three findings; R1.1 fixed and verified; R1.2
+//!   fixed, failing its first fix check, then verified; R1.3 a nit,
+//!   declined) through the real `devlore` commands, and the developer
+//!   commits in its worktree and pushes with `devlore fake-forge push` (the
+//!   test-only `git push` to the fake). Each journals where it ran, and
+//!   whether another fake agent was running, to `$FAKE_AGENT_JOURNAL`.
 //! - [`build_loop`] is the skill's loop, read mechanically: `next --json`,
 //!   then `run start` and `run status` polling, `pr merge`, a sleep on
 //!   `wait`, and a stop on `ask-human`, `blocked` or `done`. The sleeps are
 //!   scaled down; during a `wait` the test plays CI, which is the
 //!   environment, not the agent.
 //!
+//! The agents' `devlore` acts on the fake forge only in debug builds
+//! (`debug_assertions`), so these tests exist only there.
+//!
 //! Every wait polls with a deadline, and [`Setup`]'s drop stops any run
 //! still live, so a failing test leaves no process behind.
 
+#![cfg(debug_assertions)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
+use devlore::Output;
+use devlore::build_cmd;
+use devlore::config_cmd::{self, Failure};
+use devlore::content::Source;
+use devlore::run_cmd::{self, RunEnv};
+use devlore_core::config::{Config, FileInput, Inputs};
 use devlore_core::event::{Event, EventKind};
 use devlore_core::hash::body_hash;
 use devlore_core::run::{Outcome, RunRecord};
@@ -65,8 +83,9 @@ merge:
 }
 
 /// The personal config: every role through the launcher, each played by
-/// its fake agent, and where worktrees and logs go.
-fn personal_yaml() -> String {
+/// its fake agent (`agent_env`, then `sh <role>.sh`), and where worktrees
+/// and logs go.
+fn personal_yaml(agent_env: &str) -> String {
     let mut roles = String::new();
     let mut agents = String::new();
     for role in ROLES {
@@ -74,7 +93,7 @@ fn personal_yaml() -> String {
             "  {role}: {{ agent: fake-{role}, via: launcher }}\n"
         ));
         agents.push_str(&format!(
-            "  fake-{role}: {{ command: \"sh '{AGENTS}/{role}.sh'\" }}\n"
+            "  fake-{role}: {{ command: \"{agent_env} sh '{AGENTS}/{role}.sh'\" }}\n"
         ));
     }
     format!(
@@ -118,24 +137,38 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-fn text(out: &Output) -> String {
-    format!(
-        "exit {:?}\nstdout:\n{}\nstderr:\n{}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
+/// A command's output as the terminal would show it.
+fn text(result: &Result<Output, Failure>) -> String {
+    match result {
+        Ok(out) => format!(
+            "success {}\nstdout:\n{}\nstderr:\n{}",
+            out.success, out.stdout, out.stderr
+        ),
+        Err(Failure::Message(m)) => format!("error: {m}"),
+        Err(Failure::Rendered(t)) => t.clone(),
+        Err(Failure::Silent) => "failed silently".into(),
+    }
 }
 
-fn success(out: &Output) -> String {
-    assert_eq!(out.status.code(), Some(0), "{}", text(out));
-    String::from_utf8(out.stdout.clone()).unwrap()
+/// The stdout of a command that must succeed.
+fn success(result: Result<Output, Failure>) -> String {
+    match result {
+        Ok(out) if out.success => out.stdout,
+        other => panic!("the command failed:\n{}", text(&other)),
+    }
 }
 
-/// A scratch repository, home directory and file-backed fake forge.
+/// A scratch repository, home directory and file-backed fake forge, and
+/// the orchestrator's config and run environment.
 struct Setup {
     dir: TempDir,
     issue: u64,
+    /// The orchestrator's config: the shared file in the main checkout and
+    /// the personal one.
+    config: Config,
+    /// The personal config's text, for the merge policy's personal layer.
+    personal: String,
+    env: RunEnv,
 }
 
 impl Setup {
@@ -146,6 +179,7 @@ impl Setup {
         let dir = tempfile::tempdir().unwrap();
         let shared = shared_yaml(main_merger);
         let repo = dir.path().join("app");
+        let home = dir.path().join("home");
         fs::create_dir_all(repo.join(".devlore")).unwrap();
         git(&repo, &["init", "--quiet", "-b", "main"]);
         git(&repo, &["config", "user.email", "dev@example.com"]);
@@ -155,9 +189,52 @@ impl Setup {
         fs::write(repo.join(CONFIG), &shared).unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "--quiet", "-m", "init"]);
-        let user = dir.path().join("home/.config/devlore");
+
+        // What every fake agent sees: nothing from the test's environment.
+        let bin = Path::new(DEVLORE).parent().unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path)),
+        )
+        .unwrap();
+        let agent_env = format!(
+            "env -i 'HOME={}' 'PATH={}' 'DEVLORE_TEST_FAKE_FORGE={}' \
+             'FAKE_AGENT_JOURNAL={}' NO_COLOR=1",
+            home.display(),
+            path.to_string_lossy(),
+            dir.path().join("forge.json").display(),
+            dir.path().join("journal.tsv").display(),
+        );
+        let personal = personal_yaml(&agent_env);
+        let user = home.join(".config/devlore");
         fs::create_dir_all(&user).unwrap();
-        fs::write(user.join("config.yaml"), personal_yaml()).unwrap();
+        fs::write(user.join("config.yaml"), &personal).unwrap();
+
+        let inputs = Inputs {
+            project: Some(FileInput {
+                path: CONFIG.into(),
+                id: CONFIG.into(),
+                text: shared.clone(),
+            }),
+            user: Some(FileInput {
+                path: "~/.config/devlore/config.yaml".into(),
+                id: "user".into(),
+                text: personal.clone(),
+            }),
+            ..Inputs::default()
+        };
+        let config = match config_cmd::resolve_inputs(&inputs, &repo, Source::Bundled) {
+            Ok(r) => r.config,
+            Err(e) => panic!("config: {}", text(&Err(e))),
+        };
+        let env = RunEnv {
+            cwd: repo.clone(),
+            home: Some(home),
+            supervisor: PathBuf::from(DEVLORE),
+            content: Source::Bundled,
+            default_cache: None,
+            stop_grace: Duration::from_secs(5),
+        };
 
         let hub = FakeHub::new();
         hub.put_file("main", "README.md", "app\n").unwrap();
@@ -165,7 +242,45 @@ impl Setup {
         hub.set_permission("david", Permission::Write);
         let issue = approved_issue(&hub.login("agent"), &hub.login("david"));
         hub.with_state_file(dir.path().join("forge.json")).unwrap();
-        Setup { dir, issue }
+        Setup {
+            dir,
+            issue,
+            config,
+            personal,
+            env,
+        }
+    }
+
+    /// The target branch's config, as `devlore`'s merge policy resolves
+    /// it: the branch's shared file and the personal layer.
+    fn policy(
+        &self,
+        forge: &dyn Forge,
+        branch: &str,
+        text: Option<&str>,
+    ) -> Result<Config, Failure> {
+        let inputs = Inputs {
+            user: Some(FileInput {
+                path: "~/.config/devlore/config.yaml".into(),
+                id: "user".into(),
+                text: self.personal.clone(),
+            }),
+            ..Inputs::default()
+        };
+        Ok(config_cmd::resolve_for_branch_with(
+            inputs,
+            &self.repo(),
+            Source::Bundled,
+            forge,
+            branch,
+            text,
+        )?
+        .config)
+    }
+
+    /// The agent identity's handle, as `devlore` gets it on the fake forge.
+    fn agent(&self) -> FakeForge {
+        self.hub().login("agent")
     }
 
     fn repo(&self) -> PathBuf {
@@ -192,50 +307,47 @@ impl Setup {
         self.hub().login("david")
     }
 
-    /// `devlore <args>` in the main checkout, on the fake forge, with the
-    /// built binary first on `PATH` (the fake agents run `devlore`) and
-    /// nothing from the developer's own environment.
-    fn devlore(&self, args: &[&str]) -> Output {
-        let bin = Path::new(DEVLORE).parent().unwrap();
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let path = std::env::join_paths(
-            std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path)),
-        )
-        .unwrap();
-        let mut cmd = Command::new(DEVLORE);
-        for (key, _) in std::env::vars_os() {
-            let name = key.to_string_lossy();
-            if name.starts_with("DEVLORE_")
-                || name.starts_with("GIT_")
-                || name.starts_with("XDG_")
-                || name.to_lowercase().ends_with("_proxy")
-            {
-                cmd.env_remove(&key);
-            }
-        }
-        cmd.args(args)
-            .current_dir(self.repo())
-            .env("HOME", self.home())
-            .env("PATH", path)
-            .env("NO_COLOR", "1")
-            .env(
-                "DEVLORE_TEST_FAKE_FORGE",
-                self.dir.path().join("forge.json"),
-            )
-            .env("FAKE_AGENT_JOURNAL", self.journal())
-            .output()
-            .expect("devlore runs")
+    /// `devlore next <issue> --json`.
+    fn next(&self) -> Value {
+        let policy = |f: &dyn Forge, b: &str, t: Option<&str>| self.policy(f, b, t);
+        let out = build_cmd::next_cmd(&self.agent(), &self.config, &policy, self.issue, true);
+        serde_json::from_str(&success(out)).unwrap()
     }
 
-    fn next(&self) -> Value {
-        let out = self.devlore(&["next", &self.issue.to_string(), "--json"]);
-        serde_json::from_str(&success(&out)).unwrap()
+    /// `devlore run start <issue>`.
+    fn run_start(&self) -> Result<Output, Failure> {
+        let policy = |f: &dyn Forge, b: &str, t: Option<&str>| self.policy(f, b, t);
+        run_cmd::start(
+            &self.agent(),
+            &self.config,
+            &policy,
+            &self.env,
+            self.issue,
+            None,
+            None,
+        )
+    }
+
+    /// `devlore run log <issue>`.
+    fn run_log(&self) -> Result<Output, Failure> {
+        run_cmd::log(&self.config, &self.env, self.issue)
+    }
+
+    /// `devlore pr merge <pr> --head <head>`.
+    fn pr_merge(&self, pr: u64, head: &str) -> Result<Output, Failure> {
+        let policy = |f: &dyn Forge, b: &str, t: Option<&str>| self.policy(f, b, t);
+        build_cmd::pr_merge(&self.agent(), &self.config, &policy, pr, Some(head))
+    }
+
+    /// `devlore pr approve <pr> --head <head> --by <by>`.
+    fn pr_approve(&self, pr: u64, head: &str, by: &str) -> Result<Output, Failure> {
+        let policy = |f: &dyn Forge, b: &str, t: Option<&str>| self.policy(f, b, t);
+        build_cmd::pr_approve(&self.agent(), &self.config, &policy, pr, head, by)
     }
 
     /// The STATE cell of `run status <issue>`.
     fn run_state(&self) -> String {
-        let out = self.devlore(&["run", "status", &self.issue.to_string()]);
-        let stdout = success(&out);
+        let stdout = success(run_cmd::status(&self.config, &self.env, Some(self.issue)));
         let row = stdout.lines().nth(1).unwrap_or_default();
         ["live", "stopped", "no run"]
             .into_iter()
@@ -292,7 +404,7 @@ impl Drop for Setup {
     /// Stops a run a failing test left live.
     fn drop(&mut self) {
         if self.worktree().exists() {
-            let _ = self.devlore(&["run", "stop", &self.issue.to_string()]);
+            let _ = run_cmd::stop(&self.config, &self.env, self.issue);
         }
     }
 }
@@ -372,7 +484,6 @@ const WAIT_SLEEP: Duration = Duration::from_millis(50);
 /// The `devlore-build` skill's loop for the setup's issue, read
 /// mechanically, until `ask-human`, `blocked` or `done`.
 fn build_loop(s: &Setup) -> LoopResult {
-    let issue = s.issue.to_string();
     let mut result = LoopResult {
         runs: Vec::new(),
         merges: 0,
@@ -396,7 +507,7 @@ fn build_loop(s: &Setup) -> LoopResult {
                 // without submitting. Read the log; start it once more.
                 let retried = match &last_run {
                     Some((prev, retried)) if *prev == action => {
-                        let log = s.devlore(&["run", "log", &issue]);
+                        let log = s.run_log();
                         assert!(
                             !*retried,
                             "the run failed twice: {action}\nlog:\n{}",
@@ -406,8 +517,7 @@ fn build_loop(s: &Setup) -> LoopResult {
                     }
                     _ => false,
                 };
-                let out = s.devlore(&["run", "start", &issue]);
-                let stdout = success(&out);
+                let stdout = success(s.run_start());
                 last_run = Some((action.clone(), retried));
                 // Poll until the run is no longer live.
                 let deadline = Instant::now() + RUN_DEADLINE;
@@ -422,11 +532,10 @@ fn build_loop(s: &Setup) -> LoopResult {
             }
             "merge" => {
                 last_run = None;
-                let pr = action["pr"].as_u64().unwrap().to_string();
+                let pr = action["pr"].as_u64().unwrap();
                 let head = action["head"].as_str().unwrap();
                 // A refusal is fine: ask `next` again.
-                let out = s.devlore(&["pr", "merge", &pr, "--head", head]);
-                if out.status.success() {
+                if s.pr_merge(pr, head).is_ok_and(|out| out.success) {
                     result.merges += 1;
                 }
             }
@@ -595,15 +704,7 @@ fn the_build_loop_stops_for_the_humans_merge_approval_then_a_new_loop_merges() {
     // The human approves, at the head the question names.
     let question = first.stop["question"].as_str().unwrap();
     assert!(question.contains(&head[..7]), "{question}");
-    success(&s.devlore(&[
-        "pr",
-        "approve",
-        &pr.to_string(),
-        "--head",
-        &head,
-        "--by",
-        "david",
-    ]));
+    success(s.pr_approve(pr, &head, "david"));
 
     let second = build_loop(&s);
     assert_eq!(second.stop["action"], "done", "{second:#?}");

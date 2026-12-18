@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod auth_cmd;
-#[cfg(feature = "test-fake-forge")]
+#[cfg(all(feature = "test-fake-forge", debug_assertions))]
 mod fake_forge_cmd;
 
 use std::io::{self, Read, Write};
@@ -113,8 +113,9 @@ enum Command {
         #[command(subcommand)]
         command: RunCommand,
     },
-    /// Test-only (feature `test-fake-forge`): act on the fake forge
-    #[cfg(feature = "test-fake-forge")]
+    /// Test-only (debug builds with feature `test-fake-forge`): act on the
+    /// fake forge
+    #[cfg(all(feature = "test-fake-forge", debug_assertions))]
     #[command(hide = true)]
     FakeForge {
         #[command(subcommand)]
@@ -124,7 +125,7 @@ enum Command {
 
 /// Test-only: what fake agents do on the fake forge that real ones do with
 /// git.
-#[cfg(feature = "test-fake-forge")]
+#[cfg(all(feature = "test-fake-forge", debug_assertions))]
 #[derive(Debug, Subcommand)]
 enum FakeForgeCommand {
     /// `git push` of the checked-out branch, to the fake forge
@@ -520,7 +521,7 @@ fn main() -> ExitCode {
             .and_then(print),
         Command::Spec { command } => spec(command).and_then(print),
         Command::Run { command } => run(command).and_then(print),
-        #[cfg(feature = "test-fake-forge")]
+        #[cfg(all(feature = "test-fake-forge", debug_assertions))]
         Command::FakeForge {
             command: FakeForgeCommand::Push { base },
         } => current_dir()
@@ -873,7 +874,7 @@ fn build(command: Command) -> Result<Output, Failure> {
         | Command::Role { .. }
         | Command::Spec { .. }
         | Command::Run { .. } => unreachable!("dispatched in main"),
-        #[cfg(feature = "test-fake-forge")]
+        #[cfg(all(feature = "test-fake-forge", debug_assertions))]
         Command::FakeForge { .. } => unreachable!("dispatched in main"),
     }
 }

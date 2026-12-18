@@ -16,8 +16,9 @@ path = "src/main.rs"
 [features]
 # Test-only: with `DEVLORE_TEST_FAKE_FORGE=<state file>` set, every command
 # acts on the file-backed fake forge instead of a real backend (no token
-# lookup). Release and dist builds never enable it; this crate's own tests
-# do, through the dev-dependency on itself below.
+# lookup). This crate's own tests enable it, through the dev-dependency on
+# itself below. The code is also gated on `debug_assertions`, so no release
+# binary ever contains it, whatever turned the feature on.
 test-fake-forge = ["devlore-forge/fake-state"]
 
 [dependencies]
@@ -32,8 +33,12 @@ rpassword.workspace = true
 shell-words = "1"
 
 [dev-dependencies]
-# Builds the binary the tests run with `test-fake-forge` (dev-dependency
-# features apply only to test builds, never to `cargo build`/`install`).
+# Builds the binary the tests run with `test-fake-forge`. Dev-dependency
+# features apply to every build that includes dev dependencies: `cargo
+# test`, and `cargo build --all-targets` (`--release` too), whose
+# `target/*/devlore` then has the feature. Only `debug_assertions` (see the
+# feature above) keeps the hook out of release binaries; plain `cargo
+# build` and `cargo install` never enable the feature.
 devlore = { path = ".", features = ["test-fake-forge"] }
 devlore-forge = { workspace = true, features = ["fake", "fake-state"] }
 assert_cmd.workspace = true

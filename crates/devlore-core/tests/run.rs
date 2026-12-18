@@ -2,7 +2,9 @@
 //! and task branch go, and what a launched agent must not inherit.
 
 use devlore_core::config::Config;
-use devlore_core::run::{agent_env_removals, repo_name, task_branch, task_prefix, worktree_path};
+use devlore_core::run::{
+    agent_env_removals, repo_name, task_branch, task_prefix, token_var, worktree_path,
+};
 use serde_json::json;
 
 fn config(value: serde_json::Value) -> Config {
@@ -43,7 +45,7 @@ fn agents_never_inherit_the_humans_token_variables() {
         "human": {"user": "david", "env": "MY_GH_TOKEN"},
         "auth": {"agent": {"env": "GITHUB_TOKEN"}},
     }));
-    let removed = agent_env_removals(&c);
+    let removed = agent_env_removals(&c, "developer", &[]);
     for var in [
         "DEVLORE_TOKEN_HUMAN",
         "MY_GH_TOKEN",
@@ -58,4 +60,51 @@ fn agents_never_inherit_the_humans_token_variables() {
         "{removed:?}"
     );
     assert!(!removed.iter().any(|v| v == "DEVLORE_TOKEN_AGENT"));
+}
+
+#[test]
+fn an_agent_gets_only_the_token_variables_of_the_identities_its_role_uses() {
+    let c = config(json!({
+        "identities": {"agent": {"user": "a"}, "reviewer": {"user": "r"}, "qa-bot": {"user": "q"}},
+        "auth": {
+            "github/reviewer": {"env": "REVIEWER_PAT"},
+            "agent": {"env": "AGENT_PAT"},
+            "qa-bot": {"env": "GITHUB_TOKEN"},
+        },
+    }));
+    let present = vec![
+        "DEVLORE_TOKEN_AGENT".to_string(),
+        "DEVLORE_TOKEN_REVIEWER".to_string(),
+        "DEVLORE_TOKEN_SOMEONE_ELSE".to_string(),
+        "PATH".to_string(),
+    ];
+    // The developer's commands act as `agent` only.
+    let dev = agent_env_removals(&c, "developer", &present);
+    for var in [
+        "DEVLORE_TOKEN_REVIEWER",
+        "REVIEWER_PAT",
+        "DEVLORE_TOKEN_QA_BOT",
+        "GITHUB_TOKEN",
+        "DEVLORE_TOKEN_SOMEONE_ELSE",
+        "DEVLORE_TOKEN_HUMAN",
+    ] {
+        assert!(dev.contains(&var.to_string()), "{var}: {dev:?}");
+    }
+    for var in ["DEVLORE_TOKEN_AGENT", "AGENT_PAT", "PATH"] {
+        assert!(!dev.contains(&var.to_string()), "{var}: {dev:?}");
+    }
+    // The reviewer's and the tie-breaker's submit as `reviewer` too.
+    for role in ["reviewer", "tie-breaker"] {
+        let rev = agent_env_removals(&c, role, &present);
+        for var in [
+            "DEVLORE_TOKEN_AGENT",
+            "AGENT_PAT",
+            "DEVLORE_TOKEN_REVIEWER",
+            "REVIEWER_PAT",
+        ] {
+            assert!(!rev.contains(&var.to_string()), "{role} {var}: {rev:?}");
+        }
+        assert!(rev.contains(&"DEVLORE_TOKEN_QA_BOT".to_string()), "{rev:?}");
+    }
+    assert_eq!(token_var("qa-bot"), "DEVLORE_TOKEN_QA_BOT");
 }

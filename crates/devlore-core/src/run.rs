@@ -108,6 +108,16 @@ pub struct RunRecord {
     /// The supervisor's process id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor: Option<u32>,
+    /// The boot the run started in (Linux: `/proc/sys/kernel/random/boot_id`;
+    /// macOS: `kern.boottime`). A record from another boot names processes
+    /// that are long gone, whatever now has their ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    /// When the process group's leader (the watchdog) started, as
+    /// `devlore_launch::process::process_info` reads it: tells the run's
+    /// leader from a later process that got the same pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_start: Option<String>,
     /// RFC 3339, UTC: `2026-12-20T10:15:00Z`.
     pub started: String,
     /// The log's absolute path.
@@ -202,20 +212,102 @@ pub const FORGE_TOKEN_VARS: &[&str] = &[
     "GITEA_TOKEN",
 ];
 
-/// The environment variables a launched agent must not inherit, because
-/// they can hold the human's token (ADR 0006: agents never act as the
-/// human): `DEVLORE_TOKEN_HUMAN`, the variable `human.env` names, and the
-/// usual forge token variables ([`FORGE_TOKEN_VARS`]) unless an identity's
-/// `auth.<id>.env` names it. `human.env` is removed even if an identity
-/// names it too.
-pub fn agent_env_removals(config: &Config) -> Vec<String> {
-    let identity_vars: Vec<&str> = config
-        .auth
+/// The variable devlore reads an identity's token from first:
+/// `DEVLORE_TOKEN_<NAME>`, the name uppercased with anything but ASCII
+/// letters and digits as `_` (`reviewer` → `DEVLORE_TOKEN_REVIEWER`).
+/// `devlore_forge::auth::env_var` is this.
+pub fn token_var(name: &str) -> String {
+    let suffix: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("DEVLORE_TOKEN_{suffix}")
+}
+
+/// The prefix of every identity's (and the human's) token variable.
+pub const TOKEN_VAR_PREFIX: &str = "DEVLORE_TOKEN_";
+
+/// The identities a launched role's `devlore` commands act as, as the
+/// `devlore` binary picks them: every build command acts as `agent`, and
+/// `review submit`, `fixcheck submit` and `ruling submit` (the reviewer's
+/// and the tie-breaker's) also as `reviewer`.
+pub fn role_identities(role: &str) -> &'static [&'static str] {
+    match role {
+        "reviewer" | "tie-breaker" => &["agent", "reviewer"],
+        _ => &["agent"],
+    }
+}
+
+/// The environment variables a launched agent playing `role` must not
+/// inherit:
+///
+/// - those that can hold the human's token (ADR 0006: agents never act as
+///   the human): `DEVLORE_TOKEN_HUMAN`, the variable `human.env` names,
+///   and the usual forge token variables ([`FORGE_TOKEN_VARS`]) unless an
+///   identity the role uses names it in `auth.<id>.env`; `human.env` is
+///   removed even if an identity names it too;
+/// - the token variables of the identities the role doesn't use
+///   ([`role_identities`]): `DEVLORE_TOKEN_<ID>` and `auth.<id>.env`, for
+///   every configured identity and every `DEVLORE_TOKEN_*` among
+///   `present` (the names of the variables set now), unless an identity
+///   the role uses reads the same variable.
+///
+/// Removing them is hardening, not a boundary: the agent runs as the same
+/// OS user as devlore.
+pub fn agent_env_removals(config: &Config, role: &str, present: &[String]) -> Vec<String> {
+    let used = role_identities(role);
+    // `auth` keys are `<id>` or `<forge kind>/<id>`.
+    let auth_env = |id: &str| -> Vec<String> {
+        config
+            .auth
+            .iter()
+            .flatten()
+            .filter(|(key, _)| key.rsplit('/').next() == Some(id))
+            .filter_map(|(_, source)| source.env.clone())
+            .filter(|v| !v.is_empty())
+            .collect()
+    };
+    let mut keep: Vec<String> = Vec::new();
+    for id in used {
+        keep.push(token_var(id));
+        keep.extend(auth_env(id));
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    let mut others: Vec<String> = config
+        .identities
         .iter()
         .flatten()
-        .filter_map(|(_, source)| source.env.as_deref())
+        .map(|(id, _)| id.clone())
         .collect();
-    let mut out = vec![HUMAN_TOKEN_VAR.to_string()];
+    others.extend(
+        config
+            .auth
+            .iter()
+            .flatten()
+            .filter_map(|(key, _)| key.rsplit('/').next().map(String::from)),
+    );
+    for id in others.iter().filter(|id| !used.contains(&id.as_str())) {
+        candidates.push(token_var(id));
+        candidates.extend(auth_env(id));
+    }
+    candidates.extend(
+        present
+            .iter()
+            .filter(|v| v.starts_with(TOKEN_VAR_PREFIX))
+            .cloned(),
+    );
+    candidates.extend(FORGE_TOKEN_VARS.iter().map(|v| v.to_string()));
+    let mut out: Vec<String> = candidates
+        .into_iter()
+        .filter(|v| !keep.contains(v))
+        .collect();
+    out.push(HUMAN_TOKEN_VAR.to_string());
     if let Some(var) = config
         .human
         .as_ref()
@@ -223,11 +315,6 @@ pub fn agent_env_removals(config: &Config) -> Vec<String> {
         .filter(|v| !v.is_empty())
     {
         out.push(var.to_string());
-    }
-    for var in FORGE_TOKEN_VARS {
-        if !identity_vars.contains(var) {
-            out.push((*var).to_string());
-        }
     }
     out.sort();
     out.dedup();
@@ -290,6 +377,8 @@ mod tests {
             pid: Some(48211),
             pgid: Some(48210),
             supervisor: Some(48209),
+            boot_id: Some("b".into()),
+            leader_start: Some("123".into()),
             started: "2026-12-20T10:15:00Z".into(),
             log: "/l.log".into(),
             end: None,

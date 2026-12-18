@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use nix::errno::Errno;
 use nix::sys::signal::{kill, killpg};
-use nix::unistd::{Pid, getsid};
+use nix::unistd::{Pid, getppid, getsid};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
@@ -74,6 +74,58 @@ pub fn session_id() -> Option<u32> {
     getsid(None)
         .ok()
         .and_then(|sid| u32::try_from(sid.as_raw()).ok())
+}
+
+/// This process's ancestors, parent first, up to (not including) pid 1:
+/// its parent from `getppid`, then each one's parent from
+/// [`process_info`] (`/proc/<pid>/stat` on Linux, `ps` on macOS). Stops
+/// early where the OS won't say.
+pub fn ancestors() -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(mut pid) = u32::try_from(getppid().as_raw()) else {
+        return out;
+    };
+    // A bound, in case of a cycle (a pid reused mid-walk).
+    while pid > 1 && out.len() < 256 && !out.contains(&pid) {
+        out.push(pid);
+        match process_info(pid) {
+            Some(info) => pid = info.ppid,
+            None => break,
+        }
+    }
+    out
+}
+
+/// Process `pid`'s command line, its arguments split; `None` when there is
+/// no such process (or the OS won't say). On Linux from
+/// `/proc/<pid>/cmdline`; elsewhere (macOS) from `ps -o args= -p <pid>`,
+/// split on whitespace (an argument with spaces comes back as several).
+pub fn command_line(pid: u32) -> Option<Vec<String>> {
+    if cfg!(target_os = "linux") {
+        let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        return Some(
+            bytes
+                .split(|b| *b == 0)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect(),
+        );
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .map(String::from)
+            .collect(),
+    )
 }
 
 /// What devlore checks about a process before it signals the group the
@@ -207,6 +259,27 @@ mod tests {
     #[test]
     fn this_process_has_a_session() {
         assert!(session_id().is_some_and(|sid| sid > 0));
+    }
+
+    #[test]
+    fn a_child_sees_this_process_among_its_ancestors_and_its_command_line() {
+        // This process's own ancestors start with its parent.
+        let mine = ancestors();
+        assert_eq!(
+            mine.first().copied(),
+            u32::try_from(getppid().as_raw()).ok().filter(|p| *p > 1)
+        );
+        assert!(!mine.contains(&std::process::id()));
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let args = command_line(child.id()).unwrap();
+        assert_eq!(args.last().map(String::as_str), Some("5"), "{args:?}");
+        assert_eq!(process_info(child.id()).unwrap().ppid, std::process::id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(command_line(child.id()).is_none_or(|a| a.is_empty()));
     }
 
     #[test]

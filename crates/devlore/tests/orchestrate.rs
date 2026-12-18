@@ -815,12 +815,17 @@ fn a_launched_agent_cant_record_the_humans_merge_approval() {
             .unwrap_or_else(|| panic!("no `{what}` in the journal: {journal:?}\n{log}"))[1]
             .clone()
     };
-    // Refused through the variable, and through the session (variable
-    // cleared): exit 1 each time, with the refusal.
+    // Refused through the variable, through the session (variable
+    // cleared), with no `paths.worktrees` in the config the agent sees
+    // (the CI runner's `XDG_CONFIG_HOME` once hid it), and from a session
+    // of its own (through its ancestors): exit 1 each time, with the
+    // refusal.
     assert_eq!(status("approve"), "1", "{log}");
     assert_eq!(status("approve-without-var"), "1", "{log}");
     assert_eq!(status("stage-set-without-var"), "1", "{log}");
-    assert_eq!(log.matches(refusal).count(), 3, "{log}");
+    assert_eq!(status("approve-without-config"), "1", "{log}");
+    assert_eq!(status("approve-in-own-session"), "1", "{log}");
+    assert_eq!(log.matches(refusal).count(), 5, "{log}");
 
     // Nothing was posted, and the PR still waits for the human.
     assert_eq!(s.forge().comments(pr).unwrap().len(), comments);

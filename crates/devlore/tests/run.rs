@@ -1327,3 +1327,116 @@ fn a_locked_record_that_cant_be_read_is_never_advised_removed() {
     drop(holder);
     assert_eq!(w.state(n), "stopped");
 }
+
+#[test]
+fn a_supervisor_never_takes_over_a_record_whose_group_still_runs() {
+    // Two `run start`s racing past their liveness checks: the second
+    // supervisor, under the lock, finds a record with no end whose group
+    // (verified: this boot, the leader's start time) still runs, says
+    // `busy`, leaves the record alone and starts no agent.
+    let w = World::new("cat > /dev/null", "");
+    let n = ended_run(&w);
+    let _c = w.cleanup(n);
+    let unrelated = Unrelated::spawn();
+    let leader = devlore_launch::process::process_info(unrelated.pid()).unwrap();
+    let mut gone = Command::new("true").spawn().unwrap();
+    let dead = gone.id();
+    gone.wait().unwrap();
+    rewrite_record(&w, n, |r| {
+        r.end = None;
+        r.pgid = Some(unrelated.pid());
+        r.supervisor = Some(dead);
+        r.boot_id = devlore_launch::process::boot_id();
+        r.leader_start = Some(leader.start.clone());
+    });
+    let before = fs::read_to_string(w.record_path(n)).unwrap();
+    let wt = w.worktree(n);
+    let request = devlore_launch::supervise::SuperviseRequest {
+        worktree: wt.clone(),
+        run_dir: w.record_path(n).parent().unwrap().to_path_buf(),
+        record: RunRecord {
+            end: None,
+            pid: None,
+            pgid: None,
+            supervisor: None,
+            boot_id: None,
+            leader_start: None,
+            ..w.record(n)
+        },
+        command: vec!["sh".into(), "-c".into(), "touch agent-ran".into()],
+        prompt: String::new(),
+        env_remove: Vec::new(),
+    };
+    let mut child = Command::new(SUPERVISOR)
+        .args(["run", "supervise"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(serde_json::to_string(&request).unwrap().as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "busy\n");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(w.record_path(n)).unwrap(), before);
+    assert!(!wt.join("agent-ran").exists());
+    assert_eq!(w.state(n), "live");
+    // Once that group is gone, the worktree is free again.
+    drop(unrelated);
+    assert_eq!(w.state(n), "stopped", "{}", w.status(n));
+}
+
+/// Kills process group `pgid` when dropped.
+struct KillGroup(u32);
+
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-s", "KILL", "--", &format!("-{}", self.0)])
+            .status();
+    }
+}
+
+#[test]
+fn stop_records_no_end_while_an_agent_that_ignores_sigterm_outlives_its_supervisor() {
+    // An agent that ignores SIGTERM. `run stop` signals it; meanwhile its
+    // supervisor and watchdog are killed, so the lock frees with the agent
+    // still running. `stop` must not record `stopped by user` then: the
+    // record keeps no end and the run counts as live.
+    let w = World::new("trap '' TERM\ncat > /dev/null\nsleep 60", "");
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    let record = w.record(n);
+    let (supervisor, pgid, agent) = (
+        record.supervisor.unwrap(),
+        record.pgid.unwrap(),
+        record.pid.unwrap(),
+    );
+    let _group = KillGroup(pgid);
+    let marker = w.record_path(n).with_file_name("stop-requested");
+    let stopping = {
+        let (config, env) = (w.config.clone(), w.env.clone());
+        std::thread::spawn(move || run(run_cmd::stop(&config, &env, n)))
+    };
+    wait_until(10, "the stop marker", || marker.exists());
+    std::thread::sleep(Duration::from_millis(200));
+    for pid in [pgid, supervisor] {
+        let status = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let out = stopping.join().unwrap();
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(out.stderr.contains("still running"), "{}", out.stderr);
+    assert!(process_alive(agent));
+    assert_eq!(w.record(n).end, None);
+    assert_eq!(w.state(n), "live", "{}", w.status(n));
+}

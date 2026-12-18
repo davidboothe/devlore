@@ -23,11 +23,12 @@ use devlore_core::config::Config;
 use devlore_core::config::model::{Launcher as LauncherKind, Via};
 use devlore_core::run::{
     self as core_run, LAUNCHED_RUN_REFUSAL, LAUNCHED_RUN_VAR, RunRecord, agent_env_removals,
-    ago_long, ago_short, in_launched_session, log_file_name, task_branch, task_prefix,
+    ago_long, ago_short, is_supervisor_command, launched_by, log_file_name, task_branch,
+    task_prefix,
 };
 use devlore_forge::Forge;
 use devlore_launch::local::{self, find_program, main_checkout};
-use devlore_launch::process::{now, seconds_since, session_id};
+use devlore_launch::process::{ancestors, command_line, now, seconds_since, session_id};
 use devlore_launch::{
     LaunchError, Launcher, Liveness, LocalLauncher, RunRequest, StopResult, WorktreeOrigin,
     WorktreeRequest,
@@ -764,47 +765,93 @@ pub fn log(config: &Config, env: &RunEnv, issue: u64) -> Result<Output, Failure>
 
 /// Refuses, posting nothing, when this process runs inside a launched
 /// agent run: the commands that record a human's decision (`spec approve`,
-/// `pr approve`, `escalation resolve`) and `stage set` call it first, so an
-/// agent that a prompt injection or confusion talks into "approving" is
-/// stopped.
+/// `pr approve`, `escalation resolve`) and `stage set` call it first, before
+/// they read anything from the forge, so an agent that a prompt injection
+/// or confusion talks into "approving" is stopped.
 ///
-/// It is a launched run when [`LAUNCHED_RUN_VAR`] is set (each supervisor
-/// sets it for its agent), or when this process's session id is the
-/// supervisor pid of a live run under `<paths.worktrees>/<repo>/` (each
-/// supervisor leads its own session, so that catches an agent that
-/// cleared the variable). Without `paths.worktrees` only the variable is
-/// checked.
+/// It is a launched run when any of these holds:
+///
+/// - [`LAUNCHED_RUN_VAR`] is set (each supervisor sets it for its agent);
+/// - this process's session leader, or one of its ancestors, is a
+///   `devlore run supervise` process ([`is_supervisor_command`]): each
+///   supervisor leads its own session, so that catches an agent that
+///   cleared the variable, whatever config it sees;
+/// - this process's session id, or one of its ancestors, is the supervisor
+///   pid of a live run under `<paths.worktrees>/<repo>/` ([`launched_by`]):
+///   that catches a run whose supervisor is gone but whose agent isn't.
+///
+/// It fails closed: when that scan can't tell (the worktrees directory
+/// can't be read, a run's liveness is unknown or its record names no
+/// supervisor), it refuses too. Without `paths.worktrees` there is nothing
+/// to scan, and the first two checks decide.
 ///
 /// Hardening against injected or confused agents, not a security boundary:
-/// a same-user process set on evading it can start a session of its own.
-/// The boundary is the human's native approval and branch protection.
+/// a same-user process set on evading it can start a session of its own
+/// and detach from the supervisor. The boundary is the human's native
+/// approval and branch protection.
 pub fn refuse_in_launched_run(config: &Config) -> Result<(), Failure> {
-    let launched = std::env::var_os(LAUNCHED_RUN_VAR).is_some()
-        || in_launched_session(session_id(), &live_supervisors(config));
-    if launched {
-        return Err(Failure::Rendered(LAUNCHED_RUN_REFUSAL.to_string()));
+    let refuse = || Err(Failure::Rendered(LAUNCHED_RUN_REFUSAL.to_string()));
+    if std::env::var_os(LAUNCHED_RUN_VAR).is_some() {
+        return refuse();
     }
-    Ok(())
+    let session = session_id();
+    let ancestors = ancestors();
+    let under_a_supervisor = session
+        .into_iter()
+        .chain(ancestors.iter().copied())
+        .filter(|pid| *pid != std::process::id())
+        .any(|pid| command_line(pid).is_some_and(|args| is_supervisor_command(&args)));
+    if under_a_supervisor {
+        return refuse();
+    }
+    match live_supervisors(config) {
+        Ok(live) if launched_by(session, &ancestors, &live) => refuse(),
+        Ok(_) => Ok(()),
+        Err(why) => Err(Failure::Rendered(format!(
+            "human decisions can't be recorded while devlore can't tell whether this is a \
+             launched agent run ({why}); nothing was written"
+        ))),
+    }
 }
 
 /// The supervisor pids of the live runs (or runs that count as live) under
-/// `<paths.worktrees>/<repo>/`; none when that can't be worked out.
-fn live_supervisors(config: &Config) -> Vec<u32> {
-    let Ok(env) = RunEnv::from_process() else {
-        return Vec::new();
-    };
+/// `<paths.worktrees>/<repo>/`; none when there's nothing to scan (no
+/// `paths.worktrees`, no repository name). `Err` when it can't tell: the
+/// directory can't be read, or a run counts as live without a record
+/// that names its supervisor.
+fn live_supervisors(config: &Config) -> Result<Vec<u32>, String> {
+    let env = RunEnv::from_process().map_err(|e| match e {
+        Failure::Message(m) | Failure::Rendered(m) => m,
+        Failure::Silent => "the run environment can't be read".into(),
+    })?;
     let Ok(places) = places(config, &env) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let launcher = env.launcher();
-    places
+    let issues = places
         .issues()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|n| launcher.liveness(&places.worktree(&env, n)))
-        .filter(Liveness::is_live)
-        .filter_map(|l| l.record().and_then(|r| r.supervisor))
-        .collect()
+        .map_err(|e| format!("{} can't be read: {e}", env.tilde(&places.worktrees)))?;
+    let mut live = Vec::new();
+    for n in issues {
+        let worktree = places.worktree(&env, n);
+        let liveness = launcher.liveness(&worktree);
+        if !liveness.is_live() {
+            continue;
+        }
+        match liveness.record().and_then(|r| r.supervisor) {
+            Some(pid) => live.push(pid),
+            None => {
+                let why = match &liveness {
+                    Liveness::Live {
+                        unknown: Some(why), ..
+                    } => why.clone(),
+                    _ => "its run record names no supervisor".into(),
+                };
+                return Err(format!("#{n}'s run in {}: {why}", env.tilde(&worktree)));
+            }
+        }
+    }
+    Ok(live)
 }
 
 /// The run record file of an issue's worktree, for tests and tools.

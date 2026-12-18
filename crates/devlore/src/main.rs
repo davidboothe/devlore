@@ -665,6 +665,9 @@ fn spec(command: SpecCommand) -> Result<Output, Failure> {
             children,
             hash,
         } => {
+            // Before any forge read: a launched agent run records no
+            // human decision.
+            run_cmd::refuse_in_launched_run(config)?;
             let hashes = match hash {
                 Some(arg) => spec_cmd::parse_approve_hashes(&arg, n, &children)?,
                 None => Default::default(),
@@ -749,6 +752,7 @@ fn build(command: Command) -> Result<Output, Failure> {
                 )
             }
             PrCommand::Approve { pr, head, by } => {
+                run_cmd::refuse_in_launched_run(config)?;
                 build_cmd::pr_approve(agent(config)?.as_ref(), config, policy, pr, &head, &by)
             }
             PrCommand::Merge { pr, head } => {
@@ -849,6 +853,7 @@ fn build(command: Command) -> Result<Output, Failure> {
         Command::Escalation {
             command: EscalationCommand::Resolve { issue, by, notes },
         } => {
+            run_cmd::refuse_in_launched_run(config)?;
             let notes = InputFile::read(&notes)?;
             build_cmd::escalation_resolve(
                 agent(config)?.as_ref(),
@@ -867,7 +872,10 @@ fn build(command: Command) -> Result<Output, Failure> {
         }
         Command::Stage {
             command: StageCommand::Set { issue, stage },
-        } => build_cmd::stage_set(agent(config)?.as_ref(), config, policy, issue, &stage),
+        } => {
+            run_cmd::refuse_in_launched_run(config)?;
+            build_cmd::stage_set(agent(config)?.as_ref(), config, policy, issue, &stage)
+        }
         Command::Auth(_)
         | Command::Config(_)
         | Command::Skill { .. }

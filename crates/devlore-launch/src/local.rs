@@ -50,7 +50,7 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 
 use crate::process::{boot_id, group_alive, now, process_alive, process_info};
-use crate::supervise::{READY, SuperviseRequest};
+use crate::supervise::{READY, SuperviseRequest, WATCHDOG_GRACE};
 use crate::{
     LaunchError, Launcher, Liveness, RunRequest, StopResult, Worktree, WorktreeOrigin,
     WorktreeRequest,
@@ -238,7 +238,7 @@ fn try_lock(path: &Path) -> Lock {
     }
 }
 
-fn read_record(mut file: &File) -> Result<RunRecord, String> {
+pub(crate) fn read_record(mut file: &File) -> Result<RunRecord, String> {
     let mut text = String::new();
     file.rewind().map_err(|e| e.to_string())?;
     file.read_to_string(&mut text).map_err(|e| e.to_string())?;
@@ -340,7 +340,7 @@ pub fn record_lock_held(worktree: &Path) -> Option<bool> {
 /// run's group had members, its id couldn't go to a new process). Without
 /// a boot id or a start time to compare (an older record), any running
 /// member counts.
-fn group_is_the_runs(record: &RunRecord, pgid: u32) -> bool {
+pub(crate) fn group_is_the_runs(record: &RunRecord, pgid: u32) -> bool {
     if let (Some(then), Some(now)) = (&record.boot_id, boot_id())
         && *then != now
     {
@@ -787,11 +787,31 @@ impl Launcher for LocalLauncher {
         }
 
         // The supervisor records how the run ended; if it couldn't (it was
-        // killed itself), say it here.
+        // killed itself), say it here, but only once the run's group is
+        // gone: an agent that ignores SIGTERM may outlive its supervisor
+        // for the watchdog's grace (or for good, if the watchdog died too).
+        // While it runs, the record keeps no end, so the run counts as live.
+        let group_gone = || !group_is_the_runs(&record, pgid);
+        if signalled {
+            let deadline = Instant::now() + WATCHDOG_GRACE + Duration::from_secs(1);
+            while !group_gone() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
         let result = match try_lock(&path) {
             Lock::Acquired(file) => {
-                let mut current = read_record(&file).unwrap_or(record);
+                let mut current = read_record(&file).unwrap_or_else(|_| record.clone());
                 if current.end.is_none() && signalled {
+                    if !group_gone() {
+                        drop(file);
+                        let _ = fs::remove_file(&marker);
+                        return Err(other(format!(
+                            "the run's supervisor (pid {}) is gone, but its process group \
+                             {pgid} is still running after SIGTERM and SIGKILL: the run \
+                             still counts as live; check `devlore run status`",
+                            record.supervisor.unwrap_or_default()
+                        )));
+                    }
                     current.end = Some(RunEnd {
                         at: now().rfc3339,
                         outcome: Outcome::StoppedByUser,

@@ -50,6 +50,8 @@ devlore role show <role>
 
 with `<role>` the action's `"role"`, and the action JSON from `next`. The sub-agent submits its result through the `devlore` command its role names; its reply to you carries nothing. When it finishes, ask `next` again.
 
+If `next` asks for the same sub-agent action again right after the sub-agent finished, it ended without submitting a result. Run it once more in a fresh sub-agent; if `next` asks for it yet again, stop and report what the sub-agent said.
+
 If the action has no `"via"`, config doesn't say how to start the role: stop and report it.
 
 ### `merge`
@@ -58,7 +60,7 @@ If the action has no `"via"`, config doesn't say how to start the role: stop and
 devlore pr merge <pr> --head <head>
 ```
 
-with `<pr>` and `<head>` from the action. devlore checks every gate again and merges at that head only. If it refuses, ask `next` again.
+with `<pr>` and `<head>` from the action. devlore checks every gate again and merges at that head only. If it refuses, ask `next` again. If `next` then asks to merge the same PR at the same head again, the refusal still stands: don't retry, stop and report the refusal.
 
 ### `wait`
 

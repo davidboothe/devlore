@@ -9,11 +9,16 @@
 //!    it runs inside a launched run even without `DEVLORE_RUN`;
 //! 2. opens `<gitdir>/devlore/run.json` and takes an exclusive `flock` on it,
 //!    held until it exits (if another process holds it, it says
-//!    [`BUSY`] and exits), and at once rewrites the record as this run's,
-//!    with no process ids and no end, so a previous run's ids are never
-//!    read under this run's lock;
+//!    [`BUSY`] and exits). If the previous record has no end and its
+//!    process group still runs (its supervisor was killed, but not its
+//!    agent), it says [`BUSY`] too and leaves the record alone. Otherwise
+//!    it at once rewrites the record as this run's, with no process ids
+//!    and no end, so a previous run's ids are never read under this run's
+//!    lock;
 //! 3. starts the **watchdog** (`devlore run supervise --watchdog`) as the
-//!    leader of a new process group, then the agent in that group: its
+//!    leader of a new process group and records the group (its id and the
+//!    leader's start time; if that write fails, it kills the watchdog and
+//!    starts no agent), then the agent in that group: its
 //!    command, in the worktree, the prompt on stdin, stdout and stderr to
 //!    the log, without the environment variables the request removes and
 //!    with `DEVLORE_RUN=<issue>:<role>` (the log is created mode 0600);
@@ -80,7 +85,7 @@ use nix::sys::signal::{SigSet, SigmaskHow, Signal, killpg, sigprocmask};
 use nix::unistd::{Pid, getpgrp, setsid};
 use serde::{Deserialize, Serialize};
 
-use crate::local::{RECORD, STOP_MARKER, write_record};
+use crate::local::{RECORD, STOP_MARKER, group_is_the_runs, read_record, write_record};
 use crate::process::{boot_id, now, process_info};
 
 /// The supervisor's first line once the run is live, followed by the
@@ -107,13 +112,20 @@ pub struct SuperviseRequest {
 /// Runs the supervisor: reads the request from `input`, answers on `out`,
 /// returns the exit code.
 pub fn supervise(input: impl Read, mut out: impl Write) -> i32 {
-    // Its own session: `run start` and its terminal can go away. (Fails
-    // only for a process group leader, which `run start` never makes it.)
-    let _ = setsid();
     let mut say = |line: &str| {
         let _ = writeln!(out, "{line}");
         let _ = out.flush();
     };
+    // Its own session: `run start` and its terminal can go away, and the
+    // session id is this pid, which `refuse_in_launched_run` checks. (It
+    // fails only for a process group leader, which `run start` never makes
+    // it; one already leading its session is as good.)
+    if let Err(e) = setsid()
+        && crate::process::session_id() != Some(std::process::id())
+    {
+        say(&format!("error: could not start a session of its own: {e}"));
+        return 1;
+    }
     let mut text = String::new();
     let mut input = input;
     if let Err(e) = input.read_to_string(&mut text) {
@@ -208,6 +220,18 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
         .open(&path)
         .map_err(|e| failed(format!("could not open {}: {e}", path.display())))?;
     lock(&file)?;
+    // A previous run whose supervisor is gone may still be running: its
+    // record has no end and its group still has members that are its
+    // (the same check liveness makes). Then this run doesn't start, and
+    // the record stays as it is.
+    if let Ok(previous) = read_record(&file)
+        && previous.end.is_none()
+        && previous
+            .pgid
+            .is_some_and(|g| group_is_the_runs(&previous, g))
+    {
+        return Err(Failed::Busy);
+    }
     // First thing under the lock: claim the record, so nothing reads the
     // previous run's process ids while this one holds the lock.
     let mut record = req.record.clone();
@@ -302,6 +326,19 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
     // Read while the watchdog is this process's unreaped child: its pid
     // can't have been reused.
     record.leader_start = process_info(pgid).map(|i| i.start);
+    // The group goes on record before anything else joins it: if this
+    // process dies from here on, liveness still finds the agent's group.
+    // No record, no agent.
+    if let Err(e) = write_record(&file, &record) {
+        let _ = killpg(group, Signal::SIGKILL);
+        let error = fail_run(
+            &mut record,
+            format!("could not write {}: {e}", path.display()),
+        );
+        let _ = watchdog.wait();
+        drop(watchdog_pipe);
+        return Err(error);
+    }
 
     let program = req.command.first().cloned().unwrap_or_default();
     let mut cmd = Command::new(&program);

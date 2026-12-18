@@ -220,3 +220,71 @@ fn a_missing_state_file_is_an_error() {
         stderr_of(&out)
     );
 }
+
+/// `spec approve --by` and `escalation resolve --by` in a launched agent
+/// run (`DEVLORE_RUN` set) are refused before any forge read, and nothing
+/// is posted; `pr approve` and `stage set` likewise (issue #12).
+#[test]
+fn launched_runs_cant_approve_a_spec_or_resolve_an_escalation() {
+    let setup = Setup::new(WORKTREE);
+    let out = setup
+        .devlore()
+        .args(["spec", "start", "--title", "Export campaign"])
+        .write_stdin("Editors want to export a campaign as a zip\n")
+        .output()
+        .unwrap();
+    success(&out);
+    let n = issue_number(&setup.state()).to_string();
+    let comments = || {
+        setup
+            .hub()
+            .login("anyone")
+            .comments(n.parse().unwrap())
+            .unwrap()
+    };
+    let before = comments();
+    let notes = setup.dir.path().join("notes.md");
+    fs::write(&notes, "Go ahead.\n").unwrap();
+    let notes = notes.to_string_lossy().into_owned();
+    let refusal = "human decisions can't be recorded from a launched agent run; ask the human\n";
+
+    let attempts: [&[&str]; 4] = [
+        &["spec", "approve", &n, "--by", "david"],
+        &[
+            "escalation",
+            "resolve",
+            &n,
+            "--by",
+            "david",
+            "--notes",
+            &notes,
+        ],
+        &["pr", "approve", "2", "--by", "david", "--head", "abc1234"],
+        &["stage", "set", &n, "awaiting-merge"],
+    ];
+    for args in attempts {
+        let out = setup
+            .devlore()
+            .args(args)
+            .env("DEVLORE_RUN", format!("{n}:developer"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr_of(&out));
+        assert_eq!(stderr_of(&out), refusal, "{args:?}");
+        assert_eq!(stdout_of(&out), "", "{args:?}");
+        // Before any forge read: with no forge at all, the same refusal.
+        let out = setup
+            .devlore()
+            .args(args)
+            .env("DEVLORE_RUN", format!("{n}:developer"))
+            .env(
+                "DEVLORE_TEST_FAKE_FORGE",
+                setup.dir.path().join("missing.json"),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(stderr_of(&out), refusal, "{args:?} without a forge");
+    }
+    assert_eq!(comments(), before);
+}

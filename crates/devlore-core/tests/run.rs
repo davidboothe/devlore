@@ -65,6 +65,7 @@ fn agents_never_inherit_the_humans_token_variables() {
 #[test]
 fn an_agent_gets_only_the_token_variables_of_the_identities_its_role_uses() {
     let c = config(json!({
+        "forge": {"kind": "github"},
         "identities": {"agent": {"user": "a"}, "reviewer": {"user": "r"}, "qa-bot": {"user": "q"}},
         "auth": {
             "github/reviewer": {"env": "REVIEWER_PAT"},
@@ -107,4 +108,45 @@ fn an_agent_gets_only_the_token_variables_of_the_identities_its_role_uses() {
         assert!(rev.contains(&"DEVLORE_TOKEN_QA_BOT".to_string()), "{rev:?}");
     }
     assert_eq!(token_var("qa-bot"), "DEVLORE_TOKEN_QA_BOT");
+}
+
+#[test]
+fn an_agent_keeps_only_the_variable_its_identity_reads_on_this_forge() {
+    // A Gitea project whose config also names a GitHub variable for
+    // `agent`: the developer's `devlore` reads `auth.gitea/agent`.
+    let c = config(json!({
+        "forge": {"kind": "gitea"},
+        "human": {"user": "david", "env": "AGENT_PAT_TOO"},
+        "auth": {
+            "github/agent": {"env": "GH_TOKEN"},
+            "gitea/agent": {"env": "AGENT_PAT"},
+            "github/reviewer": {"env": "OTHER_FORGE_PAT"},
+        },
+    }));
+    let dev = agent_env_removals(&c, "developer", &[]);
+    assert!(!dev.contains(&"AGENT_PAT".to_string()), "{dev:?}");
+    for var in [
+        "GH_TOKEN",
+        "OTHER_FORGE_PAT",
+        "AGENT_PAT_TOO",
+        "DEVLORE_TOKEN_HUMAN",
+    ] {
+        assert!(dev.contains(&var.to_string()), "{var}: {dev:?}");
+    }
+    // Unqualified when the forge's own key is missing.
+    let c = config(json!({
+        "forge": {"kind": "gitea"},
+        "auth": {"github/agent": {"env": "GH_TOKEN"}, "agent": {"env": "AGENT_PAT"}},
+    }));
+    let dev = agent_env_removals(&c, "developer", &[]);
+    assert!(!dev.contains(&"AGENT_PAT".to_string()), "{dev:?}");
+    assert!(dev.contains(&"GH_TOKEN".to_string()), "{dev:?}");
+    // The human's variable goes even when an identity names it.
+    let c = config(json!({
+        "forge": {"kind": "gitea"},
+        "human": {"user": "david", "env": "SHARED_PAT"},
+        "auth": {"agent": {"env": "SHARED_PAT"}},
+    }));
+    let dev = agent_env_removals(&c, "developer", &[]);
+    assert!(dev.contains(&"SHARED_PAT".to_string()), "{dev:?}");
 }

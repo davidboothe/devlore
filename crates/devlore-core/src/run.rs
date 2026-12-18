@@ -250,19 +250,22 @@ pub fn role_identities(role: &str) -> &'static [&'static str] {
 /// - those that can hold the human's token (ADR 0006: agents never act as
 ///   the human): `DEVLORE_TOKEN_HUMAN`, the variable `human.env` names,
 ///   and the usual forge token variables ([`FORGE_TOKEN_VARS`]) unless an
-///   identity the role uses names it in `auth.<id>.env`; `human.env` is
-///   removed even if an identity names it too;
+///   identity the role uses reads it on this forge ([`identity_auth_env`]);
+///   `DEVLORE_TOKEN_HUMAN` and `human.env` are removed even if an identity
+///   names them too;
 /// - the token variables of the identities the role doesn't use
 ///   ([`role_identities`]): `DEVLORE_TOKEN_<ID>` and `auth.<id>.env`, for
 ///   every configured identity and every `DEVLORE_TOKEN_*` among
-///   `present` (the names of the variables set now), unless an identity
-///   the role uses reads the same variable.
+///   `present` (the names of the variables set now), and every other
+///   `auth` key's variable (one for another forge kind, say), unless an
+///   identity the role uses reads the same variable on this forge.
 ///
 /// Removing them is hardening, not a boundary: the agent runs as the same
 /// OS user as devlore.
 pub fn agent_env_removals(config: &Config, role: &str, present: &[String]) -> Vec<String> {
     let used = role_identities(role);
-    // `auth` keys are `<id>` or `<forge kind>/<id>`.
+    // `auth` keys are `<id>` or `<forge kind>/<id>`. Every key's variable
+    // that's an identity's is a candidate for removal.
     let auth_env = |id: &str| -> Vec<String> {
         config
             .auth
@@ -276,7 +279,7 @@ pub fn agent_env_removals(config: &Config, role: &str, present: &[String]) -> Ve
     let mut keep: Vec<String> = Vec::new();
     for id in used {
         keep.push(token_var(id));
-        keep.extend(auth_env(id));
+        keep.extend(identity_auth_env(config, id));
     }
     let mut candidates: Vec<String> = Vec::new();
     let mut others: Vec<String> = config
@@ -302,6 +305,16 @@ pub fn agent_env_removals(config: &Config, role: &str, present: &[String]) -> Ve
             .filter(|v| v.starts_with(TOKEN_VAR_PREFIX))
             .cloned(),
     );
+    // Any other `auth` variable: one the role's identities don't read on
+    // this forge (`auth.github/agent.env` on a Gitea project, say).
+    candidates.extend(
+        config
+            .auth
+            .iter()
+            .flatten()
+            .filter_map(|(_, source)| source.env.clone())
+            .filter(|v| !v.is_empty()),
+    );
     candidates.extend(FORGE_TOKEN_VARS.iter().map(|v| v.to_string()));
     let mut out: Vec<String> = candidates
         .into_iter()
@@ -319,6 +332,19 @@ pub fn agent_env_removals(config: &Config, role: &str, present: &[String]) -> Ve
     out.sort();
     out.dedup();
     out
+}
+
+/// The variable identity `id` reads its token from on this project's
+/// forge, if config names one: `auth.<forge kind>/<id>.env`, else
+/// `auth.<id>.env`, as `devlore_forge::auth::TokenRequest::from_config`
+/// looks it up. Without `forge.kind`, only `auth.<id>`.
+pub fn identity_auth_env(config: &Config, id: &str) -> Option<String> {
+    let auth = config.auth.as_ref()?;
+    let kind = config.forge.as_ref().and_then(|f| f.kind);
+    kind.and_then(|k| auth.get(&format!("{}/{id}", k.as_str())))
+        .or_else(|| auth.get(id))
+        .and_then(|source| source.env.clone())
+        .filter(|v| !v.is_empty())
 }
 
 /// The variable every launched agent's environment carries, set by its
@@ -342,6 +368,25 @@ pub fn launched_run_value(issue: u64, role: &str) -> String {
 /// of the live runs' records. An unknown session is no run's.
 pub fn in_launched_session(session: Option<u32>, live_supervisors: &[u32]) -> bool {
     session.is_some_and(|sid| live_supervisors.contains(&sid))
+}
+
+/// Whether a process belongs to a launched run, by its session id
+/// ([`in_launched_session`]) or its ancestors (`ancestors`, parent first):
+/// one of them is a live run's supervisor. The ancestors catch an agent
+/// that started a session of its own but is still the supervisor's
+/// descendant.
+pub fn launched_by(session: Option<u32>, ancestors: &[u32], live_supervisors: &[u32]) -> bool {
+    in_launched_session(session, live_supervisors)
+        || ancestors.iter().any(|pid| live_supervisors.contains(pid))
+}
+
+/// Whether a command line (its arguments, the program first) is a run's
+/// supervisor: `devlore run supervise`, not its watchdog
+/// (`devlore run supervise --watchdog`). With no record to read (no
+/// `paths.worktrees` in the config the process sees, say), that's how a
+/// command tells a supervisor leads its session or is its ancestor.
+pub fn is_supervisor_command(args: &[String]) -> bool {
+    args.len() >= 3 && args.ends_with(&["run".to_string(), "supervise".to_string()])
 }
 
 /// How long ago something happened, for `run status`'s STARTED column:
@@ -373,6 +418,50 @@ pub fn ago_long(seconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_live_supervisor_among_the_ancestors_or_as_the_session_is_a_launched_run() {
+        let live = [4100, 5200];
+        // The session is a live run's supervisor.
+        assert!(launched_by(Some(4100), &[77, 1], &live));
+        // A session of its own, but a supervisor's descendant.
+        assert!(launched_by(Some(9000), &[9001, 5200, 300], &live));
+        assert!(launched_by(None, &[5200], &live));
+        // Neither: not a run's, nor with no live runs at all.
+        assert!(!launched_by(Some(9000), &[9001, 300], &live));
+        assert!(!launched_by(None, &[], &live));
+        assert!(!launched_by(Some(4100), &[5200], &[]));
+    }
+
+    #[test]
+    fn a_supervisors_command_line_is_recognized_but_not_its_watchdogs() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_supervisor_command(&args(&[
+            "/bin/devlore",
+            "run",
+            "supervise"
+        ])));
+        // `ps` on macOS splits a path with spaces.
+        assert!(is_supervisor_command(&args(&[
+            "/My",
+            "Apps/devlore",
+            "run",
+            "supervise"
+        ])));
+        assert!(!is_supervisor_command(&args(&[
+            "/bin/devlore",
+            "run",
+            "supervise",
+            "--watchdog"
+        ])));
+        assert!(!is_supervisor_command(&args(&["run", "supervise"])));
+        assert!(!is_supervisor_command(&args(&[
+            "/bin/devlore",
+            "run",
+            "status"
+        ])));
+        assert!(!is_supervisor_command(&[]));
+    }
 
     #[test]
     fn slugs() {

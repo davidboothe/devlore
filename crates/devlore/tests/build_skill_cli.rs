@@ -103,10 +103,17 @@ fn build_skill_loops_over_next_starts_launcher_roles_and_has_no_routing_table() 
     // `via: subagent` roles run in a sub-agent with the role's text.
     let subagent = section(&skill, r#"`"via": "subagent"`"#);
     assert!(subagent.contains("devlore role show <role>"), "{subagent}");
+    // Retries are bounded: a sub-agent once more, then stop; a refused
+    // merge `next` asks for again at the same head, stop.
+    assert!(subagent.contains("Run it once more"), "{subagent}");
+    assert!(subagent.contains("stop and report"), "{subagent}");
+    let merge = section(&skill, "### `merge`");
     assert!(
-        section(&skill, "### `merge`").contains("devlore pr merge <pr> --head <head>"),
+        merge.contains("devlore pr merge <pr> --head <head>"),
         "merge"
     );
+    assert!(merge.contains("same PR at the same head"), "{merge}");
+    assert!(merge.contains("stop and report the refusal"), "{merge}");
     // It stops on `ask-human`, `blocked` and `done`.
     let stop = section(&skill, "`ask-human`, `blocked`, `done`");
     assert!(stop.contains("Stop the loop"), "{stop}");

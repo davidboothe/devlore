@@ -1,6 +1,6 @@
 # 0010. Screenshots and media live on an assets branch
 
-- Status: Accepted
+- Status: Accepted; branch creation on Gitea refined by [0029](0029-gitea-assets-branch-via-git.md)
 - Date: 2026-12-14
 
 ## Context

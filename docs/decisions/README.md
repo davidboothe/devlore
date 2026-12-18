@@ -21,7 +21,7 @@ One file per decision: why devlore works the way it does. The design docs in [`.
 | [0007](0007-tie-breaker-settles-disputes.md) | A tie-breaker agent settles review disputes | Accepted |
 | [0008](0008-merge-policy-ceiling.md) | Merge rules: the branch rule is the ceiling; all merges go through devlore | Accepted |
 | [0009](0009-milestone-branches.md) | Milestones build on their own branch | Accepted |
-| [0010](0010-assets-branch.md) | Screenshots and media live on an assets branch | Accepted |
+| [0010](0010-assets-branch.md) | Screenshots and media live on an assets branch | Accepted, refined by 0029 |
 | [0011](0011-ai-spec-review.md) | AI spec review is required by default; the reviewer is config | Accepted |
 | [0012](0012-specs-as-structured-input.md) | Agents submit specs as JSON; devlore renders the body | Accepted |
 | [0013](0013-declinable-change-requests.md) | Change requests can be declined, with a visible reason | Accepted |
@@ -40,3 +40,4 @@ One file per decision: why devlore works the way it does. The design docs in [`.
 | [0026](0026-wiki-authoring.md) | Wiki pages are written in the wiki; the config reference is generated | Accepted |
 | [0027](0027-zero-x-until-end-to-end.md) | Stay on 0.x until the lifecycle has run end to end on a real project | Accepted |
 | [0028](0028-devlore-launches-agents-orca-optional.md) | devlore launches agents itself; Orca is an optional backend | Accepted |
+| [0029](0029-gitea-assets-branch-via-git.md) | On Gitea, the assets branch's first commit is pushed with git | Accepted |

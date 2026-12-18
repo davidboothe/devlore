@@ -20,7 +20,7 @@ The pure parts are in `devlore_core::run`: paths, branch names, the run record, 
 - **Path:** `<paths.worktrees>/<repo>/<issue>`, where `<repo>` is the name part of `forge.repo` (the main checkout's directory name when that is unset). `paths.worktrees` is required, e.g. `~/dev/worktrees`.
 - **Branch:** the PR's head branch once a PR exists. Before that it is `<branches.task_prefix><n>-<slug>` (`task/` by default), with the slug taken from the issue title: `task/42-export-campaign`.
 - **Git arguments:** the branch and the worktree path come from config and the forge, so each goes after `--end-of-options`, or as `-b`'s value. A task or target branch starting with `-` is refused before git runs: `git worktree add -b` hands the branch on to `git branch` without `--`, where it would be read as an option.
-- **Created from:** an existing task branch is reused (local first, then `origin/<branch>`). Otherwise the branch is created from the PR's target branch, or the default branch (`forge.default_branch`, else `main`) when there is no PR yet. `origin/<base>` is used when it exists, after a best-effort `git fetch origin`.
+- **Created from:** an existing task branch is reused (local first, then `origin/<branch>`). Otherwise the branch is created from the PR's target branch, or, when there is no PR yet, from the branch the PR will target: the milestone's branch for an issue in a started milestone, else the forge's default branch (`repo_info`; issue #14). `origin/<base>` is used when it exists, after a best-effort `git fetch origin`.
 - **Never the main checkout.** A worktree path that is the main checkout, or anywhere inside it, is refused. `start` also refuses any worktree whose git directory is the repository's own.
 
 ## Runs
@@ -83,7 +83,7 @@ On Linux, "still running" is read from `/proc`, and a zombie doesn't count: in a
 
 ### What an agent inherits
 
-The agent inherits devlore's environment: `PATH`, `HOME`, and the tokens of the identities its role's `devlore` commands act as. Every build command acts as `agent`; `review submit`, `fixcheck submit` and `ruling submit` also act as `reviewer`. So the reviewer and the tie-breaker get `agent` and `reviewer`, and the developer, QA and the drift check get `agent` only (`devlore_core::run::role_identities`).
+The agent inherits devlore's environment: `PATH`, `HOME`, and the tokens of the identities its role's `devlore` commands act as. Every build command acts as `agent`; `review submit`, `fixcheck submit`, `ruling submit` and `milestone review submit` also act as `reviewer`. So the reviewer, the tie-breaker and the integration reviewer get `agent` and `reviewer`, and the developer, QA, the drift check and the sequencer get `agent` only (`devlore_core::run::role_identities`).
 
 Removed when the agent starts:
 
@@ -96,7 +96,7 @@ So **role separation between agents rests on the role texts.** A developer agent
 
 ### Launched runs can't record the human's decisions
 
-The supervisor sets `DEVLORE_RUN=<issue>:<role>` in the agent's environment. `spec approve`, `pr approve` and `escalation resolve` (the human's decisions, recorded by the agent identity with `"via": "chat"`) and `stage set` refuse inside a launched run, before they read or post anything, with exit status 1:
+The supervisor sets `DEVLORE_RUN=<issue>:<role>` in the agent's environment. `spec approve`, `pr approve` and `escalation resolve` (the human's decisions, recorded by the agent identity with `"via": "chat"`), `milestone start` and `milestone configure` (issue #14), and `stage set` refuse inside a launched run, before they read or post anything, with exit status 1:
 
 ```
 human decisions can't be recorded from a launched agent run; ask the human
@@ -108,9 +108,23 @@ A process is in a launched run when any of these holds:
 - its session leader or one of its ancestors is a `devlore run supervise` process (Linux: `/proc/<pid>/cmdline`; macOS: `ps -o args=`). The supervisor calls `setsid` first (and refuses to start the run if it can't lead a session), so its pid is the session id of the watchdog, the agent and everything they start: moving them to the run's process group changes their group, not their session. An agent that clears the variable is still caught, and so is one that starts a session of its own, as the supervisor's descendant. This needs no config, so it holds whatever config the agent's `devlore` reads;
 - its session id or one of its ancestors (Linux: `/proc/<pid>/stat`; macOS: `ps -o ppid=`) is the supervisor pid of a live run under `<paths.worktrees>/<repo>/`. That catches an agent whose supervisor was killed.
 
-The check fails closed: when that scan can't tell (the worktrees directory can't be read, or a run counts as live without a record that names its supervisor), the command refuses too. Without `paths.worktrees` there is nothing to scan, and the first two checks decide.
+The check fails closed: when that scan can't tell (the repository's name can't be worked out, the worktrees directory can't be read, or a run counts as live without a record that names its supervisor), the command refuses too. Without `paths.worktrees` there is nothing to scan, and the first two checks decide; that is the only case that skips the scan.
+
+The binary makes the check in `main`, for those commands, before it calls them; the library's commands (`build_cmd`, `milestone_cmd`) don't read the process environment for it. So a long-lived process that runs commands in threads (the milestone runner, a test) never decides from a variable another thread or the test harness set, and the runner never sets `DEVLORE_RUN` itself: only a run's supervisor does, for its own agent.
 
 This is hardening against an agent that a prompt injection (text in an issue, a PR or a file) or plain confusion talks into "approving", not a security boundary. A same-user process set on evading it can detach from the supervisor (a daemon in a session of its own) and drop the variable, or read the human's token itself. The real boundary is the human's own approval on the forge, with branch protection requiring it: `devlore forge protect` ([forge.md](forge.md#native-protection-as-a-backstop), which also lists what protection can't stop on each forge).
+
+## The milestone runner
+
+`devlore milestone run <m>` (issue #14, ADR [0030](../decisions/0030-milestone-branch-sync-through-the-forge.md)) starts runs through the same launcher, one tick at a time:
+
+- **One runner per milestone.** It holds an exclusive lock on `<paths.worktrees>/<repo>/.milestone-<slug>.lock` for as long as it runs; a second runner (or a `milestone` tick) is refused while the lock is held. The OS frees it however the runner ends. The file holds the runner's pid and its next tick, which `milestone status` shows.
+- **Threads.** Each tick gathers the milestone's issues in threads, then starts its runs in threads, one per worktree. `git` (preparing worktrees) runs one start at a time, under a lock, so no two `git worktree add` or `git fetch` race in one repository. A start still refuses a worktree whose run is live, so two runs never share a worktree, whoever starts them.
+- **The cap.** The pure tick counts the live runs in the milestone's worktrees (issues and the milestone PR) and starts at most `milestone.max_parallel_issues` minus that many; the rest are queued. With one runner per milestone, ticks never overlap.
+- **Nothing lives in the runner.** Every decision comes again from the forge and the run records. A runner killed mid-tick leaves its started runs running (their supervisors are in sessions of their own), and the next runner sees them live and leaves them alone.
+- **Ctrl-C** (or SIGTERM) ends it after the current tick; a second Ctrl-C ends it at once. Its runs keep running.
+- **Retries.** After each start the runner posts a `run_request` event (role, mode and the situation's key) on the issue or PR. A role that ends twice for one situation without a result isn't started a third time: `milestone status` says it waits on the human.
+- **Worktrees.** An issue's worktree is made from the branch its PR targets: the milestone branch for a started milestone (`run start` does the same). The integration reviewer runs in `<paths.worktrees>/<repo>/<milestone PR>`, on the milestone branch; the sequencer in the worktree of the first issue it orders.
 
 ## Commands
 

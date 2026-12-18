@@ -721,6 +721,7 @@ pub fn gather_state(ctx: &Ctx<'_>) -> Result<State, Failure> {
         ahead,
         upstream_head: main_head,
         upstream_files: upstream.files,
+        sync_by_agent: merger == Merger::Agent,
         issues: inputs,
         outside_blockers: outside,
         milestone_pr,
@@ -1122,6 +1123,12 @@ fn tick_locked(ctx: &Ctx<'_>) -> Result<TickReport, Failure> {
             state.branch,
             list.join(", "),
             state.default_branch
+        ));
+    }
+    if let SyncStatus::NeedsHuman { .. } = &plan.sync {
+        log(format!(
+            "tick: merging {} into {} needs a human: the merger for {} is human",
+            state.default_branch, state.branch, state.branch
         ));
     }
     match &plan.sequencer {

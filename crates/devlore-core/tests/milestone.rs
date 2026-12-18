@@ -102,6 +102,7 @@ fn input(issues: Vec<IssueInput>, max: usize) -> TickInput {
         ahead: 1,
         upstream_head: "mainhead".into(),
         upstream_files: Vec::new(),
+        sync_by_agent: true,
         issues,
         outside_blockers: BTreeMap::new(),
         milestone_pr: None,
@@ -751,4 +752,20 @@ fn milestone_events_count_only_from_their_identity_and_unedited() {
     assert_eq!(m.requests, ["k"]);
     assert_eq!(m.review_at("h"), Some(IntegrationVerdict::Passed));
     assert_eq!(m.review_at("other"), None);
+}
+
+#[test]
+fn the_runner_merges_main_into_the_milestone_branch_only_when_its_merger_is_agent() {
+    let mut i = input(vec![ready(42, "Export", &[])], 2);
+    i.behind = 1;
+    i.upstream_files = vec!["README.md".into()];
+    i.sync_by_agent = false;
+    let plan = tick(&i);
+    assert_eq!(plan.sync, SyncStatus::NeedsHuman { behind: 1 });
+    assert!(
+        !plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, TickAction::SyncUpstream { .. }))
+    );
 }

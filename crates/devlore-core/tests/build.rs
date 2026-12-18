@@ -1318,3 +1318,23 @@ fn drift_fails_the_spec_or_escalation_gate() {
     );
     assert_eq!(guards(&major), [Guard::DriftResolved]);
 }
+
+/// Issue #14: devlore closes issues itself once their PR merges into a
+/// milestone branch, so a closed issue whose own PR is still open is work
+/// that never landed: blocked, not done. Closed with no open PR is done.
+#[test]
+fn a_closed_issue_is_done_only_once_its_pr_is_not_open() {
+    let h = History::parse(CLEAN_PASS);
+    let mut world = world_at(&h, "pr open");
+    world.apply(&json!({"forge": {"issue_closed": true}}));
+    let action = world.next();
+    assert_eq!(action.name(), "blocked", "{}", action.to_json());
+    assert_eq!(action.to_json()["reason"], "issue_closed_pr_open");
+    assert_eq!(world.stage(), Stage::AwaitingMerge);
+    world.apply(&json!({"forge": {"state": "closed"}}));
+    assert_eq!(world.next().name(), "done");
+    // Closed before any PR: done.
+    let mut world = world_at(&h, "pr open");
+    world.apply(&json!({"forge": {"state": "merged"}}));
+    assert_eq!(world.next().name(), "done");
+}

@@ -1397,3 +1397,66 @@ fn ctrl_c_ends_the_runner_process_after_its_tick() {
     s.release();
     s.wait_stopped(&[a]);
 }
+
+/// `milestone start` and `configure` are the human's decisions: refused in
+/// a launched agent run before anything is read or written. The
+/// sequencer's `deps submit` runs there.
+#[test]
+fn start_and_configure_are_refused_in_a_launched_run_and_deps_submit_is_not() {
+    let s = Setup::new(2, "human");
+    let a = s.issue("A");
+    let before = s
+        .agent()
+        .milestone_get(&MilestoneRef::Number(s.milestone))
+        .unwrap()
+        .description;
+    fs::write(s.dir.path().join("deps.json"), "{\"edges\": []}").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(DEVLORE)
+            .args(args)
+            .current_dir(s.repo())
+            .env("HOME", s.home())
+            .env_remove("XDG_CONFIG_HOME")
+            .env("DEVLORE_TEST_FAKE_FORGE", s.dir.path().join("forge.json"))
+            .env("DEVLORE_RUN", format!("{a}:developer"))
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+    let refusal = "human decisions can't be recorded from a launched agent run; ask the human";
+    for args in [
+        &["milestone", "start", M][..],
+        &["milestone", "configure", M, "--merge", "agent"][..],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(refusal),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(s.agent().branch_get(BRANCH).unwrap().is_none());
+    assert_eq!(
+        s.agent()
+            .milestone_get(&MilestoneRef::Number(s.milestone))
+            .unwrap()
+            .description,
+        before
+    );
+    let deps = s.dir.path().join("deps.json");
+    let out = run(&[
+        "milestone",
+        "deps",
+        "submit",
+        M,
+        "--file",
+        deps.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("Sequenced: #{a}")));
+}

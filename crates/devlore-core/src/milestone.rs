@@ -701,6 +701,10 @@ pub struct TickInput {
     pub upstream_head: String,
     /// The files the default branch changed since the merge base.
     pub upstream_files: Vec<String>,
+    /// The merger for the milestone branch, as its rule, the milestone's
+    /// setting and `allow_agent_when` resolve it, is `agent`: the runner
+    /// may merge the default branch into it. Otherwise a human does.
+    pub sync_by_agent: bool,
     pub issues: Vec<IssueInput>,
     /// Blockers outside the milestone: whether each is closed.
     pub outside_blockers: BTreeMap<u64, bool>,
@@ -831,6 +835,11 @@ pub enum SyncStatus {
     Held {
         behind: u64,
         prs: Vec<(u64, u64)>,
+    },
+    /// The milestone branch's merger is `human`: the runner doesn't merge
+    /// into it, a human does.
+    NeedsHuman {
+        behind: u64,
     },
 }
 
@@ -991,6 +1000,10 @@ pub fn tick(input: &TickInput) -> TickPlan {
     let mut actions = Vec::new();
     let sync = if input.behind == 0 {
         SyncStatus::UpToDate
+    } else if held.is_empty() && !input.sync_by_agent {
+        SyncStatus::NeedsHuman {
+            behind: input.behind,
+        }
     } else if held.is_empty() {
         actions.push(TickAction::SyncUpstream {
             head: input.upstream_head.clone(),
@@ -1518,6 +1531,12 @@ pub fn render_status(header: &StatusHeader, plan: &TickPlan) -> String {
             if prs.len() == 1 { "es" } else { "" },
             header.default_branch,
             if prs.len() == 1 { "its" } else { "each" },
+        ));
+    }
+    if let SyncStatus::NeedsHuman { .. } = &plan.sync {
+        out.push_str(&format!(
+            "Merging {} into {} needs a human: the merger for {} is human · waiting on you\n",
+            header.default_branch, header.branch, header.branch
         ));
     }
     match &plan.sequencer {

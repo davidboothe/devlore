@@ -888,6 +888,26 @@ fn null_role_with_set_or_env_cant_remove_its_shared_extension() {
 }
 
 #[test]
+fn human_is_a_personal_key_set_in_the_user_and_local_layers() {
+    // The human is not an identity: `human` is its own personal key, so a
+    // developer sets their own login and token source outside the committed
+    // file, and a local file can override the user file.
+    let inputs = Inputs {
+        project: file(PROJECT, "identities:\n  agent: { user: agent }\n"),
+        user: file(USER, "human: { user: david, keychain: my-gitea-token }\n"),
+        local: file(LOCAL, "human: { file: ~/.david.token }\n"),
+        ..Inputs::default()
+    };
+    let r = ok(&inputs, &Presets::default());
+    assert_eq!(get(&r, "human.user").as_deref(), Some("david"));
+    assert_eq!(origin(&r, "human.user"), format!("user ({USER}:1)"));
+    assert_eq!(get(&r, "human.file").as_deref(), Some("~/.david.token"));
+    let human = r.config.human.as_ref().unwrap();
+    assert_eq!(human.keychain.as_deref(), Some("my-gitea-token"));
+    assert!(r.config.identities.as_ref().unwrap().get("human").is_none());
+}
+
+#[test]
 fn null_personal_leaf_in_user_layer_is_allowed() {
     let inputs = Inputs {
         project: file(
@@ -1228,4 +1248,52 @@ fn show_output_reads_back_with_tricky_strings() {
         read,
         "{line}"
     );
+}
+
+// [#9-AC12]
+#[test]
+fn an_identity_named_like_the_human_is_an_error() {
+    // `Human` would read DEVLORE_TOKEN_HUMAN: the human's token (ADR 0006).
+    let inputs = Inputs {
+        project: file(
+            PROJECT,
+            "identities:\n  reviewer:\n    user: rev-bot\n  Human:\n    user: bot\n",
+        ),
+        ..Inputs::default()
+    };
+    assert_eq!(
+        err(&inputs, &Presets::default()),
+        "error: `identities.Human`: the name is reserved for the human (the personal `human` key)
+  --> .devlore/config.yaml:4:3
+   |
+ 4 |   Human:
+   |   ^^^^^ an identity can't share the human's token sources (DEVLORE_TOKEN_HUMAN); rename it"
+    );
+    for name in ["human", "HUMAN", "hUmAn"] {
+        let inputs = Inputs {
+            user: file(USER, &format!("identities:\n  {name}:\n    user: bot\n")),
+            ..Inputs::default()
+        };
+        // `identities` is shared, so the user layer fails on scope too; the
+        // reserved name is reported all the same.
+        let msg = err(&inputs, &Presets::default());
+        assert!(
+            msg.contains(&format!("`identities.{name}`: the name is reserved")),
+            "{name}: {msg}"
+        );
+        let inputs = Inputs {
+            flags: vec![format!("identities.{name}.user=bot")],
+            ..Inputs::default()
+        };
+        let msg = err(&inputs, &Presets::default());
+        assert!(msg.contains("reserved for the human"), "{name}: {msg}");
+    }
+    // Names that only look alike map to other variables and are fine.
+    for name in ["hu-man", "hu_man", "humans", "human2"] {
+        let inputs = Inputs {
+            project: file(PROJECT, &format!("identities:\n  {name}:\n    user: bot\n")),
+            ..Inputs::default()
+        };
+        ok(&inputs, &Presets::default());
+    }
 }

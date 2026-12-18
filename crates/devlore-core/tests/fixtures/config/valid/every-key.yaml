@@ -53,3 +53,4 @@ paths: { cache: ~/.cache/devlore, worktrees: ../worktrees }
 docker: { compose_prefix: sink- }
 auth:
   github/agent: { env: SINK_TOKEN, keychain: sink, file: ~/.sink-token }
+human: { user: sink, env: SINK_HUMAN_TOKEN, keychain: sink-human, file: ~/.sink-human-token }

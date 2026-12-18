@@ -1,0 +1,957 @@
+//! `FakeForge`: an in-process forge for tests (feature `fake`).
+//!
+//! A [`FakeHub`] is one forge with one repository. Each [`FakeForge`] handle
+//! acts as one login on it, like a token does on a real forge:
+//!
+//! ```
+//! use devlore_forge::{Forge, NewIssue};
+//! use devlore_forge::fake::FakeHub;
+//!
+//! let hub = FakeHub::new();
+//! let agent = hub.login("agent");
+//! let issue = agent.issue_create(&NewIssue { title: "t".into(), ..NewIssue::default() }).unwrap();
+//! assert_eq!(issue.author, "agent");
+//! ```
+//!
+//! It behaves like the real backends where the contract suite looks: labels
+//! and milestones must exist before use, issues and PRs share numbers, a PR
+//! needs a real head branch, merges check the expected head, inline review
+//! comments must point at a changed line, and the clock ticks one second per
+//! write so edits are visible in `updated_at`.
+//!
+//! Faults ([`FakeFault`]) make the next `comment_create` fail the way a
+//! network does. `comment_create` goes through the same
+//! [`idempotent::create_once`](crate::idempotent::create_once) path real
+//! backends use.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use sha2::{Digest, Sha256};
+
+use crate::comment::NewComment;
+use crate::error::{ForgeError, NetworkErrorKind, Result};
+use crate::forge::Forge;
+use crate::http::{RetryPolicy, hex};
+use crate::idempotent;
+use crate::types::{
+    Capabilities, CheckState, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec,
+    LabelsEnsured, MergeMethod, MergeResult, Milestone, MilestoneInfo, MilestoneRef, NewIssue,
+    NewPr, NewReview, Pr, PrState, Review, ReviewComment, ReviewState, Timestamp, User,
+};
+
+/// A failure the next `comment_create` on the hub hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeFault {
+    /// The comment is stored, then the response is lost (a timeout).
+    AcceptThenTimeout,
+    /// The request fails with this 5xx status before anything is stored.
+    ServerErrorBeforeAccept(u16),
+}
+
+#[derive(Debug, Clone)]
+struct IssueRec {
+    title: String,
+    body: String,
+    state: IssueState,
+    labels: BTreeSet<String>,
+    milestone: Option<u64>,
+    author: String,
+    pr: Option<PrRec>,
+}
+
+#[derive(Debug, Clone)]
+struct PrRec {
+    head_ref: String,
+    /// The head SHA when merged or closed; otherwise read from the branch.
+    frozen_head: Option<String>,
+    base: String,
+    merged: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CommentRec {
+    id: u64,
+    issue: u64,
+    author: String,
+    body: String,
+    created: i64,
+    updated: i64,
+}
+
+#[derive(Debug, Clone)]
+struct Branch {
+    sha: String,
+    /// Files changed against the base, with their line counts.
+    changed: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Default)]
+struct World {
+    clock: i64,
+    next_number: u64,
+    next_id: u64,
+    issues: BTreeMap<u64, IssueRec>,
+    comments: Vec<CommentRec>,
+    labels: BTreeMap<String, LabelSpec>,
+    milestones: BTreeMap<u64, Milestone>,
+    blockers: BTreeMap<u64, BTreeSet<u64>>,
+    children: BTreeMap<u64, Vec<u64>>,
+    branches: BTreeMap<String, Branch>,
+    statuses: BTreeMap<String, Vec<CheckStatus>>,
+    reviews: Vec<(u64, Review)>,
+    faults: VecDeque<FakeFault>,
+}
+
+impl World {
+    fn tick(&mut self) -> i64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn sha(&mut self) -> String {
+        let n = self.id();
+        hex(&Sha256::digest(format!("fake commit {n}").as_bytes()))[..40].to_string()
+    }
+
+    fn issue(&self, n: u64) -> Result<&IssueRec> {
+        match self.issues.get(&n) {
+            Some(rec) if rec.pr.is_none() => Ok(rec),
+            _ => Err(ForgeError::not_found(format!("issue #{n}"))),
+        }
+    }
+
+    fn issue_mut(&mut self, n: u64) -> Result<&mut IssueRec> {
+        match self.issues.get_mut(&n) {
+            Some(rec) if rec.pr.is_none() => Ok(rec),
+            _ => Err(ForgeError::not_found(format!("issue #{n}"))),
+        }
+    }
+
+    fn pr(&self, n: u64) -> Result<(&IssueRec, &PrRec)> {
+        match self.issues.get(&n) {
+            Some(rec) => match &rec.pr {
+                Some(pr) => Ok((rec, pr)),
+                None => Err(ForgeError::not_found(format!("pull request #{n}"))),
+            },
+            None => Err(ForgeError::not_found(format!("pull request #{n}"))),
+        }
+    }
+
+    fn head_sha(&self, pr: &PrRec) -> String {
+        pr.frozen_head.clone().unwrap_or_else(|| {
+            self.branches
+                .get(&pr.head_ref)
+                .map(|b| b.sha.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    fn check_labels(&self, names: &[&str]) -> Result<()> {
+        for name in names {
+            if !self.labels.contains_key(*name) {
+                return Err(ForgeError::Rejected {
+                    status: 422,
+                    message: format!("label `{name}` does not exist"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn to_issue(&self, n: u64, rec: &IssueRec) -> Issue {
+        Issue {
+            number: n,
+            title: rec.title.clone(),
+            body: rec.body.clone(),
+            state: rec.state,
+            labels: rec.labels.iter().cloned().collect(),
+            milestone: rec.milestone.and_then(|m| {
+                self.milestones.get(&m).map(|ms| MilestoneInfo {
+                    number: m,
+                    title: ms.title.clone(),
+                })
+            }),
+            author: rec.author.clone(),
+        }
+    }
+
+    fn to_pr(&self, n: u64, rec: &IssueRec, pr: &PrRec) -> Pr {
+        Pr {
+            number: n,
+            title: rec.title.clone(),
+            body: rec.body.clone(),
+            state: if pr.merged {
+                PrState::Merged
+            } else if rec.state == IssueState::Closed {
+                PrState::Closed
+            } else {
+                PrState::Open
+            },
+            head_ref: pr.head_ref.clone(),
+            head_sha: self.head_sha(pr),
+            base: pr.base.clone(),
+            mergeable: Some(!pr.merged && rec.state == IssueState::Open),
+            author: rec.author.clone(),
+        }
+    }
+
+    fn milestone_number(&self, m: &MilestoneRef) -> Result<u64> {
+        match m {
+            MilestoneRef::Number(n) if self.milestones.contains_key(n) => Ok(*n),
+            MilestoneRef::Title(t) => self
+                .milestones
+                .iter()
+                .find(|(_, ms)| &ms.title == t)
+                .map(|(n, _)| *n)
+                .ok_or_else(|| ForgeError::not_found(format!("milestone `{t}`"))),
+            MilestoneRef::Number(n) => Err(ForgeError::not_found(format!("milestone {n}"))),
+        }
+    }
+}
+
+/// One fake forge with one repository. Cloning shares it.
+#[derive(Debug, Clone)]
+pub struct FakeHub {
+    world: Arc<Mutex<World>>,
+    capabilities: Capabilities,
+    default_branch: String,
+}
+
+impl Default for FakeHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The fake clock's zero: 2026-01-01T00:00:00Z.
+const EPOCH: i64 = 1_767_225_600;
+
+fn timestamp(tick: i64) -> Timestamp {
+    Timestamp::from_unix_timestamp(EPOCH + tick).expect("in range")
+}
+
+impl FakeHub {
+    /// A forge with Gitea-like capabilities (native review states) and
+    /// native sub-issues, and a `main` branch.
+    pub fn new() -> Self {
+        Self::with_capabilities(Capabilities {
+            native_review_state: true,
+            native_sub_issues: true,
+        })
+    }
+
+    /// A forge reporting `capabilities`. With `native_review_state` false,
+    /// every review is stored as `Comment`, as on GitHub.
+    pub fn with_capabilities(capabilities: Capabilities) -> Self {
+        let hub = FakeHub {
+            world: Arc::default(),
+            capabilities,
+            default_branch: "main".into(),
+        };
+        {
+            let mut w = hub.lock();
+            let sha = w.sha();
+            w.branches.insert(
+                "main".into(),
+                Branch {
+                    sha,
+                    changed: BTreeMap::new(),
+                },
+            );
+        }
+        hub
+    }
+
+    /// A handle acting as `login`.
+    pub fn login(&self, login: &str) -> FakeForge {
+        FakeForge {
+            hub: self.clone(),
+            login: login.to_string(),
+            policy: RetryPolicy::instant(),
+        }
+    }
+
+    /// The default branch, `main`.
+    pub fn default_branch(&self) -> &str {
+        &self.default_branch
+    }
+
+    /// Creates an open milestone and returns its number.
+    pub fn create_milestone(&self, title: &str, description: &str) -> u64 {
+        let mut w = self.lock();
+        let n = w.milestones.len() as u64 + 1;
+        w.milestones.insert(
+            n,
+            Milestone {
+                number: n,
+                title: title.to_string(),
+                description: description.to_string(),
+                state: IssueState::Open,
+            },
+        );
+        n
+    }
+
+    /// Creates `branch` one commit ahead of `base`, changing `path` to a file
+    /// of `lines` lines. Returns the new head SHA.
+    pub fn branch_with_commit(
+        &self,
+        branch: &str,
+        base: &str,
+        path: &str,
+        lines: u64,
+    ) -> Result<String> {
+        let mut w = self.lock();
+        if !w.branches.contains_key(base) {
+            return Err(ForgeError::not_found(format!("branch `{base}`")));
+        }
+        if w.branches.contains_key(branch) {
+            return Err(ForgeError::Rejected {
+                status: 422,
+                message: format!("branch `{branch}` exists"),
+            });
+        }
+        let sha = w.sha();
+        let mut changed = BTreeMap::new();
+        changed.insert(path.to_string(), lines);
+        w.branches.insert(
+            branch.to_string(),
+            Branch {
+                sha: sha.clone(),
+                changed,
+            },
+        );
+        Ok(sha)
+    }
+
+    /// Adds a commit to `branch` (a push), returning the new head SHA.
+    pub fn push_commit(&self, branch: &str) -> Result<String> {
+        let mut w = self.lock();
+        let sha = w.sha();
+        let b = w
+            .branches
+            .get_mut(branch)
+            .ok_or_else(|| ForgeError::not_found(format!("branch `{branch}`")))?;
+        b.sha = sha.clone();
+        Ok(sha)
+    }
+
+    /// Sets the CI status `name` on `sha`, replacing an earlier one.
+    pub fn set_status(&self, sha: &str, name: &str, state: CheckState) {
+        let mut w = self.lock();
+        let list = w.statuses.entry(sha.to_string()).or_default();
+        list.retain(|s| s.name != name);
+        list.push(CheckStatus {
+            name: name.to_string(),
+            state,
+        });
+    }
+
+    /// Edits a comment as `login`, as a human would in the forge's UI.
+    /// Only its author may.
+    pub fn edit_comment(&self, login: &str, id: u64, body: &str) -> Result<()> {
+        let mut w = self.lock();
+        let now = w.tick();
+        let c = w
+            .comments
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or_else(|| ForgeError::not_found(format!("comment {id}")))?;
+        if c.author != login {
+            return Err(ForgeError::Forbidden {
+                message: format!("{login} can't edit {}'s comment", c.author),
+            });
+        }
+        c.body = body.to_string();
+        c.updated = now;
+        Ok(())
+    }
+
+    /// Queues a fault for the next `comment_create` (by any login).
+    pub fn inject(&self, fault: FakeFault) {
+        self.lock().faults.push_back(fault);
+    }
+
+    /// Faults queued but not yet hit.
+    pub fn pending_faults(&self) -> usize {
+        self.lock().faults.len()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, World> {
+        self.world.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A handle on a [`FakeHub`] acting as one login.
+#[derive(Debug, Clone)]
+pub struct FakeForge {
+    hub: FakeHub,
+    login: String,
+    policy: RetryPolicy,
+}
+
+impl FakeForge {
+    /// The hub this handle acts on.
+    pub fn hub(&self) -> &FakeHub {
+        &self.hub
+    }
+
+    /// The login this handle acts as.
+    pub fn login(&self) -> &str {
+        &self.login
+    }
+
+    fn lock(&self) -> MutexGuard<'_, World> {
+        self.hub.lock()
+    }
+
+    /// One attempt at posting a comment, honouring a queued fault.
+    fn post_comment(&self, n: u64, body: &str) -> Result<Comment> {
+        let mut w = self.lock();
+        if !w.issues.contains_key(&n) {
+            return Err(ForgeError::not_found(format!("issue #{n}")));
+        }
+        let fault = w.faults.pop_front();
+        if let Some(FakeFault::ServerErrorBeforeAccept(status)) = fault {
+            return Err(ForgeError::Server {
+                status,
+                message: "injected failure".into(),
+            });
+        }
+        let now = w.tick();
+        let id = w.id();
+        let rec = CommentRec {
+            id,
+            issue: n,
+            author: self.login.clone(),
+            body: body.to_string(),
+            created: now,
+            updated: now,
+        };
+        w.comments.push(rec.clone());
+        if fault == Some(FakeFault::AcceptThenTimeout) {
+            return Err(ForgeError::Network {
+                kind: NetworkErrorKind::Timeout,
+                message: "injected timeout after the comment was stored".into(),
+            });
+        }
+        Ok(to_comment(&rec))
+    }
+}
+
+fn to_comment(c: &CommentRec) -> Comment {
+    Comment {
+        id: c.id,
+        author: c.author.clone(),
+        body: c.body.clone(),
+        created_at: timestamp(c.created),
+        updated_at: timestamp(c.updated),
+    }
+}
+
+impl Forge for FakeForge {
+    fn capabilities(&self) -> Capabilities {
+        self.hub.capabilities
+    }
+
+    fn whoami(&self) -> Result<User> {
+        Ok(User {
+            login: self.login.clone(),
+        })
+    }
+
+    fn issue_get(&self, n: u64) -> Result<Issue> {
+        let w = self.lock();
+        let rec = w.issue(n)?;
+        Ok(w.to_issue(n, rec))
+    }
+
+    fn issue_create(&self, new: &NewIssue) -> Result<Issue> {
+        let mut w = self.lock();
+        let labels: Vec<&str> = new.labels.iter().map(String::as_str).collect();
+        w.check_labels(&labels)?;
+        if let Some(m) = new.milestone {
+            w.milestone_number(&MilestoneRef::Number(m))?;
+        }
+        w.tick();
+        w.next_number += 1;
+        let n = w.next_number;
+        let rec = IssueRec {
+            title: new.title.clone(),
+            body: new.body.clone(),
+            state: IssueState::Open,
+            labels: new.labels.iter().cloned().collect(),
+            milestone: new.milestone,
+            author: self.login.clone(),
+            pr: None,
+        };
+        w.issues.insert(n, rec.clone());
+        Ok(w.to_issue(n, &rec))
+    }
+
+    fn issue_edit_body(&self, n: u64, body: &str) -> Result<()> {
+        let mut w = self.lock();
+        w.tick();
+        w.issue_mut(n)?.body = body.to_string();
+        Ok(())
+    }
+
+    fn issue_set_state(&self, n: u64, state: IssueState) -> Result<()> {
+        let mut w = self.lock();
+        w.tick();
+        w.issue_mut(n)?.state = state;
+        Ok(())
+    }
+
+    fn issue_labels(&self, n: u64, add: &[&str], remove: &[&str]) -> Result<()> {
+        let mut w = self.lock();
+        w.check_labels(add)?;
+        w.tick();
+        let rec = w.issue_mut(n)?;
+        for name in add {
+            rec.labels.insert(name.to_string());
+        }
+        for name in remove {
+            rec.labels.remove(*name);
+        }
+        Ok(())
+    }
+
+    fn issue_list(&self, q: &IssueQuery) -> Result<Vec<Issue>> {
+        let w = self.lock();
+        Ok(w.issues
+            .iter()
+            .filter(|(_, rec)| rec.pr.is_none())
+            .filter(|(_, rec)| q.state.is_none_or(|s| rec.state == s))
+            .filter(|(_, rec)| q.labels.iter().all(|l| rec.labels.contains(l)))
+            .filter(|(_, rec)| q.milestone.is_none_or(|m| rec.milestone == Some(m)))
+            .map(|(n, rec)| w.to_issue(*n, rec))
+            .collect())
+    }
+
+    fn comments(&self, n: u64) -> Result<Vec<Comment>> {
+        let w = self.lock();
+        if !w.issues.contains_key(&n) {
+            return Err(ForgeError::not_found(format!("issue #{n}")));
+        }
+        Ok(w.comments
+            .iter()
+            .filter(|c| c.issue == n)
+            .map(to_comment)
+            .collect())
+    }
+
+    fn comment_create(&self, n: u64, comment: &NewComment) -> Result<Comment> {
+        let body = comment.render();
+        idempotent::create_once(
+            &self.policy,
+            comment.event_id(),
+            || self.post_comment(n, &body),
+            |id| Ok(idempotent::find_by_event_id(self.comments(n)?, id)),
+        )
+    }
+
+    fn blockers(&self, n: u64) -> Result<Vec<u64>> {
+        let w = self.lock();
+        w.issue(n)?;
+        Ok(w.blockers
+            .get(&n)
+            .map(|b| b.iter().copied().collect())
+            .unwrap_or_default())
+    }
+
+    fn add_blocker(&self, n: u64, blocker: u64) -> Result<()> {
+        let mut w = self.lock();
+        w.issue(n)?;
+        w.issue(blocker)?;
+        if n == blocker {
+            return Err(ForgeError::invalid("an issue can't block itself"));
+        }
+        w.tick();
+        w.blockers.entry(n).or_default().insert(blocker);
+        Ok(())
+    }
+
+    fn remove_blocker(&self, n: u64, blocker: u64) -> Result<()> {
+        let mut w = self.lock();
+        w.issue(n)?;
+        w.tick();
+        if let Some(b) = w.blockers.get_mut(&n) {
+            b.remove(&blocker);
+        }
+        Ok(())
+    }
+
+    fn children(&self, parent: u64) -> Result<Vec<u64>> {
+        let w = self.lock();
+        w.issue(parent)?;
+        Ok(w.children.get(&parent).cloned().unwrap_or_default())
+    }
+
+    fn add_child(&self, parent: u64, child: u64) -> Result<()> {
+        let mut w = self.lock();
+        w.issue(parent)?;
+        w.issue(child)?;
+        if parent == child {
+            return Err(ForgeError::invalid("an issue can't be its own child"));
+        }
+        w.tick();
+        let list = w.children.entry(parent).or_default();
+        if !list.contains(&child) {
+            list.push(child);
+        }
+        Ok(())
+    }
+
+    fn milestone_get(&self, m: &MilestoneRef) -> Result<Milestone> {
+        let w = self.lock();
+        let n = w.milestone_number(m)?;
+        Ok(w.milestones[&n].clone())
+    }
+
+    fn milestone_edit(&self, m: &MilestoneRef, description: &str) -> Result<()> {
+        let mut w = self.lock();
+        let n = w.milestone_number(m)?;
+        w.tick();
+        if let Some(ms) = w.milestones.get_mut(&n) {
+            ms.description = description.to_string();
+        }
+        Ok(())
+    }
+
+    fn pr_get(&self, n: u64) -> Result<Pr> {
+        let w = self.lock();
+        let (rec, pr) = w.pr(n)?;
+        Ok(w.to_pr(n, rec, pr))
+    }
+
+    fn pr_create(&self, new: &NewPr) -> Result<Pr> {
+        let mut w = self.lock();
+        for branch in [&new.head, &new.base] {
+            if !w.branches.contains_key(branch) {
+                return Err(ForgeError::Rejected {
+                    status: 422,
+                    message: format!("branch `{branch}` does not exist"),
+                });
+            }
+        }
+        if new.head == new.base {
+            return Err(ForgeError::Rejected {
+                status: 422,
+                message: "head and base are the same branch".into(),
+            });
+        }
+        w.tick();
+        w.next_number += 1;
+        let n = w.next_number;
+        let rec = IssueRec {
+            title: new.title.clone(),
+            body: new.body.clone(),
+            state: IssueState::Open,
+            labels: BTreeSet::new(),
+            milestone: None,
+            author: self.login.clone(),
+            pr: Some(PrRec {
+                head_ref: new.head.clone(),
+                frozen_head: None,
+                base: new.base.clone(),
+                merged: false,
+            }),
+        };
+        w.issues.insert(n, rec);
+        let (rec, pr) = w.pr(n)?;
+        Ok(w.to_pr(n, rec, pr))
+    }
+
+    fn pr_edit_body(&self, n: u64, body: &str) -> Result<()> {
+        let mut w = self.lock();
+        w.pr(n)?;
+        w.tick();
+        if let Some(rec) = w.issues.get_mut(&n) {
+            rec.body = body.to_string();
+        }
+        Ok(())
+    }
+
+    fn reviews(&self, n: u64) -> Result<Vec<Review>> {
+        let w = self.lock();
+        w.pr(n)?;
+        Ok(w.reviews
+            .iter()
+            .filter(|(pr, _)| *pr == n)
+            .map(|(_, r)| r.clone())
+            .collect())
+    }
+
+    fn review_submit(&self, n: u64, review: &NewReview) -> Result<Review> {
+        let mut w = self.lock();
+        let (_, pr) = w.pr(n)?;
+        let head = w.head_sha(pr);
+        let changed = w
+            .branches
+            .get(&pr.head_ref)
+            .map(|b| b.changed.clone())
+            .unwrap_or_default();
+        for c in &review.comments {
+            match changed.get(&c.path) {
+                Some(lines) if c.line >= 1 && c.line <= *lines => {}
+                _ => {
+                    return Err(ForgeError::Rejected {
+                        status: 422,
+                        message: format!("{}:{} is not a line in the diff", c.path, c.line),
+                    });
+                }
+            }
+        }
+        w.tick();
+        let id = w.id();
+        let mut comments = Vec::new();
+        for c in &review.comments {
+            let cid = w.id();
+            comments.push(ReviewComment {
+                id: cid,
+                author: self.login.clone(),
+                path: c.path.clone(),
+                line: c.line,
+                body: c.body.clone(),
+            });
+        }
+        let state = if self.hub.capabilities.native_review_state {
+            review.state
+        } else {
+            ReviewState::Comment
+        };
+        let stored = Review {
+            id,
+            author: self.login.clone(),
+            state,
+            body: review.body.render(),
+            commit_sha: Some(head),
+            comments,
+        };
+        w.reviews.push((n, stored.clone()));
+        Ok(stored)
+    }
+
+    fn review_reply(&self, n: u64, comment_id: u64, reply: &NewComment) -> Result<ReviewComment> {
+        let mut w = self.lock();
+        w.pr(n)?;
+        let (path, line) = w
+            .reviews
+            .iter()
+            .filter(|(pr, _)| *pr == n)
+            .flat_map(|(_, r)| r.comments.iter())
+            .find(|c| c.id == comment_id)
+            .map(|c| (c.path.clone(), c.line))
+            .ok_or_else(|| ForgeError::not_found(format!("review comment {comment_id}")))?;
+        w.tick();
+        let id = w.id();
+        let created = ReviewComment {
+            id,
+            author: self.login.clone(),
+            path,
+            line,
+            body: reply.render(),
+        };
+        // A reply is filed as a one-comment review, as GitHub shows it.
+        let review_id = w.id();
+        w.reviews.push((
+            n,
+            Review {
+                id: review_id,
+                author: self.login.clone(),
+                state: ReviewState::Comment,
+                body: String::new(),
+                commit_sha: None,
+                comments: vec![created.clone()],
+            },
+        ));
+        Ok(created)
+    }
+
+    fn statuses(&self, sha: &str) -> Result<Vec<CheckStatus>> {
+        Ok(self.lock().statuses.get(sha).cloned().unwrap_or_default())
+    }
+
+    fn merge(&self, n: u64, _method: MergeMethod, expected_head: &str) -> Result<MergeResult> {
+        let mut w = self.lock();
+        let (rec, pr) = w.pr(n)?;
+        if pr.merged || rec.state == IssueState::Closed {
+            return Err(ForgeError::NotMergeable {
+                message: format!("pull request #{n} is not open"),
+            });
+        }
+        let actual = w.head_sha(pr);
+        if actual != expected_head {
+            return Err(ForgeError::HeadMoved {
+                expected: expected_head.to_string(),
+                actual,
+            });
+        }
+        let base = pr.base.clone();
+        w.tick();
+        let sha = w.sha();
+        if let Some(b) = w.branches.get_mut(&base) {
+            b.sha = sha.clone();
+        }
+        if let Some(rec) = w.issues.get_mut(&n) {
+            rec.state = IssueState::Closed;
+            if let Some(pr) = rec.pr.as_mut() {
+                pr.merged = true;
+                pr.frozen_head = Some(actual);
+            }
+        }
+        Ok(MergeResult { sha: Some(sha) })
+    }
+
+    fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<LabelsEnsured> {
+        let mut w = self.lock();
+        let mut report = LabelsEnsured::default();
+        for spec in labels {
+            let spec = LabelSpec::new(spec.name.clone(), &spec.color, spec.description.clone());
+            match w.labels.get(&spec.name) {
+                None => report.created.push(spec.name.clone()),
+                Some(existing) if *existing != spec => report.updated.push(spec.name.clone()),
+                Some(_) => continue,
+            }
+            w.labels.insert(spec.name.clone(), spec);
+        }
+        if !report.is_unchanged() {
+            w.tick();
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issues_and_prs_share_numbers_but_not_reads() {
+        let hub = FakeHub::new();
+        let agent = hub.login("agent");
+        let issue = agent
+            .issue_create(&NewIssue {
+                title: "i".into(),
+                ..NewIssue::default()
+            })
+            .unwrap();
+        hub.branch_with_commit("b", "main", "f.txt", 3).unwrap();
+        let pr = agent
+            .pr_create(&NewPr {
+                title: "p".into(),
+                body: String::new(),
+                head: "b".into(),
+                base: "main".into(),
+            })
+            .unwrap();
+        assert_eq!(pr.number, issue.number + 1);
+        assert!(matches!(
+            agent.issue_get(pr.number),
+            Err(ForgeError::NotFound { .. })
+        ));
+        assert!(matches!(
+            agent.pr_get(issue.number),
+            Err(ForgeError::NotFound { .. })
+        ));
+        assert_eq!(agent.issue_list(&IssueQuery::default()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unknown_labels_and_milestones_are_rejected() {
+        let agent = FakeHub::new().login("agent");
+        let err = agent
+            .issue_create(&NewIssue {
+                labels: vec!["nope".into()],
+                ..NewIssue::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, ForgeError::Rejected { status: 422, .. }));
+        let err = agent
+            .issue_create(&NewIssue {
+                milestone: Some(9),
+                ..NewIssue::default()
+            })
+            .unwrap_err();
+        assert!(matches!(err, ForgeError::NotFound { .. }));
+    }
+
+    #[test]
+    fn a_pushed_head_moves_the_pr() {
+        let hub = FakeHub::new();
+        let agent = hub.login("agent");
+        let first = hub.branch_with_commit("b", "main", "f", 2).unwrap();
+        let pr = agent
+            .pr_create(&NewPr {
+                title: "p".into(),
+                body: String::new(),
+                head: "b".into(),
+                base: "main".into(),
+            })
+            .unwrap();
+        let second = hub.push_commit("b").unwrap();
+        let err = agent
+            .merge(pr.number, MergeMethod::Squash, &first)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ForgeError::HeadMoved {
+                expected: first,
+                actual: second.clone()
+            }
+        );
+        agent
+            .merge(pr.number, MergeMethod::Squash, &second)
+            .unwrap();
+        assert!(matches!(
+            agent.merge(pr.number, MergeMethod::Squash, &second),
+            Err(ForgeError::NotMergeable { .. })
+        ));
+    }
+
+    #[test]
+    fn only_the_author_edits_a_comment() {
+        let hub = FakeHub::new();
+        let agent = hub.login("agent");
+        let n = agent.issue_create(&NewIssue::default()).unwrap().number;
+        let c = agent.comment_create(n, &NewComment::plain("x")).unwrap();
+        assert!(hub.edit_comment("reviewer", c.id, "y").is_err());
+        hub.edit_comment("agent", c.id, "y").unwrap();
+    }
+
+    #[test]
+    fn github_like_hub_stores_comment_reviews() {
+        let hub = FakeHub::with_capabilities(Capabilities {
+            native_review_state: false,
+            native_sub_issues: true,
+        });
+        let agent = hub.login("bot");
+        hub.branch_with_commit("b", "main", "f", 2).unwrap();
+        let pr = agent
+            .pr_create(&NewPr {
+                title: "p".into(),
+                body: String::new(),
+                head: "b".into(),
+                base: "main".into(),
+            })
+            .unwrap();
+        let review = agent
+            .review_submit(
+                pr.number,
+                &NewReview {
+                    body: NewComment::plain("r"),
+                    state: ReviewState::Approve,
+                    comments: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(review.state, ReviewState::Comment);
+    }
+}

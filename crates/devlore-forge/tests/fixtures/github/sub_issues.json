@@ -1,0 +1,55 @@
+[
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/issues/13",
+    "status": 200,
+    "body": {
+      "id": 3000013, "number": 13, "title": "Child one", "body": "", "state": "open",
+      "labels": [], "milestone": null, "user": {"login": "devlore-bot"}
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/repos/octo/devlore-scratch/issues/12/sub_issues",
+    "status": 201,
+    "body": {
+      "id": 3000012, "number": 12, "title": "Parent", "body": "", "state": "open",
+      "labels": [], "milestone": null, "user": {"login": "devlore-bot"}
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/repos/octo/devlore-scratch/issues",
+    "status": 201,
+    "body": {
+      "id": 3000014, "number": 14, "title": "Child two", "body": "", "state": "open",
+      "labels": [], "milestone": null, "user": {"login": "devlore-bot"}
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/repos/octo/devlore-scratch/issues/12/sub_issues",
+    "status": 201,
+    "body": {
+      "id": 3000012, "number": 12, "title": "Parent", "body": "", "state": "open",
+      "labels": [], "milestone": null, "user": {"login": "devlore-bot"}
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/issues/12/sub_issues?per_page=100",
+    "status": 200,
+    "body": [
+      {
+        "id": 3000013, "number": 13, "title": "Child one", "body": "", "state": "open",
+        "labels": [], "milestone": null, "user": {"login": "devlore-bot"},
+        "repository_url": "https://api.github.com/repos/octo/devlore-scratch"
+      },
+      {
+        "id": 3000014, "number": 14, "title": "Child two", "body": "", "state": "open",
+        "labels": [], "milestone": null, "user": {"login": "devlore-bot"},
+        "repository_url": "https://api.github.com/repos/octo/devlore-scratch"
+      }
+    ]
+  }
+]

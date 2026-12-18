@@ -22,6 +22,17 @@ serde_json = "1"
 sha2 = "0.11"
 proptest = "1"
 tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+# Blocking client only (no async runtime in devlore's own code), rustls TLS.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls", "http2", "charset", "system-proxy"] }
+# apple-native on macOS; on Linux the Secret Service over pure-Rust zbus, so
+# no libdbus headers are needed to build.
+keyring = { version = "3", features = ["apple-native", "async-secret-service", "async-io", "crypto-rust"] }
+url = "2"
+time = { version = "0.3", features = ["parsing", "formatting", "macros", "serde"] }
+ulid = "1"
+base64 = "0.22"
+rpassword = "7"
 
 # The profile that 'dist' will build with
 [profile.dist]

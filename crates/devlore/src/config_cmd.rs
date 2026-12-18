@@ -31,6 +31,8 @@ pub enum Failure {
     Message(String),
     /// Already rendered, `error: ` included.
     Rendered(String),
+    /// Already reported on stdout; exit 1 and print nothing more.
+    Silent,
 }
 
 impl From<config::ConfigError> for Failure {
@@ -202,7 +204,7 @@ impl FsPresets {
     }
 }
 
-fn resolve(flags: Vec<String>) -> Result<Resolved, Failure> {
+pub fn resolve(flags: Vec<String>) -> Result<Resolved, Failure> {
     let (inputs, presets) = gather(flags)?;
     Ok(config::resolve(&inputs, &presets)?)
 }

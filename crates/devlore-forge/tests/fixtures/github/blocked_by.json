@@ -1,0 +1,50 @@
+[
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/issues/41",
+    "status": 200,
+    "body": {
+      "id": 2000123, "number": 41, "title": "Blocker", "body": null, "state": "open",
+      "labels": [], "milestone": null, "user": {"login": "devlore-bot"},
+      "repository_url": "https://api.github.com/repos/octo/devlore-scratch"
+    }
+  },
+  {
+    "method": "POST",
+    "path": "/repos/octo/devlore-scratch/issues/42/dependencies/blocked_by",
+    "status": 201,
+    "body": {
+      "id": 2000124, "number": 42, "title": "Blocked", "body": null, "state": "open",
+      "labels": [], "milestone": null, "user": {"login": "devlore-bot"},
+      "repository_url": "https://api.github.com/repos/octo/devlore-scratch"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/issues/42/dependencies/blocked_by?per_page=100",
+    "status": 200,
+    "body": [
+      {
+        "id": 2000123, "number": 41, "title": "Blocker", "body": null, "state": "open",
+        "labels": [], "milestone": null, "user": {"login": "devlore-bot"},
+        "repository_url": "https://api.github.com/repos/octo/devlore-scratch"
+      }
+    ]
+  },
+  {
+    "method": "DELETE",
+    "path": "/repos/octo/devlore-scratch/issues/42/dependencies/blocked_by/2000123",
+    "status": 200,
+    "body": {
+      "id": 2000124, "number": 42, "title": "Blocked", "body": null, "state": "open",
+      "labels": [], "milestone": null, "user": {"login": "devlore-bot"},
+      "repository_url": "https://api.github.com/repos/octo/devlore-scratch"
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/issues/42/dependencies/blocked_by?per_page=100",
+    "status": 200,
+    "body": []
+  }
+]

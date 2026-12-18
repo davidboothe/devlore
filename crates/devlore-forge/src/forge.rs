@@ -1,0 +1,128 @@
+//! The `Forge` trait: everything devlore does on a forge, by issue and PR
+//! number (forge.md, "The `Forge` trait").
+
+use crate::comment::NewComment;
+use crate::error::Result;
+use crate::types::{
+    Capabilities, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec, LabelsEnsured,
+    MergeMethod, MergeResult, Milestone, MilestoneRef, NewIssue, NewPr, NewReview, Pr, Review,
+    ReviewComment, User,
+};
+
+/// One forge account acting on one repository.
+///
+/// A handle acts as exactly one account: the identity whose token it holds.
+/// devlore makes one handle per identity (on Gitea, `agent` and `reviewer`
+/// are different accounts; on GitHub, every identity's handle holds the
+/// machine account's token and the comment header names the actor).
+///
+/// Every call is synchronous and takes issue and PR **numbers**. Backends
+/// translate to whatever the forge needs (GitHub's global ids) and cache
+/// those lookups for the life of the handle.
+///
+/// Writes that carry an event id are idempotent: see
+/// [`Forge::comment_create`].
+pub trait Forge {
+    /// What this backend does natively.
+    fn capabilities(&self) -> Capabilities;
+
+    /// The account this handle acts as. `devlore auth check` calls this.
+    fn whoami(&self) -> Result<User>;
+
+    // Issues
+
+    /// An issue's title, body, state, labels, milestone and author. A PR's
+    /// number is `NotFound`.
+    fn issue_get(&self, n: u64) -> Result<Issue>;
+    /// Creates an issue authored by this handle's account.
+    fn issue_create(&self, new: &NewIssue) -> Result<Issue>;
+    /// Replaces an issue's body.
+    fn issue_edit_body(&self, n: u64, body: &str) -> Result<()>;
+    /// Closes or reopens an issue.
+    fn issue_set_state(&self, n: u64, state: IssueState) -> Result<()>;
+    /// Adds and removes labels by name. Adding a label the issue has, or
+    /// removing one it lacks, is not an error. Every added label must exist.
+    fn issue_labels(&self, n: u64, add: &[&str], remove: &[&str]) -> Result<()>;
+    /// Issues matching `q`, every page, oldest first. PRs are left out.
+    fn issue_list(&self, q: &IssueQuery) -> Result<Vec<Issue>>;
+    /// An issue's or PR's conversation comments, every page, oldest first.
+    fn comments(&self, n: u64) -> Result<Vec<Comment>>;
+    /// Posts a comment on an issue or PR, rendered with
+    /// [`NewComment::render`].
+    ///
+    /// When the comment carries an event id and the POST fails ambiguously
+    /// (timeout, connection reset, 5xx), the backend lists recent comments
+    /// and returns the one carrying that id instead of posting again
+    /// ([`crate::idempotent::create_once`]). The common path costs no extra
+    /// request.
+    fn comment_create(&self, n: u64, comment: &NewComment) -> Result<Comment>;
+
+    /// Adds labels to an issue. Shorthand for [`Forge::issue_labels`].
+    fn labels_add(&self, n: u64, labels: &[&str]) -> Result<()> {
+        self.issue_labels(n, labels, &[])
+    }
+    /// Removes labels from an issue. Shorthand for [`Forge::issue_labels`].
+    fn labels_remove(&self, n: u64, labels: &[&str]) -> Result<()> {
+        self.issue_labels(n, &[], labels)
+    }
+
+    // Relationships
+
+    /// The issues blocking `n`, ascending.
+    fn blockers(&self, n: u64) -> Result<Vec<u64>>;
+    /// Records "`n` is blocked by `blocker`". Adding an existing edge is
+    /// not an error.
+    fn add_blocker(&self, n: u64, blocker: u64) -> Result<()>;
+    /// Removes "`n` is blocked by `blocker`". Removing a missing edge is not
+    /// an error.
+    fn remove_blocker(&self, n: u64, blocker: u64) -> Result<()>;
+    /// `parent`'s children, in the order they were added.
+    fn children(&self, parent: u64) -> Result<Vec<u64>>;
+    /// Makes `child` a child of `parent`: a native sub-issue on GitHub, a
+    /// `- [ ] #child` task list entry in the parent's body on Gitea. Adding
+    /// an existing child is not an error.
+    fn add_child(&self, parent: u64, child: u64) -> Result<()>;
+
+    // Milestones
+
+    fn milestone_get(&self, m: &MilestoneRef) -> Result<Milestone>;
+    /// Replaces a milestone's description.
+    fn milestone_edit(&self, m: &MilestoneRef, description: &str) -> Result<()>;
+
+    // Pull requests
+
+    /// A PR's head SHA, base, body, state and mergeable flag.
+    fn pr_get(&self, n: u64) -> Result<Pr>;
+    fn pr_create(&self, new: &NewPr) -> Result<Pr>;
+    /// Replaces a PR's body.
+    fn pr_edit_body(&self, n: u64, body: &str) -> Result<()>;
+    /// A PR's submitted reviews, oldest first, each with its inline
+    /// comments.
+    fn reviews(&self, n: u64) -> Result<Vec<Review>>;
+    /// Submits a review as this handle's account, at the PR's current head.
+    /// Where the account can't set native states
+    /// ([`Capabilities::native_review_state`] is false) it is a `Comment`
+    /// review; the verdict lives in the event.
+    ///
+    /// Once the review is posted the call succeeds: if its inline comments
+    /// can't be read back, it returns the ones it sent with id 0 (not known
+    /// yet; [`Forge::reviews`] reads the real ids).
+    fn review_submit(&self, n: u64, review: &NewReview) -> Result<Review>;
+    /// Replies to an inline review comment, on the same file, side and
+    /// line.
+    fn review_reply(&self, n: u64, comment_id: u64, reply: &NewComment) -> Result<ReviewComment>;
+    /// The latest CI status for each name on a commit. A state the backend
+    /// doesn't know reads as [`CheckState::Error`](crate::CheckState::Error)
+    /// rather than failing the whole call.
+    fn statuses(&self, sha: &str) -> Result<Vec<CheckStatus>>;
+    /// Merges a PR, but only if its head is still `expected_head`: otherwise
+    /// it fails with [`ForgeError::HeadMoved`](crate::ForgeError::HeadMoved)
+    /// and the PR stays open.
+    fn merge(&self, n: u64, method: MergeMethod, expected_head: &str) -> Result<MergeResult>;
+
+    // Labels
+
+    /// Creates missing labels and updates ones whose color or description
+    /// differ. Labels not in `labels` are left alone.
+    fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<LabelsEnsured>;
+}

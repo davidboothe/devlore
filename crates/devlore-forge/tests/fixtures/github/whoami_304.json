@@ -1,0 +1,8 @@
+[
+  {
+    "method": "GET",
+    "path": "/user",
+    "status": 304,
+    "headers": {"etag": "\"a1b2c3d4e5f6\""}
+  }
+]

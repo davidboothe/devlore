@@ -48,7 +48,7 @@ Every key is either **shared** or **personal**. This is the rule that keeps poli
 | Kind | Examples | Allowed in layers |
 | --- | --- | --- |
 | **Shared** (team policy) | `forge.*`, `identities.*`, `merge.*`, `spec.*`, `workflow.*`, `labels.*`, `assets.*` | 1 to 3 only |
-| **Personal** | `roles.*.agent`, `roles.*.via`, `launcher`, `presence`, `agents.*`, `auth.*`, `paths.*`, `ports.*`, `orca.*` | Any |
+| **Personal** | `roles.*.agent`, `roles.*.via`, `launcher`, `presence`, `agents.*`, `auth.*`, `human.*`, `paths.*`, `ports.*`, `orca.*` | Any |
 
 Setting a shared key at layers 4 to 6 is an error, and the error names the key and the layer.
 
@@ -147,6 +147,7 @@ Top-level keys:
 | `paths` | personal | `cache`, `worktrees` (where the `local` launcher puts issue worktrees) |
 | `docker` | shared | `compose_prefix` |
 | `auth` | personal | Token sources per identity (env var name, keychain entry, file) — never the token itself |
+| `human` | personal | You, the human: `user` (your forge login) and your token's sources `env`, `keychain`, `file` (as in `auth`). Not an identity: agents never act as the human ([forge.md](forge.md#the-human)) |
 
 `roles` mixes kinds: `agent` and `via` are personal, while `extension` is shared, because it changes what the role does.
 
@@ -186,7 +187,10 @@ roles:
 auth:
   gitea/agent:    { keychain: devlore-fynix-agent }
   gitea/reviewer: { keychain: devlore-fynix-reviewer }
+human: { user: david }   # your own forge login; see forge.md, "The human"
 ```
+
+`human` is personal like `auth`: each developer names their own account, so it belongs in the user file (or `.devlore/config.local.yaml`), not the committed one.
 
 ## Validation and tooling
 

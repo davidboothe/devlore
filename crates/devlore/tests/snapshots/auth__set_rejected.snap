@@ -1,0 +1,10 @@
+---
+source: crates/devlore/tests/auth.rs
+expression: "scene.session(\"devlore auth set reviewer\", &out)"
+---
+$ devlore auth set reviewer
+Token for identity `reviewer` on gitea http://fynix-dev:3000 (input hidden):
+Checking… failed.
+error: 401 Unauthorized: token rejected; nothing was stored
+$ echo $?
+1

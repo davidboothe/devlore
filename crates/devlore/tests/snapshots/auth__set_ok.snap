@@ -1,0 +1,10 @@
+---
+source: crates/devlore/tests/auth.rs
+expression: "scene.session(\"devlore auth set agent\", &out)"
+---
+$ devlore auth set agent
+Token for identity `agent` on gitea http://fynix-dev:3000 (input hidden):
+Checking… authenticated as `agent`.
+Stored in the test keychain <keychain> as `devlore-fynix-agent`.
+$ echo $?
+0

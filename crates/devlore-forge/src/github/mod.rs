@@ -75,6 +75,9 @@ use wire::{
     GhPermission, GhPull, GhReview, GhReviewComment, GhStatus, GhUser,
 };
 
+/// The most files GitHub's compare lists.
+const COMPARE_FILES_CAP: usize = 300;
+
 /// GitHub's REST API base URL.
 pub const API_URL: &str = "https://api.github.com";
 
@@ -704,8 +707,17 @@ impl Forge for GitHubForge {
             path.push_str(&format!("&base={}", segment(base)));
         }
         let pulls: Vec<GhPull> = self.get_all(&self.repo_path(&path))?;
+        // Only PRs whose head is in this repository: a fork's branch may
+        // carry any name (`milestone/v1`, `main`).
+        let this = self.repo_slug();
         let mut out: Vec<Pr> = pulls
             .into_iter()
+            .filter(|p| {
+                p.head
+                    .repo
+                    .as_ref()
+                    .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&this))
+            })
             .map(GhPull::into_pr)
             .filter(|p| q.head.as_ref().is_none_or(|h| *h == p.head_ref))
             .filter(|p| q.base.as_ref().is_none_or(|b| *b == p.base))
@@ -977,9 +989,16 @@ impl Forge for GitHubForge {
             .flatten()
             .filter_map(|f| f["filename"].as_str().map(str::to_string))
             .collect();
+        // GitHub lists at most 300 files, and only on the first page: a
+        // list that long may be cut short.
+        let truncated = files.len() >= COMPARE_FILES_CAP;
         files.sort();
         files.dedup();
-        Ok(Compare { ahead_by, files })
+        Ok(Compare {
+            ahead_by,
+            files,
+            truncated,
+        })
     }
 
     /// `POST /merges` with the expected head's SHA as `head`, so exactly

@@ -1460,3 +1460,82 @@ fn start_and_configure_are_refused_in_a_launched_run_and_deps_submit_is_not() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("Sequenced: #{a}")));
 }
+
+/// A run that outlives its issue (closed while the run is live) still
+/// counts against `max_parallel_issues`.
+#[test]
+fn a_live_run_of_a_closed_issue_still_counts_against_the_cap() {
+    let s = Setup::new(2, "human");
+    let a = s.issue("A");
+    let b = s.issue("B");
+    s.start();
+    success(s.deps(json!([])));
+    s.tick();
+    assert!(s.live(a) && s.live(b));
+    s.agent().issue_set_state(a, IssueState::Closed).unwrap();
+    let c = s.issue("C");
+    let d = s.issue("D");
+    success(s.deps(json!([])));
+    let report = s.tick();
+    assert!(!s.live(c) && !s.live(d), "{:#?}", report.lines);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|l| l.contains(&format!("#{c} next: developer build → queued"))),
+        "{:#?}",
+        report.lines
+    );
+    s.release();
+    s.wait_stopped(&[a, b]);
+}
+
+/// `start` adopts an unrecorded `milestone/<slug>` only when it has nothing
+/// main lacks: the milestone starts at main's head.
+#[test]
+fn start_refuses_an_unrecorded_branch_with_commits_main_lacks() {
+    let s = Setup::new(2, "human");
+    s.hub()
+        .branch_with_commit(BRANCH, "main", "planted.ts", 3)
+        .unwrap();
+    let policy = |forge: &dyn Forge, b: &str, t: Option<&str>| s.policy(forge, b, t);
+    let refused = failure(milestone_cmd::start(&s.agent(), &policy, M));
+    assert!(
+        refused.contains("already exists with 1 commit main lacks"),
+        "{refused}"
+    );
+    let ms = s
+        .agent()
+        .milestone_get(&MilestoneRef::Number(s.milestone))
+        .unwrap();
+    assert_eq!(read_block(&ms.description), BlockRead::Absent);
+}
+
+/// An issue PR can't come from the default branch or a milestone branch,
+/// where it would pose as the sync PR or the milestone PR.
+#[test]
+fn pr_open_refuses_a_head_on_main_or_a_milestone_branch() {
+    let s = Setup::new(2, "human");
+    let n = s.issue("Export campaign");
+    s.start();
+    s.hub()
+        .branch_with_commit("milestone/other", BRANCH, "x.ts", 3)
+        .unwrap();
+    let policy = |forge: &dyn Forge, b: &str, t: Option<&str>| s.policy(forge, b, t);
+    for head in ["main", "milestone/other", BRANCH] {
+        let r = failure(build_cmd::pr_open(
+            &s.agent(),
+            &s.config,
+            &policy,
+            n,
+            head,
+            None,
+            None,
+        ));
+        assert!(
+            r.contains("never the default branch or a milestone branch"),
+            "{head}: {r}"
+        );
+    }
+    assert!(s.agent().pr_list(&PrQuery::default()).unwrap().is_empty());
+}

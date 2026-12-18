@@ -846,6 +846,19 @@ pub fn pr_open(
     if branch.is_empty() {
         return Err(fail("no branch to open the PR from: pass --branch"));
     }
+    // An issue PR never comes from the default branch or a milestone
+    // branch: it would pose as the sync PR or the milestone PR. The prefix
+    // is the default branch's, as for targets.
+    let default = &g.target.default_branch;
+    let text = agent.file_get(default, CONFIG_PATH).map_err(forge_err)?;
+    let default_policy = policy(agent, default, text.as_deref())?;
+    let prefix = devlore_core::milestone::prefix(&default_policy);
+    if branch == default || (!prefix.is_empty() && branch.starts_with(prefix)) {
+        return Err(fail(format!(
+            "the PR's branch is `{branch}`: an issue PR comes from the issue's task branch, \
+             never the default branch or a milestone branch (`{prefix}…`); nothing was opened"
+        )));
+    }
     // The target is derived from forge state (the issue's milestone and
     // its recorded, checked branch), never chosen by the caller: `--base`
     // may only name it.

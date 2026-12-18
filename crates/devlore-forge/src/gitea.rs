@@ -1077,12 +1077,22 @@ impl Forge for GiteaForge {
 
     fn pr_list(&self, q: &PrQuery) -> Result<Vec<Pr>> {
         // Gitea's list filters by state only: head and base are matched
-        // here, on this repository's branches.
+        // here, and only PRs whose head is in this repository count (a PR
+        // from a fork, or whose head repository is gone, never does).
         let state = if q.open_only { "open" } else { "all" };
         let raw: Vec<RawPr> = self.get_all(&format!("/pulls?state={state}"))?;
+        let this = format!("{}/{}", self.owner, self.repo);
         let mut out = Vec::new();
         for pr in raw {
-            if q.head.as_ref().is_some_and(|h| *h != pr.head.name)
+            // Only PRs from this repository's own branches: a fork's
+            // branch may carry any name (`milestone/v1`, `main`).
+            let own = pr
+                .head
+                .repo
+                .as_ref()
+                .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&this));
+            if !own
+                || q.head.as_ref().is_some_and(|h| *h != pr.head.name)
                 || q.base.as_ref().is_some_and(|b| *b != pr.base.name)
             {
                 continue;
@@ -1315,6 +1325,7 @@ impl Forge for GiteaForge {
         Ok(Compare {
             ahead_by: raw.total_commits,
             files: files.into_iter().collect(),
+            truncated: false,
         })
     }
 
@@ -1906,6 +1917,15 @@ struct RawBranch {
     name: String,
     #[serde(default, deserialize_with = "nullable")]
     sha: String,
+    /// The repository the branch is in: a fork's, for a PR from a fork.
+    #[serde(default)]
+    repo: Option<RawFullName>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFullName {
+    #[serde(default, deserialize_with = "nullable")]
+    full_name: String,
 }
 
 #[derive(Debug, Deserialize)]

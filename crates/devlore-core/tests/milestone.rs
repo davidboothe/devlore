@@ -102,9 +102,12 @@ fn input(issues: Vec<IssueInput>, max: usize) -> TickInput {
         ahead: 1,
         upstream_head: "mainhead".into(),
         upstream_files: Vec::new(),
+        upstream_files_truncated: false,
         sync_by_agent: true,
         issues,
         outside_blockers: BTreeMap::new(),
+        other_live: 0,
+        runs_unknown: false,
         milestone_pr: None,
         merged_pr: None,
     }
@@ -739,7 +742,7 @@ fn milestone_events_count_only_from_their_identity_and_unedited() {
         ],
         &trust,
     );
-    assert!(!m.sequenced && m.requests.is_empty() && m.reviews.is_empty());
+    assert!(!m.sequenced_in(1) && m.requests.is_empty() && m.reviews.is_empty());
     let m = marks(
         &[
             c("agent", seq, false),
@@ -748,7 +751,9 @@ fn milestone_events_count_only_from_their_identity_and_unedited() {
         ],
         &trust,
     );
-    assert!(m.sequenced);
+    assert!(m.sequenced_in(1));
+    // Sequenced in milestone 1, not in another one it moves to.
+    assert!(!m.sequenced_in(2));
     assert_eq!(m.requests, ["k"]);
     assert_eq!(m.review_at("h"), Some(IntegrationVerdict::Passed));
     assert_eq!(m.review_at("other"), None);
@@ -767,5 +772,68 @@ fn the_runner_merges_main_into_the_milestone_branch_only_when_its_merger_is_agen
             .actions
             .iter()
             .any(|a| matches!(a, TickAction::SyncUpstream { .. }))
+    );
+}
+
+#[test]
+fn runs_of_closed_and_unreadable_issues_count_against_the_cap() {
+    // A closed issue whose run is still live.
+    let mut done = closed(41, "a", 55);
+    done.live = Some(live("developer", Some("fix")));
+    let mut i = input(vec![done, ready(42, "b", &[]), ready(43, "c", &[])], 2);
+    let plan = tick(&i);
+    assert_eq!(plan.live, 1);
+    assert_eq!(
+        starts(&plan.actions),
+        [(42, Role::Developer, Some(Mode::Build))]
+    );
+    assert!(matches!(status(&plan, 43), IssueStatus::Queued(_)));
+    // And one in the worktree of an issue that couldn't be read.
+    i.other_live = 1;
+    let plan = tick(&i);
+    assert_eq!(plan.live, 2);
+    assert!(starts(&plan.actions).is_empty());
+    // A worktree whose run can't be checked: nothing starts.
+    i.other_live = 0;
+    i.issues[0].live = None;
+    i.runs_unknown = true;
+    let plan = tick(&i);
+    assert!(starts(&plan.actions).is_empty(), "{plan:#?}");
+    assert!(matches!(status(&plan, 42), IssueStatus::Queued(_)));
+}
+
+#[test]
+fn a_cut_short_list_of_mains_files_holds_the_sync_for_every_open_pr() {
+    let mut a = ready(42, "Export", &[]);
+    a.pr = Some(pr(57, PrState::Open, &["app/export.ts"]));
+    let mut i = input(vec![a], 2);
+    i.behind = 900;
+    i.upstream_files = vec!["README.md".into()];
+    i.upstream_files_truncated = true;
+    let plan = tick(&i);
+    assert!(matches!(plan.sync, SyncStatus::Held { .. }), "{plan:#?}");
+}
+
+#[test]
+fn a_milestone_pr_with_open_fix_issues_waits_for_them_before_its_review() {
+    let mut i = input(
+        vec![
+            closed(41, "a", 55),
+            ready(46, "Fix: one export helper", &[]),
+        ],
+        2,
+    );
+    i.milestone_pr = Some(MilestonePr {
+        number: 70,
+        head: "new".into(),
+        review: None,
+        live: None,
+        requests: Vec::new(),
+    });
+    let plan = tick(&i);
+    assert_eq!(plan.milestone_pr, PrStatus::WaitingOnIssues { pr: 70 });
+    assert_eq!(
+        starts(&plan.actions),
+        [(46, Role::Developer, Some(Mode::Build))]
     );
 }

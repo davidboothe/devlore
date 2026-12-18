@@ -341,8 +341,9 @@ impl Payload for IntegrationReview {
 /// `integration_review` from the reviewer identity, none edited.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Marks {
-    /// A `sequence` event: the sequencer's edges were recorded.
-    pub sequenced: bool,
+    /// The milestones whose `sequence` event is here: the sequencer's
+    /// edges were recorded for the issue in each ([`Marks::sequenced_in`]).
+    pub sequenced: Vec<u64>,
     /// The `run_request` keys, oldest first.
     pub requests: Vec<String>,
     /// The latest `issue_closed`.
@@ -352,6 +353,12 @@ pub struct Marks {
 }
 
 impl Marks {
+    /// Whether the sequencer ordered the issue in milestone `number`: an
+    /// issue moved to another milestone is sequenced there afresh.
+    pub fn sequenced_in(&self, number: u64) -> bool {
+        self.sequenced.contains(&number)
+    }
+
     /// The latest integration review at `head`.
     pub fn review_at(&self, head: &str) -> Option<IntegrationVerdict> {
         self.reviews
@@ -379,8 +386,8 @@ pub fn marks(comments: &[Comment], trust: &Trust) -> Marks {
                 }
             }
             EventKind::Sequence if trust.is_agent(&c.author) => {
-                if Sequence::from_event(&event).is_ok() {
-                    m.sequenced = true;
+                if let Ok(e) = Sequence::from_event(&event) {
+                    m.sequenced.push(e.milestone);
                 }
             }
             EventKind::RunRequest if trust.is_agent(&c.author) => {
@@ -664,7 +671,8 @@ pub struct IssueInput {
     pub next: Action,
     pub stage: Stage,
     pub pr: Option<IssuePr>,
-    /// The run live in its worktree.
+    /// The run live in its worktree (also for a closed issue: a run can
+    /// outlive its issue, and still counts against the cap).
     pub live: Option<LiveRun>,
     /// Its `run_request` keys.
     pub requests: Vec<String>,
@@ -701,6 +709,9 @@ pub struct TickInput {
     pub upstream_head: String,
     /// The files the default branch changed since the merge base.
     pub upstream_files: Vec<String>,
+    /// The forge cut `upstream_files` short: every open PR counts as
+    /// touching them (fail closed: hold the sync).
+    pub upstream_files_truncated: bool,
     /// The merger for the milestone branch, as its rule, the milestone's
     /// setting and `allow_agent_when` resolve it, is `agent`: the runner
     /// may merge the default branch into it. Otherwise a human does.
@@ -708,6 +719,12 @@ pub struct TickInput {
     pub issues: Vec<IssueInput>,
     /// Blockers outside the milestone: whether each is closed.
     pub outside_blockers: BTreeMap<u64, bool>,
+    /// Live runs in the worktrees of milestone issues not in `issues`
+    /// (issues whose state couldn't be read): they count against the cap.
+    pub other_live: usize,
+    /// Whether some milestone worktree's run couldn't be checked: then no
+    /// run starts this tick (fail closed on the cap).
+    pub runs_unknown: bool,
     /// The open milestone PR.
     pub milestone_pr: Option<MilestonePr>,
     /// A milestone PR that already merged into the default branch.
@@ -853,6 +870,11 @@ pub enum PrStatus {
     Empty,
     /// It opens this tick.
     Opening,
+    /// Open while issues remain (fix issues the integration review asked
+    /// for): its review runs again once every issue is closed.
+    WaitingOnIssues {
+        pr: u64,
+    },
     /// Its integration review is running.
     Reviewing {
         pr: u64,
@@ -971,7 +993,11 @@ pub fn tick(input: &TickInput) -> TickPlan {
         Some(i) => !i.open || merged_here(i),
         None => input.outside_blockers.get(&n).copied().unwrap_or(false),
     };
+    // Every live run in the milestone's worktrees counts against the cap:
+    // open issues', closed issues' (a run can outlive its issue) and those
+    // of issues whose state couldn't be read (`other_live`).
     let live = input.issues.iter().filter(|i| i.live.is_some()).count()
+        + input.other_live
         + usize::from(
             input
                 .milestone_pr
@@ -991,7 +1017,8 @@ pub fn tick(input: &TickInput) -> TickPlan {
                 && pr.state == PrState::Open
                 && pr.base == input.branch
                 && !pr.has_upstream
-                && pr.files.iter().any(|f| upstream_files.contains(f.as_str()))
+                && (input.upstream_files_truncated
+                    || pr.files.iter().any(|f| upstream_files.contains(f.as_str())))
             {
                 held.push((i.number, pr.number));
             }
@@ -1248,6 +1275,7 @@ pub fn tick(input: &TickInput) -> TickPlan {
                 pr: pr.number,
                 head: pr.head.clone(),
             },
+            None if !all_closed => PrStatus::WaitingOnIssues { pr: pr.number },
             None => match &pr.live {
                 Some(run) => PrStatus::Reviewing {
                     pr: pr.number,
@@ -1289,7 +1317,13 @@ pub fn tick(input: &TickInput) -> TickPlan {
 
     // At most `max_parallel_issues` runs live at once.
     starts.sort_by_key(|(priority, n, _)| (*priority, *n));
-    let mut slots = input.max_parallel.saturating_sub(live);
+    // When some worktree's run couldn't be checked, nothing starts: the
+    // cap can't be known to hold.
+    let mut slots = if input.runs_unknown {
+        0
+    } else {
+        input.max_parallel.saturating_sub(live)
+    };
     let mut milestone_pr = milestone_pr;
     for (_, _, s) in starts {
         let queued = slots == 0;
@@ -1434,10 +1468,14 @@ pub fn pr_line(status: &PrStatus, default_branch: &str) -> Option<String> {
         ),
         PrStatus::Changes { pr, head } => format!(
             "Milestone PR #{pr} into {default_branch}: the integration review at {} asked \
-             for changes · waiting on you",
+             for changes: file the fix issues it proposes into the milestone · waiting on you",
             short(head, 7)
         ),
         PrStatus::Merged { pr } => format!("Milestone PR #{pr} merged into {default_branch}"),
+        PrStatus::WaitingOnIssues { pr } => format!(
+            "Milestone PR #{pr} into {default_branch}: its integration review runs again once \
+             every issue is closed"
+        ),
     })
 }
 

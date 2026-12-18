@@ -33,7 +33,7 @@ A problem is a finding only when the merged whole is wrong. Say which issues it 
 
 ## Submit
 
-Your result goes to devlore only through one command, never through your chat or your final message. Write your notes as markdown: for `passed`, what you checked; for `changes`, each problem with the issues and files it involves, and what would fix it. Pass the head you reviewed with `--head`: if the milestone PR moved while you worked, devlore refuses and records nothing.
+Your result goes to devlore only through one command, never through your chat or your final message. Write your notes as markdown: for `passed`, what you checked; for `changes`, each problem with the issues and files it involves, and what would fix it, written as a **proposed fix issue** (a title and what it must do). You don't file issues yourself: the human reads your proposals and files the fix issues into the milestone, and the runner builds them like any other issue. Pass the head you reviewed with `--head`: if the milestone PR moved while you worked, devlore refuses and records nothing.
 
 `--verdict` is `passed` when the merged changes fit together and the checks pass, and `changes` otherwise.
 

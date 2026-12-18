@@ -200,7 +200,28 @@ pub fn start(agent: &dyn Forge, policy: PolicyFn<'_>, arg: &str) -> Result<Outpu
         )));
     }
     let (sha, how) = match agent.branch_get(&branch).map_err(forge_err)? {
-        Some(b) => (b.sha, "already existed".to_string()),
+        // Recorded already: `start` ran before.
+        Some(b) if block.branch.is_some() => (b.sha, "already existed".to_string()),
+        // A branch of that name nobody recorded: adopt it only when it has
+        // nothing the default branch lacks, so the milestone starts at the
+        // default branch's work and no one else's.
+        Some(b) => {
+            let extra = agent
+                .compare(&base.default_branch, &branch)
+                .map_err(forge_err)?
+                .ahead_by;
+            if extra > 0 {
+                return Err(fail(format!(
+                    "branch `{branch}` already exists with {extra} commit{} {} lacks: \
+                     milestone `{}` doesn't start on it. Remove or rename the branch, then run \
+                     `devlore milestone start {slug}` again",
+                    if extra == 1 { "" } else { "s" },
+                    base.default_branch,
+                    ms.title
+                )));
+            }
+            (b.sha, "already existed".to_string())
+        }
         None => {
             let made = agent
                 .branch_create(&branch, &BranchStart::From(base.default_branch.clone()))
@@ -257,10 +278,14 @@ pub fn configure(
             &core_ms::write_block(&ms.description, &block),
         )
         .map_err(forge_err)?;
+    // The recorded branch only when it passes the checks every target
+    // does; otherwise the branch `start` would make.
+    let prefix = core_ms::prefix(&base.policy);
     let branch = block
         .branch
         .clone()
-        .unwrap_or_else(|| core_ms::branch_name(core_ms::prefix(&base.policy), &ms.title));
+        .filter(|b| core_ms::check_branch(b, prefix, &base.default_branch, &ms.title).is_ok())
+        .unwrap_or_else(|| core_ms::branch_name(prefix, &ms.title));
     let rules = match agent.branch_get(&branch).map_err(forge_err)? {
         Some(_) => branch_policy(agent, policy, &branch)?,
         None => base.policy.clone(),
@@ -614,6 +639,8 @@ pub fn gather_state(ctx: &Ctx<'_>) -> Result<State, Failure> {
         }
     }
 
+    // Every member's worktree, open or closed, readable or not, counts
+    // against the cap; a worktree whose run can't be checked stops starts.
     let mut runs_note = None;
     let mut live = |n: u64| match run_cmd::live_run(ctx.config, ctx.env, n) {
         Ok(run) => run,
@@ -622,6 +649,12 @@ pub fn gather_state(ctx: &Ctx<'_>) -> Result<State, Failure> {
             None
         }
     };
+    let mut other_live = 0;
+    for (n, _, _) in &unreadable {
+        if live(*n).is_some() {
+            other_live += 1;
+        }
+    }
 
     let upstream_files: BTreeSet<&str> = upstream.files.iter().map(String::as_str).collect();
     let mut inputs = Vec::new();
@@ -640,7 +673,8 @@ pub fn gather_state(ctx: &Ctx<'_>) -> Result<State, Failure> {
                     } else {
                         Vec::new()
                     };
-                    let touches = files.iter().any(|f| upstream_files.contains(f.as_str()));
+                    let touches = (upstream.truncated && upstream.ahead_by > 0)
+                        || files.iter().any(|f| upstream_files.contains(f.as_str()));
                     let has_upstream = touches
                         && forge
                             .compare(&p.head, &main_head)
@@ -669,12 +703,12 @@ pub fn gather_state(ctx: &Ctx<'_>) -> Result<State, Failure> {
             open,
             spec_approved: ctx_b.spec_approved(),
             spec_hash: g.hash.clone(),
-            sequenced: marks.sequenced || !own.is_empty() || blocking.contains(n),
+            sequenced: marks.sequenced_in(ms.number) || !own.is_empty() || blocking.contains(n),
             blockers: own,
             next,
             stage: stage(&ctx_b),
             pr,
-            live: if open { live(*n) } else { None },
+            live: live(*n),
             requests: marks.requests,
             task_branch: task_branch(task_prefix(ctx.config), *n, &g.issue.title),
         });
@@ -720,10 +754,13 @@ pub fn gather_state(ctx: &Ctx<'_>) -> Result<State, Failure> {
         behind: upstream.ahead_by,
         ahead,
         upstream_head: main_head,
+        upstream_files_truncated: upstream.truncated,
         upstream_files: upstream.files,
         sync_by_agent: merger == Merger::Agent,
         issues: inputs,
         outside_blockers: outside,
+        other_live,
+        runs_unknown: runs_note.is_some(),
         milestone_pr,
         merged_pr,
     };
@@ -798,13 +835,16 @@ pub fn status(ctx: &Ctx<'_>) -> Result<Output, Failure> {
 /// `Next tick in 4m`, or how to start a runner.
 fn runner_line(ctx: &Ctx<'_>, slug: &str) -> String {
     let start = format!("No runner: start one with `devlore milestone run {slug}`");
-    let Ok(path) = run_cmd::runner_lock_path(ctx.config, ctx.env, slug) else {
+    let Ok(path) = run_cmd::runner_lock_path(ctx.config, ctx.env, slug, false) else {
         return start;
     };
     let Ok(file) = File::open(&path) else {
         return start;
     };
-    match FileExt::try_lock(&file) {
+    // A shared lock, for an instant: a runner holds the exclusive one. A
+    // runner starting meanwhile waits that instant out (see
+    // `RunnerLock::acquire`), so status never makes it refuse.
+    match FileExt::try_lock_shared(&file) {
         Err(fs4::TryLockError::WouldBlock) => {}
         _ => return start,
     }
@@ -837,6 +877,10 @@ struct RunnerInfo {
     next_tick: Option<String>,
 }
 
+/// How many times (100 ms apart) a runner tries the lock before deciding
+/// another runner holds it.
+const LOCK_TRIES: u32 = 10;
+
 /// The one runner of a milestone: an exclusive lock on its lock file, held
 /// while it runs and freed by the OS however it ends.
 pub struct RunnerLock {
@@ -846,7 +890,7 @@ pub struct RunnerLock {
 impl RunnerLock {
     /// Takes the lock, or refuses when another runner holds it.
     pub fn acquire(ctx: &Ctx<'_>, slug: &str) -> Result<RunnerLock, Failure> {
-        let path = run_cmd::runner_lock_path(ctx.config, ctx.env, slug)?;
+        let path = run_cmd::runner_lock_path(ctx.config, ctx.env, slug, true)?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -854,7 +898,19 @@ impl RunnerLock {
             .write(true)
             .open(&path)
             .map_err(|e| fail(format!("could not open {}: {e}", path.display())))?;
-        match FileExt::try_lock(&file) {
+        // A `status` probing the lock holds a shared lock for an instant:
+        // try for a moment before deciding another runner holds it.
+        let mut tries = 0;
+        let locked = loop {
+            match FileExt::try_lock(&file) {
+                Err(fs4::TryLockError::WouldBlock) if tries < LOCK_TRIES => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                other => break other,
+            }
+        };
+        match locked {
             Ok(()) => {}
             Err(fs4::TryLockError::WouldBlock) => {
                 let mut text = String::new();
@@ -1317,9 +1373,13 @@ pub fn run(
     let lock = RunnerLock::acquire(ctx, &slug)?;
     let interval = match opts.interval {
         Some(d) => d,
+        // `milestone.*` is read from the milestone branch, as the tick
+        // reads `max_parallel_issues` (config.md).
         None => {
             let base = base(ctx.agent, ctx.policy)?;
-            Duration::from_secs(60 * core_ms::tick_minutes(&base.policy))
+            let branch = started_branch(ctx.agent, &ms, &base)?;
+            let rules = branch_policy(ctx.agent, ctx.policy, &branch)?;
+            Duration::from_secs(60 * core_ms::tick_minutes(&rules))
         }
     };
     let mut ticks = 0u64;

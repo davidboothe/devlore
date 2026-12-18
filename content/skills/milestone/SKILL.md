@@ -56,6 +56,7 @@ lists each issue with its stage, its blockers and its live run with the log's pa
 - **A spec not approved**: the spec skill's hand-off.
 - **A role that ran twice without a result**, or the sequencer: show the human the run's log.
 - **The milestone PR**, once its integration review passed: the human reviews and merges it on the forge. Neither you nor the runner ever merge it.
+- **An integration review that asked for changes**: its notes propose fix issues. The human decides which to file into the milestone (offer to draft them with the `devlore-spec` skill); the runner builds them like any other issue, and the integration review runs again on the milestone PR's new head.
 
 ## Rules
 

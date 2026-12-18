@@ -981,15 +981,23 @@ pub fn live_run(
 }
 
 /// The milestone runner's lock file for milestone `slug`, next to the run
-/// records: `<paths.worktrees>/<repo>/.milestone-<slug>.lock`. Its
-/// directory is created.
-pub fn runner_lock_path(config: &Config, env: &RunEnv, slug: &str) -> Result<PathBuf, Failure> {
+/// records: `<paths.worktrees>/<repo>/.milestone-<slug>.lock`. With
+/// `create`, its directory is created (the runner); without, nothing is
+/// written (`status`).
+pub fn runner_lock_path(
+    config: &Config,
+    env: &RunEnv,
+    slug: &str,
+    create: bool,
+) -> Result<PathBuf, Failure> {
     let places = worktree_places(config, env)?;
-    std::fs::create_dir_all(&places.worktrees).map_err(|e| {
-        fail(format!(
-            "could not create {}: {e}",
-            env.tilde(&places.worktrees)
-        ))
-    })?;
+    if create {
+        std::fs::create_dir_all(&places.worktrees).map_err(|e| {
+            fail(format!(
+                "could not create {}: {e}",
+                env.tilde(&places.worktrees)
+            ))
+        })?;
+    }
     Ok(places.worktrees.join(format!(".milestone-{slug}.lock")))
 }

@@ -157,6 +157,15 @@ pub(crate) struct GhRef {
     #[serde(rename = "ref")]
     pub name: String,
     pub sha: String,
+    /// The repository the branch is in: a fork's, for a PR from a fork.
+    #[serde(default)]
+    pub repo: Option<GhRepoName>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GhRepoName {
+    #[serde(default)]
+    pub full_name: String,
 }
 
 #[derive(Debug, Deserialize)]

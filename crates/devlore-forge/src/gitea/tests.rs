@@ -2320,8 +2320,16 @@ fn milestone_list_reads_every_state_in_id_order() {
 fn pr_on(n: u64, head: &str, base: &str, sha: &str, state: &str) -> Value {
     let mut v = pr(n, sha, true);
     v["head"]["ref"] = json!(head);
+    v["head"]["repo"] = json!({ "id": 1, "full_name": "o/r" });
     v["base"]["ref"] = json!(base);
     v["state"] = json!(state);
+    v
+}
+
+/// [`pr_on`], from a fork's branch.
+fn fork_pr_on(n: u64, head: &str, base: &str, sha: &str) -> Value {
+    let mut v = pr_on(n, head, base, sha, "open");
+    v["head"]["repo"] = json!({ "id": 9, "full_name": "mallory/r" });
     v
 }
 
@@ -2337,6 +2345,8 @@ fn pr_list_matches_head_and_base_itself() {
                 pr_on(7, "milestone/v1", "main", "abc", "open"),
                 pr_on(5, "milestone/v1", "main", "abc", "closed"),
                 pr_on(6, "task/1-x", "main", "abc", "open"),
+                // A fork's branch of the same name is never the milestone PR.
+                fork_pr_on(8, "milestone/v1", "main", "evil"),
             ]),
         ),
     );
@@ -2546,6 +2556,57 @@ fn branch_merge_whose_head_moved_merges_nothing() {
             expected: "abc".into(),
             actual: "new".into()
         }
+    );
+    script.assert_done();
+}
+
+#[test]
+fn a_fork_pr_from_a_branch_named_main_is_never_the_sync_pr() {
+    let script = Arc::new(ScriptedTransport::new());
+    let mut merged = pr_on(10, "main", "milestone/v1", "abc", "closed");
+    merged["merged"] = json!(true);
+    merged["merge_commit_sha"] = json!("fff");
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/compare/milestone/v1...abc",
+            Reply::json(200, compare_json(json!([{ "sha": "abc" }]))),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls?state=open&limit=50",
+            Reply::json(200, json!([fork_pr_on(9, "main", "milestone/v1", "evil")])),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls",
+            Reply::json(201, pr_on(10, "main", "milestone/v1", "abc", "open")),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/10",
+            Reply::json(200, pr_on(10, "main", "milestone/v1", "abc", "open")),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/10",
+            Reply::json(200, pr_on(10, "main", "milestone/v1", "abc", "open")),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/10/merge",
+            Reply::status(200),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/10",
+            Reply::json(200, merged),
+        );
+    assert_eq!(
+        forge(&script)
+            .branch_merge("milestone/v1", "main", "abc", "Merge main")
+            .unwrap(),
+        BranchMerge::Merged { sha: "fff".into() }
     );
     script.assert_done();
 }

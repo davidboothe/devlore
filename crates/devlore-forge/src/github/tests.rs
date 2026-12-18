@@ -1925,13 +1925,20 @@ fn pr_list_filters_by_owner_head_and_base() {
     let mut other = pull_json("abc", json!(true));
     other["number"] = json!(9);
     other["head"]["ref"] = json!("elsewhere");
+    other["head"]["repo"] = json!({"full_name": "octo/devlore-scratch"});
+    // A fork's branch of the same name is never the milestone PR.
+    let mut fork = pull_json("evil", json!(true));
+    fork["number"] = json!(11);
+    fork["head"]["ref"] = json!("milestone/v1");
+    fork["head"]["repo"] = json!({"full_name": "mallory/devlore-scratch"});
     script.expect(
         Method::Get,
         &format!("{REPO}/pulls?state=open&head=octo%3Amilestone%2Fv1&base=main&per_page=100"),
         Reply::json(200, {
             let mut mine = pull_json("abc", json!(true));
             mine["head"]["ref"] = json!("milestone/v1");
-            json!([mine, other])
+            mine["head"]["repo"] = json!({"full_name": "octo/devlore-scratch"});
+            json!([mine, other, fork])
         }),
     );
     let (gh, _) = forge(&script);
@@ -1981,6 +1988,7 @@ fn compare_reads_ahead_by_and_the_files() {
     let cmp = gh.compare("milestone/v1", "main").unwrap();
     assert_eq!(cmp.ahead_by, 2);
     assert_eq!(cmp.files, ["README.md", "app/export.ts"]);
+    assert!(!cmp.truncated);
     script.assert_done();
 }
 
@@ -2066,4 +2074,21 @@ fn branch_merge_with_a_moved_head_merges_nothing() {
     );
     assert!(script.requests().iter().all(|r| r.method != Method::Post));
     script.assert_done();
+}
+
+#[test]
+fn a_compare_at_githubs_300_file_cap_is_truncated() {
+    let script = scripted();
+    let files: Vec<Value> = (0..300)
+        .map(|i| json!({"filename": format!("f{i:03}.ts")}))
+        .collect();
+    script.expect(
+        Method::Get,
+        &format!("{REPO}/compare/milestone/v1...main"),
+        Reply::json(200, json!({"ahead_by": 900, "files": files})),
+    );
+    let (gh, _) = forge(&script);
+    let cmp = gh.compare("milestone/v1", "main").unwrap();
+    assert!(cmp.truncated);
+    assert_eq!(cmp.files.len(), 300);
 }

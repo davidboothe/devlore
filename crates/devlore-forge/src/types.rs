@@ -286,6 +286,9 @@ pub struct Compare {
     /// The files those commits change (sorted, each once): what `head`
     /// changed since the merge base.
     pub files: Vec<String>,
+    /// The forge cut `files` short (GitHub lists at most 300): callers
+    /// must assume any file may have changed.
+    pub truncated: bool,
 }
 
 /// What [`Forge::branch_merge`](crate::Forge::branch_merge) did.

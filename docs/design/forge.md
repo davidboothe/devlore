@@ -43,7 +43,7 @@ trait Forge {
     fn pr_get(&self, n: u64) -> Result<Pr>;                    // head sha, base, mergeable, body
     fn pr_create(&self, new: NewPr) -> Result<Pr>;
     fn pr_edit_body(&self, n: u64, body: &str) -> Result<()>;
-    fn pr_list(&self, q: PrQuery) -> Result<Vec<Pr>>;          // by head, base, open; finds the milestone PR
+    fn pr_list(&self, q: PrQuery) -> Result<Vec<Pr>>;          // by head, base, open; own-repo heads only (never a fork's)
     fn pr_files(&self, n: u64) -> Result<Vec<String>>;         // what a PR changes since its merge base
     fn reviews(&self, n: u64) -> Result<Vec<Review>>;          // with inline comments
     fn review_submit(&self, n: u64, as_: Identity, r: NewReview) -> Result<Review>;
@@ -265,7 +265,8 @@ flowchart LR
 - **An issue is done when its PR merges into the milestone branch.** devlore closes it then.
 - When every issue is merged, devlore opens one **milestone PR** into `main`, with a body listing each issue, its approved spec hash, its PR and its QA demo. That PR **always gets an AI integration review** (do the merged changes fit together: conflicting assumptions, duplicated helpers, broken flows across issues) and then follows the `main` rule (a human merges).
 - The milestone runner keeps the milestone branch up to date with `main` through the forge (`branch_merge`: GitHub's `POST /merges`, a sync PR on Gitea; ADR [0030](../decisions/0030-milestone-branch-sync-through-the-forge.md)), at the head it read, and only while the milestone branch's merger resolves to `agent` (its rule on the milestone branch, then the milestone's setting): otherwise `milestone status` says a human merges it. An open issue PR that changes a file `main` changed since the merge base (`compare` and `pr_files`, file level) holds the sync: the milestone branch is left as it is, and that PR's developer runs in `update` mode to merge `main` into its task branch first. A PR the forge says can't merge into the milestone branch sends its developer to `update` too, with the milestone branch as upstream.
-- **The milestone PR** is found on the forge (`pr_list` by head and base) before one is opened, so there is never a second. Its body is a table of each issue, its approved spec hash, its PR and its QA, then `Integration review: integration-reviewer · <agent> · pending`, which `devlore milestone review submit` updates. The runner always starts an integration review on it and **never merges it**, whatever the rules say: a human does, on the forge.
+- An issue PR never comes from the default branch or a branch under the milestone prefix (`pr open` refuses), and `pr_list` only returns PRs whose head is in this repository: a fork's `milestone/<slug>` or `main` is never taken for the milestone PR or the sync PR. GitHub's compare lists at most 300 files; a list that long counts as touching every open PR (the sync is held).
+- **The milestone PR** is found on the forge (`pr_list` by head and base) before one is opened, so there is never a second. Its body is a table of each issue, its approved spec hash, its PR and its QA, then `Integration review: integration-reviewer · <agent> · pending`, which `devlore milestone review submit` updates. The runner always starts an integration review on it and **never merges it**, whatever the rules say: a human does, on the forge. A `changes` verdict proposes fix issues in its notes; the human files them into the milestone, the runner builds them, and the review runs again once every issue is closed.
 - **Gotcha:** both forges close issues from `Closes #n` only when the PR merges into the **default** branch. For PRs into a milestone branch, devlore closes the issue itself after the merge, with an event linking the PR.
 
 ### Native protection as a backstop

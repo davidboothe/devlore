@@ -1542,6 +1542,7 @@ impl Forge for FakeForge {
         Ok(Compare {
             ahead_by: ahead_by as u64,
             files: files.into_iter().collect(),
+            truncated: false,
         })
     }
 

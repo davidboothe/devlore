@@ -1176,3 +1176,38 @@ fn start_recovers_a_spec_whose_start_event_is_missing() {
         format!("error: issue #{n} is already a devlore spec\n")
     );
 }
+
+#[test]
+fn start_refuses_to_recover_when_the_start_event_was_edited() {
+    let w = world();
+    let n = w.start("Export campaign", &fixture("export-campaign.request.md"));
+    let start = w.agent.comments(n).unwrap().remove(0);
+    let tampered = start.body.replace("zip", "tarball");
+    w.hub.edit_comment("agent", start.id, &tampered).unwrap();
+    assert!(!w.state(n).started);
+    let (body, count) = (w.body(n), w.comment_count(n));
+
+    let r = run(spec_cmd::start(
+        &w.agent,
+        &w.config,
+        Some(n),
+        None,
+        "feature",
+        None,
+    ));
+    assert_eq!(r.code, 1);
+    assert_eq!(
+        r.stderr,
+        format!(
+            "error: issue #{n} has a spec_start event that devlore ignores (comment {} by \
+             `agent`: edited after posting); its original request can't be trusted, so it \
+             is not recorded again; a human must check the issue\n",
+            start.id
+        )
+    );
+    assert_eq!(
+        (w.body(n), w.comment_count(n)),
+        (body, count),
+        "nothing written"
+    );
+}

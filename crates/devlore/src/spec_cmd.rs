@@ -106,12 +106,15 @@ fn trust_for(forge: &dyn Forge, config: &Config, comments: &[reduce::Comment]) -
 }
 
 /// The warning for a failed permission lookup. A 403 is how Gitea answers
-/// a non-admin asking about another account, so it says what to do.
+/// a non-admin asking about another account: forge approval lines can't be
+/// trusted there, so it points at approving in chat. (It never suggests
+/// making the agent an admin: that would let agents change branch
+/// protection and merge rules.)
 fn permission_warning(login: &str, err: &ForgeError) -> String {
     let hint = if matches!(err, ForgeError::Forbidden { .. }) {
-        " On Gitea only a repository admin may look up another account's \
-         permission: make the agent identity an admin of the repository, or \
-         approve in chat with `devlore spec approve <n> --by <login>`."
+        " On Gitea, a forge approval line isn't trusted unless this lookup \
+         succeeds: approve in chat instead with `devlore spec approve <n> --by <login>`. \
+         Don't make the agent identity a repository admin to get around it."
     } else {
         ""
     };
@@ -961,6 +964,16 @@ pub fn approve(
                 "#{number} is not a child of #{n} (its header has {has}); nothing was approved"
             )));
         }
+        if let Some(last) = loaded.state.handoffs.last()
+            && last.hash != loaded.hash
+        {
+            return Err(fail(format!(
+                "spec #{number} was handed off at {}, but the body is now {}: \
+                 hand it off again; nothing was approved",
+                short(&last.hash, SHORT),
+                short(&loaded.hash, SHORT)
+            )));
+        }
         if loaded.state.state != State::AwaitingApproval {
             return Err(fail(format!(
                 "spec #{number} is {}, not awaiting_approval: hand it off first; \
@@ -1006,7 +1019,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_forbidden_permission_lookup_says_the_agent_needs_admin() {
+    fn a_forbidden_permission_lookup_points_to_approving_in_chat() {
         let err = ForgeError::Forbidden {
             message: "user should be an owner or a collaborator with admin write".into(),
         };
@@ -1016,15 +1029,23 @@ mod tests {
             "{warning}"
         );
         assert!(
-            warning.contains("make the agent identity an admin of the repository"),
+            warning
+                .contains("approve in chat instead with `devlore spec approve <n> --by <login>`"),
             "{warning}"
         );
-        assert!(warning.contains("devlore spec approve"), "{warning}");
+        assert!(
+            warning.contains("Don't make the agent identity a repository admin"),
+            "{warning}"
+        );
 
         let err = ForgeError::Server {
             status: 502,
             message: "bad gateway".into(),
         };
-        assert!(!permission_warning("david", &err).contains("admin"));
+        let warning = permission_warning("david", &err);
+        assert!(
+            !warning.contains("admin") && !warning.contains("chat"),
+            "{warning}"
+        );
     }
 }

@@ -3,8 +3,10 @@
 //!
 //! - `skill load` fills each `{{dotted.key}}` placeholder from the resolved
 //!   config: a scalar as is, a list of scalars comma-separated, a map as
-//!   compact JSON. A key the config doesn't have is an error, so a skill
-//!   never reaches an agent with a hole in it.
+//!   compact JSON. A key the schema knows but the project hasn't set (a
+//!   `base` project has no `commands`) reads as a visible note
+//!   ([`unset_note`]); a key the schema doesn't know is an error, so a
+//!   typo in a skill never reaches an agent.
 //! - `role show` prints the universal role (`content/roles/<role>.md`),
 //!   then the project's `.devlore/roles/<role>.md`, front matter stripped.
 //!   `mode: append` (the default) adds the project's file under the
@@ -13,7 +15,9 @@
 
 use std::path::Path;
 
+use devlore_core::config::Config;
 use devlore_core::config::render;
+use devlore_core::config::schema::{Describe, Shape};
 use devlore_core::config::tree::{Node, Value};
 
 use crate::content::{self, ContentError, Source};
@@ -60,20 +64,63 @@ pub fn fill(text: &str, tree: &Node) -> Result<String, String> {
             .find("}}")
             .ok_or_else(|| "a `{{` placeholder is never closed".to_string())?;
         let key = after[..close].trim();
-        let node = render::lookup(tree, key).ok_or_else(|| {
-            format!("no config value for `{{{{{key}}}}}` (set `{key}` in the config)")
-        })?;
-        out.push_str(
-            &placeholder_value(node)
-                .ok_or_else(|| format!("`{{{{{key}}}}}`: `{key}` is null in the config"))?,
-        );
+        if !schema_knows(key) {
+            return Err(format!(
+                "`{{{{{key}}}}}`: `{key}` is not a config key devlore knows"
+            ));
+        }
+        let value = render::lookup(tree, key).and_then(placeholder_value);
+        out.push_str(&value.unwrap_or_else(|| unset_note(key)));
         rest = &after[close + 2..];
     }
     out.push_str(rest);
     Ok(out)
 }
 
-/// How a config value reads in prose.
+/// What an agent reads where a known key has no value: a note naming the
+/// key, so the skill still loads on a project that hasn't set it.
+pub fn unset_note(key: &str) -> String {
+    format!("<{key} is not set: add it to .devlore/config.yaml>")
+}
+
+/// Whether `key` (`commands.verify`, `merge.rules[0].target`) names a
+/// place the config schema has: an object's known field, any key of a
+/// keyed collection, an index of a list.
+pub fn schema_knows(key: &str) -> bool {
+    let mut shape = Config::shape();
+    for part in key.split('.') {
+        let (name, indexes) = match part.split_once('[') {
+            Some((name, rest)) => (name, rest.matches('[').count() + 1),
+            None => (part, 0),
+        };
+        if name.is_empty() {
+            return false;
+        }
+        let Some(next) = child(&shape, name) else {
+            return false;
+        };
+        shape = next;
+        for _ in 0..indexes {
+            let Shape::List(item) = shape else {
+                return false;
+            };
+            shape = *item;
+        }
+    }
+    true
+}
+
+/// The shape under `name` in `shape`.
+fn child(shape: &Shape, name: &str) -> Option<Shape> {
+    match shape {
+        Shape::Object(_) => shape.field(name).map(|f| f.shape.clone()),
+        Shape::Map(value) => Some((**value).clone()),
+        Shape::AnyOf(options) => options.iter().find_map(|s| child(s, name)),
+        _ => None,
+    }
+}
+
+/// How a config value reads in prose; `None` for null.
 fn placeholder_value(node: &Node) -> Option<String> {
     match &node.value {
         Value::Null => None,
@@ -197,5 +244,31 @@ mod tests {
         assert!(front_matter("---\nmode: merge\n---\n").is_err());
         assert!(front_matter("---\ncolor: red\n---\n").is_err());
         assert!(front_matter("---\nmode: replace\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn schema_keys() {
+        for key in [
+            "commands.verify",
+            "spec.ac.levels",
+            "merge.rules[0].target",
+            "identities.agent.user",
+        ] {
+            assert!(schema_knows(key), "{key}");
+        }
+        for key in [
+            "comands.verify",
+            "spec.nope",
+            "spec.ac.levels.x",
+            "",
+            "spec..ac",
+        ] {
+            assert!(!schema_knows(key), "{key}");
+        }
     }
 }

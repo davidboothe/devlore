@@ -182,15 +182,61 @@ fn approval_line_counts_from_a_human_and_is_ignored_from_an_identity() {
     );
 }
 
+/// Hand-off at H3, then a line for H2 (an older body): ignored as stale,
+/// and the spec is still awaiting approval.
 #[test]
-fn approval_line_at_an_old_hash_is_stale() {
+fn approval_line_at_an_old_hash_is_ignored_as_stale() {
     let s = scenario();
     let t = trust(&s);
     let mut comments = awaiting_approval(&s);
     comments.push(comment(900, "david", approval_line(&s.hashes["H2"])));
     let state = reduce(&comments, &t, &s.hashes["H3"]);
-    assert_eq!(state.state, State::Draft);
-    assert!(state.stale_approval);
+    assert_eq!(state.state, State::AwaitingApproval);
+    assert_eq!(state.approval, None);
+    assert!(!state.stale_approval);
+    assert_eq!(state.ignored[0].reason, "stale: not the handed-off hash");
+}
+
+/// (a) Handed off at H3, the body edited to X, then the line for X: not
+/// approved, since nobody handed X off. The same for a chat approval.
+#[test]
+fn an_approval_of_a_body_that_was_not_handed_off_is_ignored() {
+    let s = scenario();
+    let t = trust(&s);
+    let x = "ab".repeat(32);
+    let mut by_line = awaiting_approval(&s);
+    by_line.push(comment(901, "david", approval_line(&x)));
+    let mut by_chat = awaiting_approval(&s);
+    let event = SpecApproval {
+        hash: x.clone(),
+        by: "david".into(),
+        via: Some("chat".into()),
+    }
+    .to_event("ev_x", "");
+    by_chat.push(event_comment(902, "agent", event));
+    for comments in [by_line, by_chat] {
+        let state = reduce(&comments, &t, &x);
+        assert_eq!(state.approval, None);
+        assert_ne!(state.state, State::Approved);
+        assert_eq!(state.ignored[0].reason, "stale: not the handed-off hash");
+    }
+}
+
+/// (b) A stale H2 line, then the right H3 line: the H3 line approves.
+#[test]
+fn a_stale_line_does_not_shadow_the_right_one() {
+    let s = scenario();
+    let t = trust(&s);
+    let h3 = &s.hashes["H3"];
+    let mut comments = awaiting_approval(&s);
+    comments.push(comment(903, "david", approval_line(&s.hashes["H2"])));
+    comments.push(comment(904, "david", approval_line(h3)));
+    let state = reduce(&comments, &t, h3);
+    assert_eq!(state.state, State::Approved);
+    assert!(!state.stale_approval);
+    assert_eq!(state.approval.unwrap().hash, h3[..12]);
+    assert_eq!(state.ignored.len(), 1);
+    assert_eq!(state.ignored[0].comment_id, 903);
 }
 
 #[test]

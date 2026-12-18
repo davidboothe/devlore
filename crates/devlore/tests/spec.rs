@@ -1250,3 +1250,33 @@ fn a_spec_start_marker_from_a_non_identity_does_not_block_adoption() {
     assert_eq!(state.request_hash, Some(request_hash(&request)));
     assert_eq!(state.ignored[0].author, "david", "still reported");
 }
+
+#[test]
+fn approve_refuses_when_the_body_changed_since_the_handoff() {
+    let w = world();
+    let n = w.awaiting_approval(
+        "Export campaign",
+        &fixture("export-campaign.request.md"),
+        &export_campaign(),
+    );
+    let handed_off = w.hash(n);
+    // Edited on the forge after the hand-off.
+    let edited = format!("{}\nOne more line.\n", w.body(n));
+    w.hub.login("david").issue_edit_body(n, &edited).unwrap();
+    let now = w.hash(n);
+    let before = w.comment_count(n);
+
+    let r = run(spec_cmd::approve(&w.agent, &w.config, n, "david", &[]));
+    assert_eq!(r.code, 1);
+    assert_eq!(
+        r.stderr,
+        format!(
+            "error: spec #{n} was handed off at {}, but the body is now {}: hand it off \
+             again; nothing was approved\n",
+            &handed_off[..8],
+            &now[..8]
+        )
+    );
+    assert_eq!(w.comment_count(n), before);
+    assert_ne!(w.state(n).state, State::Approved);
+}

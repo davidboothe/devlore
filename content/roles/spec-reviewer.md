@@ -20,7 +20,7 @@ Validation errors block submission, so there shouldn't be any. Read the warnings
 
 ## What to check
 
-Check the spec against the writing guide in the `devlore-spec` skill (`devlore skill show spec`). In particular:
+Check the spec against the writing guide in the `devlore-spec` skill (`devlore skill load spec`). In particular:
 
 - **Goal.** Says what changes for whom and what "done" looks like, without implementation.
 - **Decisions.** Each says who decided and why, and cites an ADR where one applies. New ones are marked **(proposed)**. Anything only the human can settle is a **Needs decision** with a recommendation.

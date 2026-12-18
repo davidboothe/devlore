@@ -152,7 +152,7 @@ fn skill_load_with_an_unknown_key_is_an_error() {
     fs::create_dir_all(content.path().join("skills/odd")).unwrap();
     fs::write(
         content.path().join("skills/odd/SKILL.md"),
-        "Run {{commands.nope}}.\n",
+        "Run {{comands.verify}}.\n",
     )
     .unwrap();
     let out = project
@@ -165,9 +165,26 @@ fn skill_load_with_an_unknown_key_is_an_error() {
     assert_eq!(stdout_of(&out), "");
     assert_eq!(
         stderr_of(&out),
-        "error: skill 'odd': no config value for `{{commands.nope}}` \
-         (set `commands.nope` in the config)\n"
+        "error: skill 'odd': `{{comands.verify}}`: `comands.verify` is not a config \
+         key devlore knows\n"
     );
+}
+
+#[test]
+fn skill_load_on_a_base_project_notes_the_unset_verify_command() {
+    // `base` sets no `commands`.
+    let project = Project::new("version: 1\nextends: base\n");
+    let skill = success(&project.run(&["skill", "load", "spec"]));
+    assert_eq!(
+        skill,
+        SPEC_SKILL
+            .replace(
+                "{{commands.verify}}",
+                "<commands.verify is not set: add it to .devlore/config.yaml>"
+            )
+            .replace("{{spec.ac.levels}}", "unit, route, story, qa")
+    );
+    assert!(!skill.contains("{{"));
 }
 
 /// A stub Gitea answering `GET` for the paths in `routes` (200 with the

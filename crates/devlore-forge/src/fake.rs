@@ -381,11 +381,12 @@ impl FakeHub {
     }
 
     /// Sets `login`'s permission on the repository. A login never set is
-    /// [`Permission::None`].
+    /// [`Permission::None`]. Logins match case-insensitively, as on GitHub
+    /// and Gitea.
     pub fn set_permission(&self, login: &str, permission: Permission) {
         self.lock()
             .permissions
-            .insert(login.to_string(), permission);
+            .insert(login.to_lowercase(), permission);
     }
 
     /// Makes the next `permission` call (by any login) fail with a
@@ -496,7 +497,7 @@ impl Forge for FakeForge {
             });
         }
         Ok(w.permissions
-            .get(login)
+            .get(&login.to_lowercase())
             .copied()
             .unwrap_or(Permission::None))
     }
@@ -959,6 +960,17 @@ mod tests {
         let c = agent.comment_create(n, &NewComment::plain("x")).unwrap();
         assert!(hub.edit_comment("reviewer", c.id, "y").is_err());
         hub.edit_comment("agent", c.id, "y").unwrap();
+    }
+
+    #[test]
+    fn permission_logins_ignore_case() {
+        let hub = FakeHub::new();
+        hub.set_permission("David", Permission::Write);
+        let agent = hub.login("agent");
+        assert_eq!(agent.permission("david").unwrap(), Permission::Write);
+        assert_eq!(agent.permission("DAVID").unwrap(), Permission::Write);
+        hub.set_permission("DAVID", Permission::Read);
+        assert_eq!(agent.permission("David").unwrap(), Permission::Read);
     }
 
     #[test]

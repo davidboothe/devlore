@@ -16,8 +16,10 @@
 //! - A non-chat `spec_approval` counts only when its `by` is the comment's
 //!   author.
 //! - An approval (line or event) counts only while the spec is
-//!   `awaiting_approval`; any other time it is ignored ("not awaiting
-//!   approval").
+//!   `awaiting_approval`, and only when it pins the handed-off hash (the
+//!   line's 12-digit prefix of it, an event's full hash); any other time it
+//!   is ignored ("not awaiting approval", "stale: not the handed-off
+//!   hash") and the state is unchanged.
 //! - A `spec_submit` counts only from a draft: one made while the spec was
 //!   in `ai_review`, `awaiting_approval` or `approved` at the submitted hash
 //!   is ignored, so it can't clear a pinned approval.
@@ -334,6 +336,10 @@ impl SpecState {
     }
 }
 
+/// Why an approval was ignored: it names another hash than the one handed
+/// off, so the human approved something else than what they were shown.
+const STALE_HANDOFF: &str = "stale: not the handed-off hash";
+
 /// Why an approval was ignored: it came while the spec wasn't handed off.
 fn not_awaiting(state: State) -> String {
     format!("not awaiting approval (the spec was {state})")
@@ -384,6 +390,8 @@ pub fn reduce(comments: &[Comment], trust: &Trust, current_hash: &str) -> SpecSt
                 } else if s.state != State::AwaitingApproval {
                     let reason = not_awaiting(s.state);
                     ignore(&mut s, kind, reason);
+                } else if !handoff_hash.as_deref().is_some_and(|h| pins(&prefix, h)) {
+                    ignore(&mut s, kind, STALE_HANDOFF.into());
                 } else {
                     s.approval = Some(Approval {
                         hash: prefix,
@@ -454,6 +462,13 @@ pub fn reduce(comments: &[Comment], trust: &Trust, current_hash: &str) -> SpecSt
             if s.state != State::AwaitingApproval {
                 let reason = not_awaiting(s.state);
                 ignore(&mut s, Some(kind), reason);
+                continue;
+            }
+            if !handoff_hash
+                .as_deref()
+                .is_some_and(|h| pins(&approval.hash, h))
+            {
+                ignore(&mut s, Some(kind), STALE_HANDOFF.into());
                 continue;
             }
             s.approval = Some(Approval {

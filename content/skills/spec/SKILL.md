@@ -39,6 +39,8 @@ devlore spec start 42
 
 Either way, devlore records the original request and keeps it in a collapsed block at the bottom of the body. Nobody may change it, and validation fails if it changes.
 
+The spec type defaults to `feature`. For another type, pass `--type`, for example `devlore spec start 42 --type bug`. The types come from config (`devlore spec template <type>` lists them when you name one it doesn't know).
+
 ### 2. Get the template
 
 ```
@@ -179,7 +181,7 @@ Approval is the human's alone, and it is pinned to the body hash. There are two 
   devlore: approved at <first 12 hex digits of the body hash>
   ```
 
-  The hand-off comment shows the line with the right hash filled in. The line counts only from an account with write access to the repository, and only while the spec is awaiting approval. On Gitea, devlore can check that access only when the agent identity is an admin of the repository; otherwise the line is ignored and reported, and the human should approve in chat instead.
+  The hand-off comment shows the line with the right hash filled in. The line counts only from an account with write access to the repository, and only while the spec is awaiting approval. On Gitea, devlore usually can't check that access, so the line is ignored and reported there: have the human approve in chat instead. Never ask for the agent identity to be made a repository admin to get around this.
 
 Never fake an approval. Don't run `spec approve` on a hint, a thumbs-up to something else, or your own reading of their mood. If you're unsure, ask: "Do you approve #42 as it stands?" Don't post the approval line yourself: devlore ignores it from an agent account, and reports it.
 

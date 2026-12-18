@@ -485,3 +485,33 @@ fn init_yes_without_a_remote_or_flags_is_a_missing_answer() {
     );
     assert!(!repo.root().join(".devlore").exists());
 }
+
+#[test]
+fn interactive_init_asks_and_takes_enter_for_the_defaults() {
+    let repo = Repo::fresh_nuxt();
+    // Preset, agent, reviewer: Enter each; then "n" to forge setup.
+    let out = repo
+        .devlore()
+        .arg("init")
+        .write_stdin("\nbot\n\nn\n")
+        .output()
+        .unwrap();
+    let text = ok(&out);
+    let err = stderr(&out);
+    assert!(err.contains("Preset [webapp-nuxt]: "), "{err}");
+    assert!(
+        err.contains("Run `devlore forge setup` now? [Y/n]"),
+        "{err}"
+    );
+    assert!(
+        text.contains("Identities    agent: bot   reviewer: reviewer\n"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("Run it when ready:\n  devlore forge setup\n"),
+        "{text}"
+    );
+    let config = repo.read(".devlore/config.yaml");
+    assert!(config.contains("extends: webapp-nuxt\n"), "{config}");
+    assert!(config.contains("  agent: { user: bot }\n"), "{config}");
+}

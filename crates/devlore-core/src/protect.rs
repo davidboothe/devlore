@@ -631,4 +631,58 @@ mod tests {
         some_push.push = Allow::only(["david"]);
         assert_eq!(some_push.fit(&github).push, Allow::Anyone);
     }
+
+    fn config(yaml: &str) -> Config {
+        crate::config::resolve(
+            &crate::config::Inputs {
+                project: Some(crate::config::FileInput {
+                    path: "c.yaml".into(),
+                    id: "c.yaml".into(),
+                    text: yaml.into(),
+                }),
+                ..Default::default()
+            },
+            &NoPresets,
+        )
+        .unwrap()
+        .config
+    }
+
+    struct NoPresets;
+    impl crate::config::PresetLoader for NoPresets {
+        fn load(
+            &self,
+            _from: &str,
+            _r: &crate::config::PresetRef,
+        ) -> Result<crate::config::PresetFile, String> {
+            Err("no presets".into())
+        }
+    }
+
+    #[test]
+    fn desired_follows_the_rules_and_skips_agents_branches() {
+        let c = config(
+            "version: 1\nidentities:\n  agent: { user: Bot }\n  reviewer: { user: rev }\n\
+             merge:\n  rules:\n    - { target: \"milestone/*\", merger: agent }\n\
+             \x20   - { target: main, merger: human }\n    - { target: main, merger: agent }\n\
+             \x20   - { target: release, merger: human, allow_agent_when: [milestone] }\n\
+             \x20   - { target: \"task/*\", merger: human }\n    - { target: \"*\", merger: human }\n",
+        );
+        let d = desired(&c, &["David".into()]).unwrap();
+        let patterns: Vec<&str> = d.rules.iter().map(|r| r.pattern.as_str()).collect();
+        assert_eq!(patterns, ["milestone/*", "main", "release"]);
+        assert_eq!(d.rules[0].merge, Allow::only(["bot", "david"]));
+        assert_eq!(d.rules[1].merge, Allow::only(["david"]));
+        assert_eq!(d.rules[1].push, Allow::no_one());
+        assert_eq!(d.rules[1].required_approvals, 1);
+        // allow_agent_when: protected as an agent rule.
+        assert!(d.rules[2].merge.allows("bot"));
+        let skipped: Vec<&str> = d.skipped.iter().map(|s| s.pattern.as_str()).collect();
+        assert_eq!(skipped, ["main", "task/*", "*"]);
+        assert_eq!(desired(&c, &[]).unwrap_err(), DesiredError::NoHumans);
+        assert_eq!(
+            desired(&c, &["rev".into()]).unwrap_err(),
+            DesiredError::HumanIsIdentity("rev".into())
+        );
+    }
 }

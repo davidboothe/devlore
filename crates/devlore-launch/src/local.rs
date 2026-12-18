@@ -254,9 +254,33 @@ pub fn write_record(mut file: &File, record: &RunRecord) -> io::Result<()> {
     file.sync_data()
 }
 
-/// Liveness from the record at `<run_dir>/run.json`.
+/// Liveness from the record at `<run_dir>/run.json`. A record that can't
+/// be read while another process holds its lock is read again for up to
+/// [`VERIFY_WAIT`]: the supervisor rewrites it in place (truncate, then
+/// write), so a reader can catch it empty or half written.
 fn record_liveness(run_dir: &Path) -> Liveness {
-    match try_lock(&run_dir.join(RECORD)) {
+    let deadline = Instant::now() + VERIFY_WAIT;
+    loop {
+        match record_liveness_once(run_dir) {
+            (_, Unreadable::Yes) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            (liveness, _) => return liveness,
+        }
+    }
+}
+
+/// Whether [`record_liveness_once`] found a held lock on a record that
+/// can't be read (yet).
+#[derive(PartialEq)]
+enum Unreadable {
+    Yes,
+    No,
+}
+
+/// [`record_liveness`], looking once.
+fn record_liveness_once(run_dir: &Path) -> (Liveness, Unreadable) {
+    let liveness = match try_lock(&run_dir.join(RECORD)) {
         Lock::Missing => Liveness::NoRun,
         Lock::Error(why) => Liveness::Live {
             record: None,
@@ -267,10 +291,15 @@ fn record_liveness(run_dir: &Path) -> Liveness {
                 record: Some(record),
                 unknown: None,
             },
-            Err(e) => Liveness::Live {
-                record: None,
-                unknown: Some(format!("its run record can't be read ({e})")),
-            },
+            Err(e) => {
+                let liveness = Liveness::Live {
+                    record: None,
+                    unknown: Some(format!(
+                        "its run record is locked by another process but can't be read ({e})"
+                    )),
+                };
+                return (liveness, Unreadable::Yes);
+            }
         },
         Lock::Acquired(file) => {
             let record = read_record(&file).ok();
@@ -288,6 +317,19 @@ fn record_liveness(run_dir: &Path) -> Liveness {
                 record => Liveness::Stopped { record },
             }
         }
+    };
+    (liveness, Unreadable::No)
+}
+
+/// Whether another process holds the lock on a worktree's run record:
+/// `Some(true)` when one does (a supervisor, most likely: don't remove the
+/// record then), `Some(false)` when none does or there is no record,
+/// `None` when it can't be checked.
+pub fn record_lock_held(worktree: &Path) -> Option<bool> {
+    match try_lock(&run_dir(worktree).ok()?.join(RECORD)) {
+        Lock::Held(_) => Some(true),
+        Lock::Missing | Lock::Acquired(_) => Some(false),
+        Lock::Error(_) => None,
     }
 }
 
@@ -361,6 +403,17 @@ fn held_and_signallable(path: &Path) -> Result<Option<(RunRecord, u32)>, String>
         Lock::Error(why) => Err(why),
         Lock::Missing | Lock::Acquired(_) => Ok(None),
     }
+}
+
+/// `stop`'s error when the run it verified changed before the signal (it
+/// ended, most likely) and a run is live there again.
+fn changed_before_signal(worktree: &Path) -> LaunchError {
+    other(format!(
+        "a run is live in {}, but nothing was signalled: the run devlore checked changed \
+         before it could be signalled (it may have ended and another started). Check \
+         `devlore run status`, then stop it again",
+        worktree.display()
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -635,7 +688,8 @@ impl Launcher for LocalLauncher {
                     } = &liveness
                     {
                         return Err(other(format!(
-                            "can't tell whether the run in {} is live, so it wasn't                              signalled: {why}",
+                            "can't tell whether the run in {} is live, so it wasn't \
+                             signalled: {why}",
                             worktree.display()
                         )));
                     }
@@ -692,12 +746,14 @@ impl Launcher for LocalLauncher {
             let _ = fs::remove_file(&marker);
         }
         // Not signalled: the run ended by itself; its supervisor is about
-        // to free the lock.
+        // to free the lock. If the lock stays held, something else holds
+        // it now (a new run): say so, never "nothing to stop".
         let mut freed = if signalled {
             wait_free(self.stop_grace)
-        } else {
-            wait_free(VERIFY_WAIT);
+        } else if wait_free(VERIFY_WAIT) {
             true
+        } else {
+            return Err(changed_before_signal(worktree));
         };
         if !freed && same(&held_and_signallable(&path)) {
             let _ = killpg(group, Signal::SIGKILL);
@@ -735,7 +791,10 @@ impl Launcher for LocalLauncher {
                 }
             }
             _ if signalled => StopResult::Stopped(record),
-            _ => StopResult::NotLive(self.liveness(worktree)),
+            _ => match self.liveness(worktree) {
+                liveness if liveness.is_live() => return Err(changed_before_signal(worktree)),
+                liveness => StopResult::NotLive(liveness),
+            },
         };
         if signalled {
             let _ = fs::remove_file(&marker);

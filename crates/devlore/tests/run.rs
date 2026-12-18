@@ -692,6 +692,60 @@ fn stop_ends_the_agent_and_its_child_and_records_stopped_by_user() {
     );
 }
 
+#[test]
+fn an_agent_that_exits_by_itself_after_the_stop_marker_is_recorded_as_it_exited() {
+    // `run stop` writes its marker just before the SIGTERM: an agent that
+    // exits on its own in between is recorded with its own status, not
+    // `stopped by user`.
+    let w = World::new(
+        "cat > /dev/null\nwhile [ ! -e go ]; do sleep 0.05; done\nexit 0",
+        "",
+    );
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    let marker = w.record_path(n).with_file_name("stop-requested");
+    fs::write(&marker, b"").unwrap();
+    fs::write(w.worktree(n).join("go"), b"").unwrap();
+    w.wait_stopped(n);
+    assert_eq!(
+        w.record(n).end.unwrap().outcome,
+        Outcome::Exited { code: 0 }
+    );
+    assert!(
+        w.status(n).contains(&format!("#{n}: exit status 0")),
+        "{}",
+        w.status(n)
+    );
+    // The supervisor cleared the marker: no later run misreads it.
+    assert!(!marker.exists());
+}
+
+#[test]
+fn an_agent_that_handles_sigterm_and_exits_0_is_recorded_with_exit_status_0() {
+    let w = World::new(
+        "trap 'exit 0' TERM\ncat > /dev/null\nsleep 60 &\necho up > trapped\nwait",
+        "",
+    );
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    // Its handler is in place before `run stop` signals it.
+    let trapped = w.worktree(n).join("trapped");
+    wait_until(10, "the agent's handler", || {
+        fs::read_to_string(&trapped).is_ok_and(|s| s.ends_with('\n'))
+    });
+    let out = ok(run_cmd::stop(&w.config, &w.env, n));
+    assert_eq!(
+        out.stdout,
+        format!("Stopped developer · build · fake in ~/wt/app/{n}: exit status 0\n")
+    );
+    assert_eq!(
+        w.record(n).end.unwrap().outcome,
+        Outcome::Exited { code: 0 }
+    );
+}
+
 // [#12-AC8]
 #[test]
 fn a_second_start_while_a_run_is_live_is_refused_and_starts_nothing() {
@@ -1138,4 +1192,76 @@ fn an_agent_gets_only_its_roles_identity_tokens() {
         log.contains("REVIEWER=reviewer-token AGENT=agent-token"),
         "{log}"
     );
+}
+
+#[test]
+fn a_locked_record_caught_half_written_is_read_again() {
+    // The supervisor rewrites its record in place: a reader can catch it
+    // truncated. Read again a moment later, it is the run's.
+    let w = World::new("cat > /dev/null", "");
+    let n = ended_run(&w);
+    let _c = w.cleanup(n);
+    let path = w.record_path(n);
+    let full = w.record(n).to_json();
+    let holder = fs::File::open(&path).unwrap();
+    FileExt::try_lock(&holder).unwrap();
+    fs::write(&path, &full[..full.len() / 2]).unwrap();
+    let writer = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            fs::write(&path, full).unwrap();
+        })
+    };
+    let status = w.status(n);
+    writer.join().unwrap();
+    drop(holder);
+    assert!(!status.contains("counted as live"), "{status}");
+    assert!(status.contains("developer"), "{status}");
+}
+
+#[test]
+fn a_locked_record_that_cant_be_read_is_never_advised_removed() {
+    // A record another process holds the lock on but that stays
+    // unreadable: the run counts as live, and neither `run start` nor
+    // `run stop` says to remove the record while it is locked.
+    let w = World::new("cat > /dev/null", "");
+    let n = ended_run(&w);
+    let _c = w.cleanup(n);
+    let path = w.record_path(n);
+    let holder = fs::File::open(&path).unwrap();
+    FileExt::try_lock(&holder).unwrap();
+    fs::write(&path, "{\"launcher\": \"lo").unwrap();
+
+    assert_eq!(w.state(n), "live");
+    assert!(
+        w.status(n)
+            .contains("locked by another process but can't be read"),
+        "{}",
+        w.status(n)
+    );
+    let shown = tilde(&w, &path);
+    for out in [
+        run(run_cmd::stop(&w.config, &w.env, n)),
+        run(w.start_with(n, None, None)),
+    ] {
+        assert_eq!(out.code, 1, "{out:?}");
+        assert!(!out.stderr.contains("rm "), "{}", out.stderr);
+        assert!(
+            out.stderr.contains(&format!(
+                "Another process holds the lock on its run record {shown}"
+            )),
+            "{}",
+            out.stderr
+        );
+        assert!(
+            out.stderr
+                .contains("Don't remove the record while it is locked."),
+            "{}",
+            out.stderr
+        );
+    }
+    // Once nothing holds the lock, nothing runs it: the run stopped.
+    drop(holder);
+    assert_eq!(w.state(n), "stopped");
 }

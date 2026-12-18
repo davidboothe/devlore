@@ -259,7 +259,10 @@ fn live_refusal(env: &RunEnv, worktree: &Path, issue: u64, liveness: &Liveness) 
 
 /// What to do about a run devlore can't tell is live: `run stop` only
 /// signals a run it can verify, so it won't help. Two lines, no newline
-/// at the end.
+/// at the end. Removing the record is only advised once nothing can still
+/// be running it: while another process holds its lock (its supervisor,
+/// most likely), removing it would let a second run start beside the
+/// first, so the advice is to find that process instead.
 fn unknown_advice(env: &RunEnv, worktree: &Path, liveness: &Liveness) -> String {
     let record = local::run_dir(worktree)
         .map(|d| d.join(local::RECORD))
@@ -272,11 +275,26 @@ fn unknown_advice(env: &RunEnv, worktree: &Path, liveness: &Liveness) -> String 
         .and_then(|r| r.pgid)
         .map(|g| format!(" (process group {g})"))
         .unwrap_or_default();
-    format!(
-        "`devlore run stop` only signals a run it can verify, so it can't end this one.\n\
-         Check that no agent is still working in {}{group}, then remove the run record: rm {record}",
-        env.tilde(worktree)
-    )
+    let first = "`devlore run stop` only signals a run it can verify, so it can't end this one.";
+    let shown = env.tilde(worktree);
+    if liveness.record().is_some() {
+        // The record was read with its lock free: no supervisor runs it.
+        return format!(
+            "{first}\nCheck that no agent is still working in {shown}{group}, then remove the \
+             run record: rm {record}"
+        );
+    }
+    match local::record_lock_held(worktree) {
+        Some(true) => format!(
+            "{first}\nAnother process holds the lock on its run record {record} (its devlore \
+             supervisor, most likely, so the run may be live): wait for it, or find it \
+             (`lsof {record}`) and end it. Don't remove the record while it is locked."
+        ),
+        _ => format!(
+            "{first}\nIf no devlore supervisor (`devlore run supervise`) is running for {shown} \
+             and no agent is still working in it, then remove the run record: rm {record}"
+        ),
+    }
 }
 
 fn launch_failure(env: &RunEnv, issue: u64, err: LaunchError) -> Failure {
@@ -661,6 +679,12 @@ pub fn stop(config: &Config, env: &RunEnv, issue: u64) -> Result<Output, Failure
                 who(&record)
             )))
         }
+        // `stop` never reports a live run as not live; if it ever did,
+        // say so rather than "nothing to stop".
+        Ok(StopResult::NotLive(liveness)) if liveness.is_live() => Err(fail(format!(
+            "a run is live in {shown}, but nothing was signalled: check `devlore run status`, \
+             then stop it again"
+        ))),
         Ok(StopResult::NotLive(Liveness::NoRun)) => {
             Ok(Output::ok(format!("No run in {shown}: nothing to stop\n")))
         }

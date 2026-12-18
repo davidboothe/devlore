@@ -18,7 +18,8 @@
 //!    stdout: `run start` returns then;
 //! 5. waits for the agent; then kills what is left of the group (anything
 //!    the agent left running, and the watchdog), records how the run ended
-//!    (`stopped by user` when `run stop` left its marker), and only then
+//!    (`stopped by user` when `run stop` left its marker and a signal ended
+//!    the agent; its own exit status otherwise), and only then
 //!    reaps the watchdog and exits, which frees the lock.
 //!
 //! **Orphans.** If the supervisor itself is killed (SIGKILL included), the
@@ -174,6 +175,22 @@ fn outcome(status: io::Result<ExitStatus>) -> Outcome {
     }
 }
 
+/// How a run ended, from the agent's exit status and whether `run stop`
+/// left its marker. `stopped by user` only when the marker is there *and*
+/// a signal ended the agent: `run stop` writes the marker just before its
+/// SIGTERM, so an agent that exits by itself meanwhile (before the signal,
+/// or handling it and exiting with a status of its own) is recorded as it
+/// exited.
+fn recorded_outcome(marker: bool, status: io::Result<ExitStatus>) -> Outcome {
+    use std::os::unix::process::ExitStatusExt;
+    let signalled = status.as_ref().is_ok_and(|s| s.signal().is_some());
+    if marker && signalled {
+        Outcome::StoppedByUser
+    } else {
+        outcome(status)
+    }
+}
+
 fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> {
     fs::create_dir_all(&req.run_dir)
         .map_err(|e| failed(format!("could not create {}: {e}", req.run_dir.display())))?;
@@ -323,11 +340,7 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
     // watchdog with them. The watchdog isn't reaped yet, so the group id is
     // still this run's.
     let _ = killpg(group, Signal::SIGKILL);
-    let outcome = if marker.exists() {
-        Outcome::StoppedByUser
-    } else {
-        outcome(status)
-    };
+    let outcome = recorded_outcome(marker.exists(), status);
     let _ = fs::remove_file(&marker);
     record.end = Some(RunEnd {
         at: now().rfc3339,
@@ -367,4 +380,52 @@ pub fn watchdog(mut input: impl Read) -> i32 {
     std::thread::sleep(WATCHDOG_GRACE);
     let _ = killpg(group, Signal::SIGKILL);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::ExitStatusExt;
+
+    use super::*;
+
+    /// A wait status: `code` as an exit, or `signal` as a kill.
+    fn exited(code: i32) -> io::Result<ExitStatus> {
+        Ok(ExitStatus::from_raw(code << 8))
+    }
+
+    fn killed(signal: i32) -> io::Result<ExitStatus> {
+        Ok(ExitStatus::from_raw(signal))
+    }
+
+    #[test]
+    fn a_stop_marker_and_a_signal_record_stopped_by_user() {
+        assert_eq!(recorded_outcome(true, killed(15)), Outcome::StoppedByUser);
+        assert_eq!(recorded_outcome(true, killed(9)), Outcome::StoppedByUser);
+    }
+
+    #[test]
+    fn an_agent_that_exits_by_itself_despite_the_marker_is_recorded_as_it_exited() {
+        // `run stop` wrote its marker, but the agent exited on its own
+        // first (or handled the SIGTERM and exited with its own status).
+        assert_eq!(
+            recorded_outcome(true, exited(0)),
+            Outcome::Exited { code: 0 }
+        );
+        assert_eq!(
+            recorded_outcome(true, exited(143)),
+            Outcome::Exited { code: 143 }
+        );
+    }
+
+    #[test]
+    fn a_signal_without_the_marker_is_a_kill() {
+        assert_eq!(
+            recorded_outcome(false, killed(9)),
+            Outcome::Killed { signal: 9 }
+        );
+        assert_eq!(
+            recorded_outcome(false, exited(3)),
+            Outcome::Exited { code: 3 }
+        );
+    }
 }

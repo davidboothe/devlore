@@ -54,6 +54,9 @@ use crate::forge::Forge;
 use crate::http::{RetryPolicy, hex};
 use crate::idempotent;
 use crate::types::{
+    BranchInfo, BranchProtection, BranchStart, FileUrl, ProtectionSupport, RepoInfo,
+};
+use crate::types::{
     Capabilities, CheckState, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec,
     LabelsEnsured, MergeMethod, MergeResult, Milestone, MilestoneInfo, MilestoneRef, NewIssue,
     NewPr, NewReview, Permission, Pr, PrState, Review, ReviewComment, ReviewState, Timestamp, User,
@@ -113,6 +116,10 @@ struct Branch {
     changed: BTreeMap<String, u64>,
     /// Every file on the branch, with its text ([`Forge::file_get`]).
     files: BTreeMap<String, String>,
+    /// The branch's first commit: branches made from one another share
+    /// it, an orphan branch has its own ([`FakeHub::shares_history`]).
+    #[cfg_attr(feature = "fake-state", serde(default))]
+    root: String,
 }
 
 /// A merge the hub performed, as [`FakeHub::merges`] lists it.
@@ -147,6 +154,12 @@ struct World {
     permissions: BTreeMap<String, Permission>,
     /// 5xx statuses the next `permission` calls fail with.
     permission_faults: VecDeque<u16>,
+    /// Branch protection by pattern ([`Forge::protection_apply`]).
+    #[cfg_attr(feature = "fake-state", serde(default))]
+    protections: BTreeMap<String, BranchProtection>,
+    /// "Enable issue dependencies" is off ([`FakeHub::set_issue_dependencies`]).
+    #[cfg_attr(feature = "fake-state", serde(default))]
+    dependencies_off: bool,
 }
 
 impl World {
@@ -358,6 +371,7 @@ impl FakeHub {
             w.branches.insert(
                 "main".into(),
                 Branch {
+                    root: sha.clone(),
                     sha,
                     changed: BTreeMap::new(),
                     files: BTreeMap::new(),
@@ -407,7 +421,11 @@ impl FakeHub {
         lines: u64,
     ) -> Result<String> {
         let mut w = self.lock();
-        let Some(base_files) = w.branches.get(base).map(|b| b.files.clone()) else {
+        let Some((base_files, root)) = w
+            .branches
+            .get(base)
+            .map(|b| (b.files.clone(), b.root.clone()))
+        else {
             return Err(ForgeError::not_found(format!("branch `{base}`")));
         };
         if w.branches.contains_key(branch) {
@@ -430,6 +448,7 @@ impl FakeHub {
                 sha: sha.clone(),
                 changed,
                 files,
+                root,
             },
         );
         Ok(sha)
@@ -519,7 +538,11 @@ impl FakeHub {
             });
         }
         if !w.branches.contains_key(branch) {
-            let Some(base_files) = w.branches.get(base).map(|b| b.files.clone()) else {
+            let Some((base_files, root)) = w
+                .branches
+                .get(base)
+                .map(|b| (b.files.clone(), b.root.clone()))
+            else {
                 return Err(ForgeError::not_found(format!("branch `{base}`")));
             };
             w.branches.insert(
@@ -528,6 +551,7 @@ impl FakeHub {
                     sha: String::new(),
                     changed: BTreeMap::new(),
                     files: base_files,
+                    root,
                 },
             );
         }
@@ -582,10 +606,41 @@ impl FakeHub {
             .insert(login.to_lowercase(), permission);
     }
 
+    /// Whether branches `a` and `b` share history (both exist and grew from
+    /// one first commit). An orphan branch shares none.
+    pub fn shares_history(&self, a: &str, b: &str) -> bool {
+        let w = self.lock();
+        match (w.branches.get(a), w.branches.get(b)) {
+            (Some(a), Some(b)) => a.root == b.root,
+            _ => false,
+        }
+    }
+
+    /// Turns the repository's issue dependencies on or off (Gitea's
+    /// "Enable issue dependencies"); [`Forge::repo_info`] reports it. On by
+    /// default.
+    pub fn set_issue_dependencies(&self, enabled: bool) {
+        self.lock().dependencies_off = !enabled;
+    }
+
+    /// Sets the protection on `protection.pattern` directly, as an admin
+    /// would in the forge's settings (to test what `forge protect` finds).
+    pub fn set_protection(&self, protection: BranchProtection) {
+        self.lock()
+            .protections
+            .insert(protection.pattern.clone(), protection);
+    }
+
     /// Makes the next `permission` call (by any login) fail with a
     /// [`ForgeError::Server`] of `status`, as a forge's 5xx would.
     pub fn fail_next_permission(&self, status: u16) {
         self.lock().permission_faults.push_back(status);
+    }
+
+    /// Whether `login` may change protection: admin permission, as on
+    /// both forges.
+    fn can_administer(&self, login: &str) -> bool {
+        self.lock().permissions.get(&login.to_lowercase()) == Some(&Permission::Admin)
     }
 
     /// Queues a fault for the next `comment_create` (by any login).
@@ -1238,6 +1293,116 @@ impl Forge for FakeForge {
             )));
         }
         Ok(None)
+    }
+
+    fn file_put(&self, branch: &str, path: &str, bytes: &[u8], message: &str) -> Result<FileUrl> {
+        crate::contents::request_path(branch, path, |s| s.to_string())?;
+        let _ = message;
+        let text = String::from_utf8(bytes.to_vec())
+            .map_err(|_| ForgeError::invalid("the fake forge stores UTF-8 text only"))?;
+        let commit = self.hub.put_file(branch, path, &text)?;
+        Ok(FileUrl {
+            url: format!("fake://raw/{branch}/{path}"),
+            commit,
+        })
+    }
+
+    fn repo_info(&self) -> Result<RepoInfo> {
+        let w = self.lock();
+        Ok(RepoInfo {
+            default_branch: self.hub.default_branch.clone(),
+            issue_dependencies: Some(!w.dependencies_off),
+        })
+    }
+
+    fn branch_get(&self, name: &str) -> Result<Option<BranchInfo>> {
+        Ok(self.lock().branches.get(name).map(|b| BranchInfo {
+            name: name.to_string(),
+            sha: b.sha.clone(),
+        }))
+    }
+
+    fn branch_create(&self, name: &str, start: &BranchStart) -> Result<BranchInfo> {
+        let mut w = self.lock();
+        if name.is_empty() || name.starts_with('-') {
+            return Err(ForgeError::invalid(format!(
+                "`{name}` is not a branch name"
+            )));
+        }
+        if w.branches.contains_key(name) {
+            return Err(ForgeError::Rejected {
+                status: 422,
+                message: format!("branch `{name}` exists"),
+            });
+        }
+        let branch = match start {
+            BranchStart::From(base) => {
+                let b = w
+                    .branches
+                    .get(base)
+                    .ok_or_else(|| ForgeError::not_found(format!("branch `{base}`")))?;
+                Branch {
+                    sha: b.sha.clone(),
+                    changed: BTreeMap::new(),
+                    files: b.files.clone(),
+                    root: b.root.clone(),
+                }
+            }
+            BranchStart::Orphan { files, .. } => {
+                let mut texts = BTreeMap::new();
+                for (path, bytes) in files {
+                    crate::contents::request_path(name, path, |s| s.to_string())?;
+                    let text = String::from_utf8(bytes.clone()).map_err(|_| {
+                        ForgeError::invalid("the fake forge stores UTF-8 text only")
+                    })?;
+                    texts.insert(path.clone(), text);
+                }
+                let sha = w.sha();
+                Branch {
+                    root: sha.clone(),
+                    sha,
+                    changed: BTreeMap::new(),
+                    files: texts,
+                }
+            }
+        };
+        let info = BranchInfo {
+            name: name.to_string(),
+            sha: branch.sha.clone(),
+        };
+        w.branches.insert(name.to_string(), branch);
+        Ok(info)
+    }
+
+    fn protection_support(&self) -> ProtectionSupport {
+        // Gitea-like: per-account lists, no last-push rule.
+        ProtectionSupport {
+            push_lists: true,
+            merge_lists: true,
+            approver_lists: true,
+            last_push_approval: false,
+            dismiss_stale: true,
+            block_on_rejected: true,
+            deletable_protected_branches: false,
+        }
+    }
+
+    fn protection_get(&self, pattern: &str) -> Result<Option<BranchProtection>> {
+        Ok(self.lock().protections.get(pattern).cloned())
+    }
+
+    fn protection_apply(&self, rules: &[BranchProtection]) -> Result<()> {
+        if !self.hub.can_administer(&self.login) {
+            return Err(ForgeError::Forbidden {
+                message: format!("{} is not a repository admin", self.login),
+            });
+        }
+        let mut w = self.lock();
+        for rule in rules {
+            w.protections.insert(rule.pattern.clone(), rule.clone());
+        }
+        w.tick();
+        Ok(())
     }
 
     fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<LabelsEnsured> {

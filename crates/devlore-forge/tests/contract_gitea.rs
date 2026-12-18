@@ -94,6 +94,8 @@ struct GiteaFixture {
     reviewer_http: HttpClient,
     /// The admin's client when a token is given, else the agent's.
     hooks_http: HttpClient,
+    /// A handle as the admin, when its token is given.
+    admin: Option<GiteaForge>,
     owner: String,
     repo: String,
     base: String,
@@ -135,10 +137,13 @@ impl GiteaFixture {
             &api,
             token("DEVLORE_LIVE_GITEA_REVIEWER_TOKEN"),
         );
-        let hooks_http = match std::env::var("DEVLORE_LIVE_GITEA_ADMIN_TOKEN") {
-            Ok(v) if !v.trim().is_empty() => client(real.clone(), &api, Token::new(v)),
-            _ => client(real, &api, agent_token),
+        let admin_http = match std::env::var("DEVLORE_LIVE_GITEA_ADMIN_TOKEN") {
+            Ok(v) if !v.trim().is_empty() => Some(client(real.clone(), &api, Token::new(v))),
+            _ => None,
         };
+        let hooks_http = admin_http
+            .clone()
+            .unwrap_or_else(|| client(real, &api, agent_token));
         #[derive(Deserialize)]
         struct Repo {
             default_branch: String,
@@ -153,6 +158,7 @@ impl GiteaFixture {
             agent_http,
             reviewer_http,
             hooks_http,
+            admin: admin_http.map(|http| GiteaForge::new(http, owner, repo)),
             owner: owner.to_string(),
             repo: repo.to_string(),
             base: info.default_branch,
@@ -259,6 +265,25 @@ impl ContractFixture for GiteaFixture {
             &json!({ "body": body }),
         )?;
         Ok(())
+    }
+
+    fn shares_history(&self, a: &str, b: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Commit {
+            sha: String,
+        }
+        let commits = |branch: &str| -> Result<Vec<String>> {
+            let list: Vec<Commit> = self
+                .hooks_http
+                .get_json(&self.repo_path(&format!("/commits?sha={branch}&limit=50&stat=false")))?;
+            Ok(list.into_iter().map(|c| c.sha).collect())
+        };
+        let a = commits(a)?;
+        Ok(commits(b)?.iter().any(|sha| a.contains(sha)))
+    }
+
+    fn admin(&self) -> Option<&GiteaForge> {
+        self.admin.as_ref()
     }
 
     fn arm_comment_fault(&self, fault: CommentFault) -> Result<()> {
@@ -388,4 +413,32 @@ fn gitea_file_get_reads_one_branch() {
     contract::require_live(LIVE);
     let fx = GiteaFixture::live();
     contract::file_get_reads_one_branch(&fx);
+}
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
+fn gitea_orphan_branch_is_unsupported_and_writes_nothing() {
+    contract::require_live(LIVE);
+    contract::orphan_branch_shares_no_history(&GiteaFixture::live());
+}
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
+fn gitea_branch_create_from_base() {
+    contract::require_live(LIVE);
+    contract::branch_create_from_base(&GiteaFixture::live());
+}
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
+fn gitea_file_put_creates_and_replaces() {
+    contract::require_live(LIVE);
+    contract::file_put_creates_and_replaces(&GiteaFixture::live());
+}
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
+fn gitea_protection_round_trips() {
+    contract::require_live(LIVE);
+    contract::protection_round_trips(&GiteaFixture::live());
 }

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::comment::ActorHeader;
 use crate::http::{Reply, RetryPolicy, ScriptedTransport, SleepLog, Token};
+use crate::types::{BranchProtection, BranchStart};
 use crate::types::{CheckState, NewInlineComment, ReviewState};
 
 const TOKEN: &str = "ghp_RecordedTestTokenDoNotLeak0123456789";
@@ -1656,4 +1657,137 @@ fn file_get_passes_other_errors_through() {
         gh.file_get("main", "a.txt"),
         Err(ForgeError::Forbidden { .. })
     ));
+}
+
+// Issue #13: branches, file writes and protection rulesets.
+
+#[test]
+fn an_orphan_branch_is_a_parentless_commit_and_a_ref() {
+    let script = scripted();
+    script
+        .expect(
+            Method::Post,
+            &format!("{REPO}/git/blobs"),
+            Reply::json(201, json!({ "sha": "blob1" })),
+        )
+        .expect(
+            Method::Post,
+            &format!("{REPO}/git/trees"),
+            Reply::json(201, json!({ "sha": "tree1" })),
+        )
+        .expect(
+            Method::Post,
+            &format!("{REPO}/git/commits"),
+            Reply::json(201, json!({ "sha": "commit1" })),
+        )
+        .expect(
+            Method::Post,
+            &format!("{REPO}/git/refs"),
+            Reply::json(201, json!({ "ref": "refs/heads/devlore-assets" })),
+        );
+    let (f, _) = forge(&script);
+    let made = f
+        .branch_create(
+            "devlore-assets",
+            &BranchStart::Orphan {
+                files: vec![("README.md".into(), b"assets\n".to_vec())],
+                message: "Start the assets branch".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(made.sha, "commit1");
+    let requests = script.requests();
+    assert_eq!(body_json(&requests[0])["encoding"], "base64");
+    assert_eq!(body_json(&requests[1])["tree"][0]["path"], "README.md");
+    assert!(body_json(&requests[1]).get("base_tree").is_none());
+    assert_eq!(body_json(&requests[2])["parents"], json!([]));
+    assert_eq!(body_json(&requests[2])["tree"], "tree1");
+    assert_eq!(
+        body_json(&requests[3]),
+        json!({ "ref": "refs/heads/devlore-assets", "sha": "commit1" })
+    );
+    script.assert_done();
+}
+
+#[test]
+fn file_put_sends_the_existing_blob_sha() {
+    let script = scripted();
+    script
+        .expect(
+            Method::Get,
+            &format!("{REPO}/contents/a.md?ref=devlore-assets"),
+            Reply::json(200, json!({ "type": "file", "sha": "old" })),
+        )
+        .expect(
+            Method::Put,
+            &format!("{REPO}/contents/a.md"),
+            Reply::json(200, json!({ "commit": { "sha": "c2" } })),
+        );
+    let (f, _) = forge(&script);
+    let put = f.file_put("devlore-assets", "a.md", b"x", "m").unwrap();
+    assert_eq!(put.commit, "c2");
+    assert_eq!(
+        put.url,
+        "https://github.com/octo/devlore-scratch/blob/devlore-assets/a.md?raw=true"
+    );
+    assert_eq!(body_json(&script.requests()[1])["sha"], "old");
+    script.assert_done();
+}
+
+#[test]
+fn protection_apply_creates_a_ruleset_then_updates_it_in_place() {
+    let script = scripted();
+    let mut rule = BranchProtection::none("main");
+    rule.push = crate::types::Allow::no_one();
+    rule.required_approvals = 1;
+    rule.dismiss_stale_approvals = true;
+    rule.require_last_push_approval = true;
+    rule.allow_force_push = false;
+    rule.allow_deletion = false;
+    let full = protect::ruleset_body(&rule, None);
+    let mut stored = full.clone();
+    stored["id"] = json!(42);
+    script
+        .expect(
+            Method::Get,
+            &format!("{REPO}/rulesets?includes_parents=false&per_page=100"),
+            Reply::json(200, json!([])),
+        )
+        .expect(
+            Method::Post,
+            &format!("{REPO}/rulesets"),
+            Reply::json(201, stored.clone()),
+        )
+        .expect(
+            Method::Get,
+            &format!("{REPO}/rulesets?includes_parents=false&per_page=100"),
+            Reply::json(200, json!([{ "id": 42, "name": "devlore: main" }])),
+        )
+        .expect(
+            Method::Get,
+            &format!("{REPO}/rulesets/42"),
+            Reply::json(200, stored.clone()),
+        )
+        .expect(
+            Method::Get,
+            &format!("{REPO}/rulesets?includes_parents=false&per_page=100"),
+            Reply::json(200, json!([{ "id": 42, "name": "devlore: main" }])),
+        )
+        .expect(
+            Method::Get,
+            &format!("{REPO}/rulesets/42"),
+            Reply::json(200, stored),
+        )
+        .expect(
+            Method::Put,
+            &format!("{REPO}/rulesets/42"),
+            Reply::json(200, json!({})),
+        );
+    let (f, _) = forge(&script);
+    f.protection_apply(std::slice::from_ref(&rule)).unwrap();
+    assert_eq!(body_json(&script.requests()[1]), full);
+    assert_eq!(f.protection_get("main").unwrap(), Some(rule.clone()));
+    f.protection_apply(std::slice::from_ref(&rule)).unwrap();
+    assert_eq!(body_json(&script.requests()[6]), full);
+    script.assert_done();
 }

@@ -1,0 +1,634 @@
+//! Native branch protection as a backstop for the merge rules (forge.md,
+//! "Native protection as a backstop"; ADR 0008; issue #13).
+//!
+//! devlore never trusts the forge's protection for its own decisions: every
+//! merge still goes through `devlore pr merge`. Protection is there so a
+//! stray `git push` or API call by an agent identity can't skip devlore.
+//!
+//! - [`desired`] turns `merge.rules` into one [`BranchProtection`] per
+//!   protectable rule: a `human` rule takes direct pushes from everyone,
+//!   lets only the humans merge and approve, and needs one approval; an
+//!   `agent` rule lets the humans and the agent identity push and merge.
+//! - [`BranchProtection::fit`] drops what a forge can't express
+//!   ([`ProtectionSupport`]), so a forge is never asked for something it
+//!   can't store and then reported as drifted forever.
+//! - [`tighten`] merges the desired protection into what the forge has.
+//!   It **only ever tightens**: a stricter existing setting is kept, and a
+//!   change that would loosen something is not made but reported. Running
+//!   it on its own result changes nothing, so `forge protect` is
+//!   idempotent.
+//!
+//! Logins are compared case-insensitively (both forges do), and stored
+//! lowercased.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use crate::build::merge::glob_match;
+use crate::config::Config;
+use crate::config::model::Merger;
+
+/// Who may do something on a protected branch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Allow {
+    /// Anyone with write access to the repository.
+    Anyone,
+    /// Only these logins (lowercased). Empty: no one.
+    Only(BTreeSet<String>),
+}
+
+impl Allow {
+    /// Only `logins`, lowercased.
+    pub fn only<I, S>(logins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Allow::Only(
+            logins
+                .into_iter()
+                .map(|l| l.as_ref().to_lowercase())
+                .collect(),
+        )
+    }
+
+    /// No one.
+    pub fn no_one() -> Self {
+        Allow::Only(BTreeSet::new())
+    }
+
+    /// Whether `login` is allowed.
+    pub fn allows(&self, login: &str) -> bool {
+        match self {
+            Allow::Anyone => true,
+            Allow::Only(set) => set.contains(&login.to_lowercase()),
+        }
+    }
+}
+
+impl fmt::Display for Allow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Allow::Anyone => f.write_str("anyone with write access"),
+            Allow::Only(set) if set.is_empty() => f.write_str("no one"),
+            Allow::Only(set) => f.write_str(&set.iter().cloned().collect::<Vec<_>>().join(", ")),
+        }
+    }
+}
+
+/// One branch pattern's protection, forge-neutral.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BranchProtection {
+    /// A branch name or glob, as in `merge.rules[].target`.
+    pub pattern: String,
+    /// Who may push to the branch directly.
+    pub push: Allow,
+    /// Who may merge a PR into it.
+    pub merge: Allow,
+    /// Approving reviews a PR needs before it can merge.
+    pub required_approvals: u32,
+    /// Whose approvals count toward [`BranchProtection::required_approvals`].
+    pub approvers: Allow,
+    /// A push after an approval dismisses it.
+    pub dismiss_stale_approvals: bool,
+    /// A review requesting changes blocks the merge.
+    pub block_on_rejected_reviews: bool,
+    /// The last push must be approved by someone other than its pusher
+    /// (GitHub).
+    pub require_last_push_approval: bool,
+    /// Force pushes are allowed.
+    pub allow_force_push: bool,
+    /// The branch may be deleted.
+    pub allow_deletion: bool,
+    /// Who may bypass the protection: logins (Gitea) or actors (GitHub,
+    /// e.g. `RepositoryRole 5`). devlore never adds any.
+    pub bypass: BTreeSet<String>,
+}
+
+impl BranchProtection {
+    /// No protection at all on `pattern`: what an unprotected branch is.
+    pub fn none(pattern: &str) -> Self {
+        BranchProtection {
+            pattern: pattern.to_string(),
+            push: Allow::Anyone,
+            merge: Allow::Anyone,
+            required_approvals: 0,
+            approvers: Allow::Anyone,
+            dismiss_stale_approvals: false,
+            block_on_rejected_reviews: false,
+            require_last_push_approval: false,
+            allow_force_push: true,
+            allow_deletion: true,
+            bypass: BTreeSet::new(),
+        }
+    }
+
+    /// This protection with what `support` can't express left out: a
+    /// per-account list the forge can't hold becomes [`Allow::Anyone`] (or
+    /// stays "no one" for pushes, which a required PR expresses), and an
+    /// unsupported switch takes the value the forge always has.
+    pub fn fit(mut self, support: &ProtectionSupport) -> Self {
+        if !support.push_lists {
+            self.push = match &self.push {
+                Allow::Only(set) if set.is_empty() => Allow::no_one(),
+                _ => Allow::Anyone,
+            };
+        }
+        if !support.merge_lists {
+            self.merge = Allow::Anyone;
+        }
+        if !support.approver_lists {
+            self.approvers = Allow::Anyone;
+        }
+        if !support.last_push_approval {
+            self.require_last_push_approval = false;
+        }
+        if !support.dismiss_stale {
+            self.dismiss_stale_approvals = false;
+        }
+        if !support.block_on_rejected {
+            self.block_on_rejected_reviews = false;
+        }
+        if !support.deletable_protected_branches {
+            self.allow_deletion = false;
+        }
+        self
+    }
+}
+
+/// What a forge's protection can express (see `docs/design/forge.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtectionSupport {
+    /// Direct pushes can be limited to named accounts (Gitea's push
+    /// whitelist). Without it, only "no one" (a required PR) or "anyone".
+    pub push_lists: bool,
+    /// Merges can be limited to named accounts (Gitea's merge whitelist).
+    pub merge_lists: bool,
+    /// Only named accounts' approvals count (Gitea's approvals whitelist).
+    pub approver_lists: bool,
+    /// The last push needs someone else's approval (GitHub).
+    pub last_push_approval: bool,
+    /// Stale approvals can be dismissed on push.
+    pub dismiss_stale: bool,
+    /// A rejecting review can block the merge.
+    pub block_on_rejected: bool,
+    /// A protected branch can be deleted unless the protection says not
+    /// (GitHub). On Gitea a protected branch can never be deleted.
+    pub deletable_protected_branches: bool,
+}
+
+/// A merge rule devlore does not turn into protection, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub pattern: String,
+    pub reason: String,
+}
+
+/// The protection the merge rules ask for, before it meets the forge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Desired {
+    pub rules: Vec<BranchProtection>,
+    pub skipped: Vec<Skipped>,
+    /// Every identity login, lowercased: accounts protection takes rights
+    /// away from when they aren't meant to have them.
+    pub identities: BTreeSet<String>,
+}
+
+/// Why [`desired`] can't work out protection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesiredError {
+    /// No `identities.agent.user`.
+    NoAgent,
+    /// No human to allow (`human.user` unset and no `--human`).
+    NoHumans,
+    /// A login given as a human is an identity.
+    HumanIsIdentity(String),
+}
+
+impl fmt::Display for DesiredError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DesiredError::NoAgent => f.write_str(
+                "no agent identity (identities.agent.user): protection needs to know which \
+                 account agents use",
+            ),
+            DesiredError::NoHumans => f.write_str(
+                "no human account to allow: set `human.user` in your user config \
+                 (~/.config/devlore/config.yaml) or pass --human <login>",
+            ),
+            DesiredError::HumanIsIdentity(login) => write!(
+                f,
+                "`{login}` is a devlore identity: an identity can't be one of the humans \
+                 protection allows"
+            ),
+        }
+    }
+}
+
+/// Branch names that must stay pushable by agents: a sample task and spec
+/// branch for `config`'s prefixes.
+fn agent_branches(config: &Config) -> Vec<String> {
+    let branches = config.branches.as_ref();
+    let task = branches
+        .and_then(|b| b.task_prefix.clone())
+        .unwrap_or_else(|| "task/".into());
+    let spec = branches
+        .and_then(|b| b.spec_prefix.clone())
+        .unwrap_or_else(|| "spec/".into());
+    vec![format!("{task}1-devlore"), format!("{spec}1-devlore")]
+}
+
+/// The protection `config`'s merge rules ask for, letting `humans` (the
+/// human accounts, never identities) push, merge and approve where a human
+/// merges.
+///
+/// - A rule whose pattern would match agents' task or spec branches (`*`,
+///   `task/*`) is skipped: protecting it would stop agents pushing their
+///   work.
+/// - A `human` rule that lets a milestone or issue opt in to agent merges
+///   (`allow_agent_when`) is protected as an `agent` rule: the forge can't
+///   tell which merges opted in.
+/// - Later rules for a pattern an earlier rule already covers are skipped,
+///   as `merge.rules` uses the first match.
+pub fn desired(config: &Config, humans: &[String]) -> Result<Desired, DesiredError> {
+    let identities: BTreeSet<String> = config
+        .identities
+        .iter()
+        .flat_map(|ids| ids.values())
+        .filter_map(|id| id.user.as_deref())
+        .map(str::to_lowercase)
+        .collect();
+    let agent = config
+        .identities
+        .as_ref()
+        .and_then(|ids| ids.get("agent"))
+        .and_then(|id| id.user.as_deref())
+        .filter(|u| !u.is_empty())
+        .map(str::to_lowercase)
+        .ok_or(DesiredError::NoAgent)?;
+    let humans: BTreeSet<String> = humans
+        .iter()
+        .map(|h| h.trim().to_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    if humans.is_empty() {
+        return Err(DesiredError::NoHumans);
+    }
+    if let Some(h) = humans.iter().find(|h| identities.contains(*h)) {
+        return Err(DesiredError::HumanIsIdentity(h.clone()));
+    }
+    let samples = agent_branches(config);
+    let mut rules: Vec<BranchProtection> = Vec::new();
+    let mut skipped = Vec::new();
+    let merge_rules = config
+        .merge
+        .as_ref()
+        .and_then(|m| m.rules.clone())
+        .unwrap_or_default();
+    for rule in merge_rules {
+        let Some(pattern) = rule.target.clone().filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        if let Some(branch) = samples.iter().find(|b| glob_match(&pattern, b)) {
+            skipped.push(Skipped {
+                reason: format!(
+                    "it matches agents' own branches (such as `{branch}`): protecting it would \
+                     stop agents pushing their work"
+                ),
+                pattern,
+            });
+            continue;
+        }
+        if rules.iter().any(|r| r.pattern == pattern) {
+            skipped.push(Skipped {
+                pattern,
+                reason: "an earlier rule has the same target".into(),
+            });
+            continue;
+        }
+        let agent_merges = match rule.merger {
+            Some(Merger::Agent) => true,
+            Some(Merger::Human) | None => rule
+                .allow_agent_when
+                .as_ref()
+                .is_some_and(|l| !l.is_empty()),
+        };
+        let mut people = humans.clone();
+        let protection = if agent_merges {
+            people.insert(agent.clone());
+            BranchProtection {
+                pattern,
+                push: Allow::Only(people.clone()),
+                merge: Allow::Only(people),
+                required_approvals: 0,
+                approvers: Allow::Anyone,
+                dismiss_stale_approvals: false,
+                block_on_rejected_reviews: false,
+                require_last_push_approval: false,
+                allow_force_push: false,
+                allow_deletion: false,
+                bypass: BTreeSet::new(),
+            }
+        } else {
+            BranchProtection {
+                pattern,
+                // No direct pushes at all: everything reaches the branch
+                // through a PR a human approved, even a push made with a
+                // human's own git credentials.
+                push: Allow::no_one(),
+                merge: Allow::Only(people.clone()),
+                required_approvals: 1,
+                approvers: Allow::Only(people),
+                dismiss_stale_approvals: true,
+                block_on_rejected_reviews: true,
+                require_last_push_approval: true,
+                allow_force_push: false,
+                allow_deletion: false,
+                bypass: BTreeSet::new(),
+            }
+        };
+        rules.push(protection);
+    }
+    Ok(Desired {
+        rules,
+        skipped,
+        identities,
+    })
+}
+
+/// What [`tighten`] made of one rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tightened {
+    /// The protection to write: never looser than the forge's, in any
+    /// field.
+    pub result: BranchProtection,
+    /// Existing settings stricter than devlore asks for, kept as they are.
+    pub kept: Vec<String>,
+    /// Changes devlore wanted but didn't make, because they would loosen
+    /// the forge's protection.
+    pub refused: Vec<String>,
+}
+
+impl Tightened {
+    /// Whether the forge already had exactly this.
+    pub fn unchanged(&self, existing: Option<&BranchProtection>) -> bool {
+        existing == Some(&self.result)
+    }
+}
+
+/// One list merged: identities that `want` doesn't name lose access,
+/// anyone else keeps it, and nobody is added to a list that exists.
+fn tighten_allow(
+    what: &str,
+    have: &Allow,
+    want: &Allow,
+    identities: &BTreeSet<String>,
+    out: &mut Tightened,
+) -> Allow {
+    match (have, want) {
+        (_, Allow::Anyone) => {
+            if have != &Allow::Anyone {
+                out.kept.push(format!("{what}: {have}"));
+            }
+            have.clone()
+        }
+        (Allow::Anyone, Allow::Only(_)) => want.clone(),
+        (Allow::Only(h), Allow::Only(w)) => {
+            let result: BTreeSet<String> = h
+                .iter()
+                .filter(|login| !identities.contains(*login) || w.contains(*login))
+                .cloned()
+                .collect();
+            let missing: Vec<&String> = w.iter().filter(|l| !result.contains(*l)).collect();
+            if !missing.is_empty() {
+                let names: Vec<&str> = missing.iter().map(|s| s.as_str()).collect();
+                out.refused.push(format!(
+                    "{what}: not adding {} (the forge allows only {}; adding would loosen it)",
+                    names.join(", "),
+                    Allow::Only(h.clone())
+                ));
+            }
+            let extra: Vec<&String> = result.iter().filter(|l| !w.contains(*l)).collect();
+            if !extra.is_empty() {
+                let names: Vec<&str> = extra.iter().map(|s| s.as_str()).collect();
+                out.kept.push(format!("{what}: also {}", names.join(", ")));
+            }
+            Allow::Only(result)
+        }
+    }
+}
+
+/// Merges `want` into what the forge has (`have`, `None` when the pattern
+/// is unprotected). Every field ends at least as strict as `have`'s.
+pub fn tighten(
+    have: Option<&BranchProtection>,
+    want: &BranchProtection,
+    identities: &BTreeSet<String>,
+) -> Tightened {
+    let none = BranchProtection::none(&want.pattern);
+    let have = have.unwrap_or(&none);
+    let mut out = Tightened {
+        result: want.clone(),
+        kept: Vec::new(),
+        refused: Vec::new(),
+    };
+    let push = tighten_allow("push", &have.push, &want.push, identities, &mut out);
+    let merge = tighten_allow("merge", &have.merge, &want.merge, identities, &mut out);
+    let approvers = tighten_allow(
+        "approvals that count",
+        &have.approvers,
+        &want.approvers,
+        identities,
+        &mut out,
+    );
+    if have.required_approvals > want.required_approvals {
+        out.kept
+            .push(format!("required approvals: {}", have.required_approvals));
+    }
+    let bypass: BTreeSet<String> = have
+        .bypass
+        .iter()
+        .filter(|b| !identities.contains(&b.to_lowercase()))
+        .cloned()
+        .collect();
+    if !bypass.is_empty() {
+        out.kept.push(format!(
+            "may bypass it: {} (check none of them is an agent's account)",
+            bypass.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    out.result = BranchProtection {
+        pattern: want.pattern.clone(),
+        push,
+        merge,
+        required_approvals: have.required_approvals.max(want.required_approvals),
+        approvers,
+        dismiss_stale_approvals: have.dismiss_stale_approvals || want.dismiss_stale_approvals,
+        block_on_rejected_reviews: have.block_on_rejected_reviews || want.block_on_rejected_reviews,
+        require_last_push_approval: have.require_last_push_approval
+            || want.require_last_push_approval,
+        allow_force_push: have.allow_force_push && want.allow_force_push,
+        allow_deletion: have.allow_deletion && want.allow_deletion,
+        bypass,
+    };
+    out
+}
+
+/// How `have` is looser than `want` asks, one phrase per difference, for
+/// `doctor`. Empty when [`tighten`] would change nothing. `agent` names the
+/// agent identity's login, for the merge difference doctor shows first.
+pub fn drift(
+    have: Option<&BranchProtection>,
+    want: &BranchProtection,
+    identities: &BTreeSet<String>,
+    agent: Option<&str>,
+) -> Vec<String> {
+    let t = tighten(have, want, identities);
+    if have == Some(&t.result) {
+        return Vec::new();
+    }
+    let Some(have) = have else {
+        return vec!["not protected".into()];
+    };
+    let r = &t.result;
+    let mut out = Vec::new();
+    if let Some(agent) = agent
+        && have.merge.allows(agent)
+        && !r.merge.allows(agent)
+    {
+        out.push("forge allows agent merges, config says human".to_string());
+    } else if have.merge != r.merge {
+        out.push(format!("merges allowed for {}", have.merge));
+    }
+    if have.push != r.push {
+        out.push(format!("direct pushes allowed for {}", have.push));
+    }
+    if have.required_approvals != r.required_approvals {
+        out.push(format!(
+            "{} required approvals, config needs {}",
+            have.required_approvals, r.required_approvals
+        ));
+    }
+    if have.approvers != r.approvers {
+        out.push(format!("approvals count from {}", have.approvers));
+    }
+    let switches = [
+        (
+            have.dismiss_stale_approvals != r.dismiss_stale_approvals,
+            "stale approvals aren't dismissed",
+        ),
+        (
+            have.block_on_rejected_reviews != r.block_on_rejected_reviews,
+            "a rejecting review doesn't block the merge",
+        ),
+        (
+            have.require_last_push_approval != r.require_last_push_approval,
+            "the last push needn't be approved by someone else",
+        ),
+        (
+            have.allow_force_push != r.allow_force_push,
+            "force pushes are allowed",
+        ),
+        (
+            have.allow_deletion != r.allow_deletion,
+            "the branch can be deleted",
+        ),
+        (have.bypass != r.bypass, "an identity may bypass it"),
+    ];
+    out.extend(
+        switches
+            .iter()
+            .filter(|(d, _)| *d)
+            .map(|(_, t)| t.to_string()),
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids() -> BTreeSet<String> {
+        ["agent", "reviewer"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    fn main_rule() -> BranchProtection {
+        BranchProtection {
+            pattern: "main".into(),
+            push: Allow::no_one(),
+            merge: Allow::only(["david"]),
+            required_approvals: 1,
+            approvers: Allow::only(["david"]),
+            dismiss_stale_approvals: true,
+            block_on_rejected_reviews: true,
+            require_last_push_approval: true,
+            allow_force_push: false,
+            allow_deletion: false,
+            bypass: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn unprotected_becomes_the_desired_protection() {
+        let t = tighten(None, &main_rule(), &ids());
+        assert_eq!(t.result, main_rule());
+        assert!(t.refused.is_empty() && t.kept.is_empty());
+    }
+
+    #[test]
+    fn tightening_twice_changes_nothing() {
+        let first = tighten(None, &main_rule(), &ids()).result;
+        let second = tighten(Some(&first), &main_rule(), &ids());
+        assert!(second.unchanged(Some(&first)));
+    }
+
+    #[test]
+    fn stricter_settings_are_kept_and_loosening_is_refused() {
+        let mut have = main_rule();
+        have.merge = Allow::only(["alice", "agent"]);
+        have.required_approvals = 2;
+        have.allow_force_push = false;
+        let t = tighten(Some(&have), &main_rule(), &ids());
+        // The agent loses merge rights; alice keeps hers; david isn't added.
+        assert_eq!(t.result.merge, Allow::only(["alice"]));
+        assert_eq!(t.result.required_approvals, 2);
+        assert!(
+            t.refused.iter().any(|r| r.contains("not adding david")),
+            "{t:?}"
+        );
+        assert!(t.kept.iter().any(|k| k.contains("required approvals: 2")));
+    }
+
+    #[test]
+    fn drift_names_agent_merges_first() {
+        let mut have = main_rule();
+        have.merge = Allow::Anyone;
+        let d = drift(Some(&have), &main_rule(), &ids(), Some("agent"));
+        assert_eq!(d, ["forge allows agent merges, config says human"]);
+        assert!(drift(Some(&main_rule()), &main_rule(), &ids(), Some("agent")).is_empty());
+        assert_eq!(drift(None, &main_rule(), &ids(), None), ["not protected"]);
+    }
+
+    #[test]
+    fn fit_drops_what_the_forge_cannot_hold() {
+        let github = ProtectionSupport {
+            push_lists: false,
+            merge_lists: false,
+            approver_lists: false,
+            last_push_approval: true,
+            dismiss_stale: true,
+            block_on_rejected: false,
+            deletable_protected_branches: true,
+        };
+        let fitted = main_rule().fit(&github);
+        assert_eq!(fitted.push, Allow::no_one());
+        assert_eq!(fitted.merge, Allow::Anyone);
+        assert!(!fitted.block_on_rejected_reviews);
+        let mut some_push = main_rule();
+        some_push.push = Allow::only(["david"]);
+        assert_eq!(some_push.fit(&github).push, Allow::Anyone);
+    }
+}

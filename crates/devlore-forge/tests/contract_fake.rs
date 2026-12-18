@@ -105,3 +105,24 @@ fn fake_ac3_hits_every_armed_fault() {
     contract::ac3_comment_create_is_idempotent(&fx);
     assert_eq!(fx.hub.pending_faults(), 0, "every armed fault was hit");
 }
+
+// [#13-AC8]
+#[test]
+fn fake_orphan_branch_shares_no_history() {
+    contract::orphan_branch_shares_no_history(&fx());
+}
+
+#[test]
+fn fake_branch_create_from_base() {
+    contract::branch_create_from_base(&fx());
+}
+
+#[test]
+fn fake_file_put_creates_and_replaces() {
+    contract::file_put_creates_and_replaces(&fx());
+}
+
+#[test]
+fn fake_protection_round_trips() {
+    contract::protection_round_trips(&fx());
+}

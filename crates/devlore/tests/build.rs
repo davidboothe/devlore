@@ -1125,6 +1125,43 @@ impl Forge for PushBeforeMerge {
         self.inner.hub().push_commit(self.branch)?;
         self.inner.merge(n, method, expected_head)
     }
+    fn file_put(
+        &self,
+        branch: &str,
+        path: &str,
+        bytes: &[u8],
+        message: &str,
+    ) -> devlore_forge::Result<devlore_forge::FileUrl> {
+        self.inner.file_put(branch, path, bytes, message)
+    }
+    fn repo_info(&self) -> devlore_forge::Result<devlore_forge::RepoInfo> {
+        self.inner.repo_info()
+    }
+    fn branch_get(&self, name: &str) -> devlore_forge::Result<Option<devlore_forge::BranchInfo>> {
+        self.inner.branch_get(name)
+    }
+    fn branch_create(
+        &self,
+        name: &str,
+        start: &devlore_forge::BranchStart,
+    ) -> devlore_forge::Result<devlore_forge::BranchInfo> {
+        self.inner.branch_create(name, start)
+    }
+    fn protection_support(&self) -> devlore_forge::ProtectionSupport {
+        self.inner.protection_support()
+    }
+    fn protection_get(
+        &self,
+        pattern: &str,
+    ) -> devlore_forge::Result<Option<devlore_forge::BranchProtection>> {
+        self.inner.protection_get(pattern)
+    }
+    fn protection_apply(
+        &self,
+        rules: &[devlore_forge::BranchProtection],
+    ) -> devlore_forge::Result<()> {
+        self.inner.protection_apply(rules)
+    }
     fn file_get(&self, branch: &str, path: &str) -> devlore_forge::Result<Option<String>> {
         self.inner.file_get(branch, path)
     }

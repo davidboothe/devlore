@@ -282,6 +282,15 @@ impl ContractFixture for GitHubFixture {
         Ok(())
     }
 
+    fn shares_history(&self, a: &str, b: &str) -> Result<bool> {
+        // GitHub answers 404 ("No common ancestor") for unrelated histories.
+        match self.call(Method::Get, &format!("/compare/{b}...{a}"), None) {
+            Ok(_) => Ok(true),
+            Err(ForgeError::NotFound { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     fn seed_comments(&self, n: u64, bodies: &[String]) -> Result<()> {
         for body in bodies {
             self.agent
@@ -402,4 +411,18 @@ fn github_own_permission_allows_writes() {
 fn github_file_get_reads_one_branch() {
     contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::file_get_reads_one_branch(&fx());
+}
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
+fn github_orphan_branch_shares_no_history() {
+    contract::require_live("DEVLORE_LIVE_GITHUB");
+    contract::orphan_branch_shares_no_history(&fx());
+}
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
+fn github_file_put_creates_and_replaces() {
+    contract::require_live("DEVLORE_LIVE_GITHUB");
+    contract::file_put_creates_and_replaces(&fx());
 }

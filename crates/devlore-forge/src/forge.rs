@@ -4,9 +4,10 @@
 use crate::comment::NewComment;
 use crate::error::Result;
 use crate::types::{
-    Capabilities, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec, LabelsEnsured,
-    MergeMethod, MergeResult, Milestone, MilestoneRef, NewIssue, NewPr, NewReview, Permission, Pr,
-    Review, ReviewComment, User,
+    BranchInfo, BranchProtection, BranchStart, Capabilities, CheckStatus, Comment, FileUrl, Issue,
+    IssueQuery, IssueState, LabelSpec, LabelsEnsured, MergeMethod, MergeResult, Milestone,
+    MilestoneRef, NewIssue, NewPr, NewReview, Permission, Pr, ProtectionSupport, RepoInfo, Review,
+    ReviewComment, User,
 };
 
 /// One forge account acting on one repository.
@@ -147,6 +148,42 @@ pub trait Forge {
     /// a regular file. A file that isn't UTF-8 text is
     /// [`ForgeError::Decode`](crate::ForgeError::Decode).
     fn file_get(&self, branch: &str, path: &str) -> Result<Option<String>>;
+
+    /// Writes `bytes` to `path` on `branch` as one commit with `message`,
+    /// creating the file or replacing it, and returns its raw link. The
+    /// path rules are [`Forge::file_get`]'s. The branch must exist.
+    fn file_put(&self, branch: &str, path: &str, bytes: &[u8], message: &str) -> Result<FileUrl>;
+
+    // Repository and branches
+
+    /// The default branch, and whether issue dependencies are enabled.
+    fn repo_info(&self) -> Result<RepoInfo>;
+    /// Branch `name`'s head, or `None` when there is no such branch.
+    fn branch_get(&self, name: &str) -> Result<Option<BranchInfo>>;
+    /// Creates branch `name`. An existing branch is
+    /// [`ForgeError::Rejected`](crate::ForgeError::Rejected) (422): callers
+    /// check with [`Forge::branch_get`] first. A backend whose API can't
+    /// make a commit without a parent (Gitea) answers
+    /// [`BranchStart::Orphan`] with
+    /// [`ForgeError::Unsupported`](crate::ForgeError::Unsupported), before
+    /// any write.
+    fn branch_create(&self, name: &str, start: &BranchStart) -> Result<BranchInfo>;
+
+    // Protection (forge.md, "Native protection as a backstop")
+
+    /// What this forge's branch protection can express.
+    fn protection_support(&self) -> ProtectionSupport;
+    /// The protection devlore manages for branch pattern `pattern` (Gitea:
+    /// the protection rule named `pattern`; GitHub: the ruleset named
+    /// `devlore: <pattern>`), or `None` when there is none (or it isn't
+    /// enforced). Reading it needs admin rights on both forges.
+    fn protection_get(&self, pattern: &str) -> Result<Option<BranchProtection>>;
+    /// Writes each rule exactly as given, creating or replacing the one for
+    /// its pattern; settings devlore doesn't model are left as the forge
+    /// has them. It never decides what to write: callers merge with what
+    /// the forge has first, so protection only gets stricter
+    /// (`devlore_core::protect::tighten`).
+    fn protection_apply(&self, rules: &[BranchProtection]) -> Result<()>;
 
     // Labels
 

@@ -10,5 +10,7 @@ pub mod build;
 pub mod config;
 pub mod event;
 pub mod hash;
+pub mod install;
+pub mod protect;
 pub mod run;
 pub mod spec;

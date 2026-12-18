@@ -1169,11 +1169,21 @@ pub fn tick(input: &TickInput) -> TickPlan {
                 ));
             }
         } else if let Some(pr) = i.pr.as_ref().filter(|p| p.state == PrState::Merged) {
-            actions.push(TickAction::Close {
-                issue: i.number,
-                pr: pr.number,
-            });
-            status = IssueStatus::Closing { pr: pr.number };
+            // The runner closes only what merged into the milestone branch:
+            // anything else isn't the milestone's work.
+            if pr.base == input.branch {
+                actions.push(TickAction::Close {
+                    issue: i.number,
+                    pr: pr.number,
+                });
+                status = IssueStatus::Closing { pr: pr.number };
+            } else {
+                status = IssueStatus::Human(format!(
+                    "PR #{} merged into `{}`, not the milestone branch: the runner leaves #{} \
+                     open",
+                    pr.number, pr.base, i.number
+                ));
+            }
         } else if let Some(run) = &i.live {
             status = IssueStatus::Live(run.clone());
         } else if let Some(why) = stuck_rows.get(&i.number) {
@@ -1194,14 +1204,27 @@ pub fn tick(input: &TickInput) -> TickPlan {
         } else {
             match &i.next {
                 Action::RunRole(r) => start(2, r.clone(), "", &mut status),
-                Action::Merge(m) => {
-                    actions.push(TickAction::Merge {
-                        issue: i.number,
-                        pr: m.pr,
-                        head: m.head.clone(),
-                    });
-                    status = IssueStatus::Merging { pr: m.pr };
-                }
+                // The runner merges only into the milestone branch; a PR
+                // that targets another branch follows that branch's rule,
+                // by hand.
+                Action::Merge(m) => match i.pr.as_ref().map(|p| p.base.as_str()) {
+                    Some(base) if base == input.branch => {
+                        actions.push(TickAction::Merge {
+                            issue: i.number,
+                            pr: m.pr,
+                            head: m.head.clone(),
+                        });
+                        status = IssueStatus::Merging { pr: m.pr };
+                    }
+                    other => {
+                        status = IssueStatus::Human(format!(
+                            "PR #{} targets `{}`, not the milestone branch: the runner doesn't \
+                             merge it",
+                            m.pr,
+                            other.unwrap_or("?")
+                        ))
+                    }
+                },
                 Action::AskHuman(a) => status = IssueStatus::Human(human_reason(i, a)),
                 Action::Wait(w) => {
                     status = IssueStatus::Waiting(match w.on {
@@ -1647,17 +1670,74 @@ pub fn integration_line(agent: Option<&str>, state: &str) -> String {
     }
 }
 
-/// The milestone PR's body: a table of each issue, its approved spec hash,
-/// its PR and its QA, then the integration review's line.
+/// What the milestone branch changes in devlore's own files
+/// (`.devlore/`: the merge rules, identities, role overrides), compared
+/// with the default branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyChange {
+    None,
+    /// These `.devlore/` files changed.
+    Changed(Vec<String>),
+    /// The forge's file list was cut short: they may have.
+    Unknown,
+}
+
+impl PolicyChange {
+    /// From the files the milestone branch changed since the merge base
+    /// with the default branch.
+    pub fn of(files: &[String], truncated: bool) -> PolicyChange {
+        let changed: Vec<String> = files
+            .iter()
+            .filter(|f| f.starts_with(".devlore/"))
+            .cloned()
+            .collect();
+        if !changed.is_empty() {
+            PolicyChange::Changed(changed)
+        } else if truncated {
+            PolicyChange::Unknown
+        } else {
+            PolicyChange::None
+        }
+    }
+}
+
+/// The policy warning in the milestone PR's body, if any.
+fn policy_warning(change: &PolicyChange, default_branch: &str) -> Option<String> {
+    match change {
+        PolicyChange::None => None,
+        PolicyChange::Changed(files) => {
+            let list: Vec<String> = files.iter().map(|f| format!("`{f}`")).collect();
+            Some(format!(
+                "**Policy change:** this milestone changes {}. Merging it changes devlore's \
+                 rules on {default_branch} (merge rules, identities, checks): review that diff \
+                 before approving.",
+                list.join(", ")
+            ))
+        }
+        PolicyChange::Unknown => Some(format!(
+            "**Policy change unknown:** the forge listed too many files to tell whether this \
+             milestone changes `.devlore/`: check `.devlore/config.yaml` against \
+             {default_branch} before approving."
+        )),
+    }
+}
+
+/// The milestone PR's body: a policy warning when the milestone changes
+/// `.devlore/`, a table of each issue, its approved spec hash, its PR and
+/// its QA, then the integration review's line.
 pub fn milestone_pr_body(
     milestone: &str,
     default_branch: &str,
     rows: &[PrBodyRow],
     integration: &str,
+    policy: &PolicyChange,
 ) -> String {
-    let mut out = format!(
-        "Milestone {milestone} into {default_branch}\n\n| Issue | Spec hash | PR | QA |\n| --- | --- | --- | --- |\n"
-    );
+    let mut out = format!("Milestone {milestone} into {default_branch}\n\n");
+    if let Some(w) = policy_warning(policy, default_branch) {
+        out.push_str(&w);
+        out.push_str("\n\n");
+    }
+    out.push_str("| Issue | Spec hash | PR | QA |\n| --- | --- | --- | --- |\n");
     for r in rows {
         out.push_str(&format!(
             "| #{} | {} | {} | {} |\n",

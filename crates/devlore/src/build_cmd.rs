@@ -1843,7 +1843,8 @@ pub fn close_issue(
             format!(
                 "PR #{pr} ({}) merged into `{base}` at {}. devlore closes the issue itself: \
                  `Closes #{n}` only closes issues on merges into the default branch.",
-                pr_url(config, pr),
+                // `forge.url` may carry a user name or token: never post it.
+                crate::forge_cmd::redact(&pr_url(config, pr)),
                 short(head, HEAD)
             ),
         );
@@ -1897,6 +1898,36 @@ mod tests {
             hint.contains("natively at https://gitea.test/o/r/pulls/57 "),
             "{hint}"
         );
+    }
+
+    #[test]
+    fn the_issue_closed_event_never_posts_credentials_from_the_forge_url() {
+        use devlore_forge::fake::FakeHub;
+        let config = Config {
+            forge: Some(devlore_core::config::model::Forge {
+                kind: Some(ForgeKind::Gitea),
+                url: Some("https://david:t0kenS3cret@gitea.test".into()),
+                repo: Some("o/r".into()),
+                ..Default::default()
+            }),
+            identities: None,
+            ..Default::default()
+        };
+        let hub = FakeHub::new();
+        let agent = hub.login("agent");
+        let n = agent
+            .issue_create(&devlore_forge::NewIssue::default())
+            .unwrap()
+            .number;
+        let trust = Trust::new(["agent"], Some("agent"));
+        close_issue(&agent, &config, &trust, n, 7, "milestone/v1", "abc1234def").unwrap();
+        let body = &agent.comments(n).unwrap()[0].body;
+        assert!(
+            !body.contains("t0kenS3cret") && !body.contains("david:"),
+            "{body}"
+        );
+        assert!(body.contains("https://gitea.test/o/r/pulls/7"), "{body}");
+        assert_eq!(agent.issue_get(n).unwrap().state, IssueState::Closed);
     }
 
     #[test]

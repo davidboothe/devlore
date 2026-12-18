@@ -1564,3 +1564,80 @@ fn configure_says_when_it_ignores_a_bad_recorded_branch() {
         "{out}"
     );
 }
+
+/// A sync that doesn't go through (here a conflict with work already on
+/// the milestone branch) holds this tick's issue merges.
+#[test]
+fn a_failed_sync_holds_the_ticks_merges() {
+    let s = Setup::new(2, "human");
+    let n = s.issue("Export campaign");
+    s.start();
+    success(s.deps(json!([])));
+    let pr = s.pr(n, "app/export.ts");
+    s.approve_review(pr);
+    // Main and the milestone branch both changed app/shared.ts: no open
+    // PR touches it, so the sync runs, and the forge reports a conflict.
+    s.hub()
+        .put_file(BRANCH, "app/shared.ts", "milestone\n")
+        .unwrap();
+    s.hub().put_file("main", "app/shared.ts", "main\n").unwrap();
+    let report = s.tick();
+    let lines = report.lines.join("\n");
+    assert!(
+        lines.contains("conflicts with work already merged"),
+        "{lines}"
+    );
+    assert!(
+        lines.contains(&format!("#{n} next: merge → held")),
+        "{lines}"
+    );
+    assert!(s.hub().merges().is_empty());
+    assert_eq!(s.agent().pr_get(pr).unwrap().state, PrState::Open);
+    assert_eq!(s.agent().issue_get(n).unwrap().state, IssueState::Open);
+}
+
+/// Two milestones never share a branch.
+#[test]
+fn start_refuses_a_branch_another_milestone_records() {
+    let s = Setup::new(2, "human");
+    let other = s.hub().create_milestone(
+        "V1 Editor",
+        "<!-- devlore:milestone v1 {\"branch\":\"milestone/v1-editor\"} -->",
+    );
+    let policy = |forge: &dyn Forge, b: &str, t: Option<&str>| s.policy(forge, b, t);
+    let refused = failure(milestone_cmd::start(
+        &s.agent(),
+        &policy,
+        &s.milestone.to_string(),
+    ));
+    assert!(
+        refused.contains(&format!("is already milestone `V1 Editor` (#{other})'s")),
+        "{refused}"
+    );
+    assert!(s.agent().branch_get(BRANCH).unwrap().is_none());
+}
+
+/// The milestone PR flags a change to `.devlore/config.yaml` on the
+/// milestone branch, above everything else.
+#[test]
+fn the_milestone_pr_flags_a_policy_change_on_the_milestone_branch() {
+    let s = Setup::new(2, "human");
+    finished(&s);
+    let shared = s.agent().file_get(BRANCH, CONFIG).unwrap().unwrap();
+    s.hub()
+        .put_file(BRANCH, CONFIG, &format!("{shared}# loosened\n"))
+        .unwrap();
+    s.tick();
+    let prs = s.milestone_prs();
+    assert_eq!(prs.len(), 1, "{prs:?}");
+    assert!(
+        prs[0].body.starts_with(
+            "Milestone v1-editor into main\n\n**Policy change:** this milestone changes \
+             `.devlore/config.yaml`."
+        ),
+        "{}",
+        prs[0].body
+    );
+    s.release();
+    s.wait_stopped(&[prs[0].number]);
+}

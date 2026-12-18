@@ -13,9 +13,9 @@ use devlore_core::build::stage::Stage;
 use devlore_core::config::model::{MergeMethod, Merger};
 use devlore_core::milestone::{
     DepsRefusal, Edge, IntegrationVerdict, IssueInput, IssuePr, IssueStatus, LiveRun, MilestonePr,
-    PrBodyRow, PrStatus, Readiness, SequencerStatus, StatusHeader, SyncStatus, TickAction,
-    TickInput, check_deps, cycle_text, integration_line, marks, milestone_pr_body, readiness,
-    render_status, replace_integration_line, run_key, tick,
+    PolicyChange, PrBodyRow, PrStatus, Readiness, SequencerStatus, StatusHeader, SyncStatus,
+    TickAction, TickInput, check_deps, cycle_text, integration_line, marks, milestone_pr_body,
+    readiness, render_status, replace_integration_line, run_key, tick,
 };
 use devlore_core::spec::reduce::{Comment, Trust};
 
@@ -707,6 +707,7 @@ fn the_milestone_pr_body_lists_each_issue_and_the_review_line() {
             },
         ],
         &integration_line(Some("codex"), "pending"),
+        &PolicyChange::None,
     );
     assert_eq!(
         body,
@@ -856,4 +857,69 @@ fn a_milestone_pr_of_a_milestone_with_no_issues_waits_on_the_human() {
         line.contains("has no issues") && line.contains("waiting on you"),
         "{line}"
     );
+}
+
+#[test]
+fn the_runner_merges_and_closes_only_prs_into_the_milestone_branch() {
+    // A PR into main whose `next` is merge: not the runner's to merge.
+    let mut a = ready(42, "Export", &[]);
+    let mut p = pr(57, PrState::Open, &[]);
+    p.base = "main".into();
+    a.pr = Some(p);
+    a.next = Action::Merge(MergeAction {
+        issue: 42,
+        pr: 57,
+        head: "head57".into(),
+        merger: Merger::Human,
+        method: MergeMethod::Squash,
+    });
+    // A PR that merged into main while its issue is open: not the runner's
+    // to close.
+    let mut b = ready(43, "Import", &[]);
+    let mut q = pr(58, PrState::Merged, &[]);
+    q.base = "main".into();
+    b.pr = Some(q);
+    b.next = Action::Done(Done { issue: 43 });
+    let plan = tick(&input(vec![a, b], 2));
+    assert!(plan.actions.is_empty(), "{plan:#?}");
+    assert!(matches!(status(&plan, 42), IssueStatus::Human(w) if w.contains("targets `main`")));
+    assert!(matches!(status(&plan, 43), IssueStatus::Human(w) if w.contains("merged into `main`")));
+}
+
+#[test]
+fn the_milestone_pr_body_flags_changes_to_devlores_own_files() {
+    let rows = [PrBodyRow {
+        issue: 41,
+        spec_hash: "1a2b3c4dffff".into(),
+        pr: Some(55),
+        qa: "passed".into(),
+    }];
+    let files = vec!["app/x.ts".to_string(), ".devlore/config.yaml".to_string()];
+    let change = PolicyChange::of(&files, false);
+    assert_eq!(
+        change,
+        PolicyChange::Changed(vec![".devlore/config.yaml".into()])
+    );
+    let body = milestone_pr_body("v1-editor", "main", &rows, "Integration review: x", &change);
+    assert!(
+        body.starts_with(
+            "Milestone v1-editor into main\n\n**Policy change:** this milestone changes \
+             `.devlore/config.yaml`."
+        ),
+        "{body}"
+    );
+    assert_eq!(
+        PolicyChange::of(&["app/x.ts".into()], false),
+        PolicyChange::None
+    );
+    let unknown = PolicyChange::of(&["app/x.ts".into()], true);
+    assert_eq!(unknown, PolicyChange::Unknown);
+    let body = milestone_pr_body(
+        "v1-editor",
+        "main",
+        &rows,
+        "Integration review: x",
+        &unknown,
+    );
+    assert!(body.contains("**Policy change unknown:**"), "{body}");
 }

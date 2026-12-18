@@ -199,6 +199,24 @@ pub fn start(agent: &dyn Forge, policy: PolicyFn<'_>, arg: &str) -> Result<Outpu
             ms.title
         )));
     }
+    // Two milestones never share a branch (two titles with one slug): the
+    // other's issues would merge into this one's.
+    let owners: Vec<String> = agent
+        .milestone_list()
+        .map_err(forge_err)?
+        .into_iter()
+        .filter(|m| m.number != ms.number)
+        .filter(|m| core_ms::read_block(&m.description).branch() == Some(branch.as_str()))
+        .map(|m| format!("`{}` (#{})", m.title, m.number))
+        .collect();
+    if !owners.is_empty() {
+        return Err(fail(format!(
+            "branch `{branch}` is already milestone {}'s: rename milestone `{}` so its slug \
+             differs; nothing was changed",
+            owners.join(", "),
+            ms.title
+        )));
+    }
     let (sha, how) = match agent.branch_get(&branch).map_err(forge_err)? {
         // Recorded already: `start` ran before.
         Some(b) if block.branch.is_some() => (b.sha, "already existed".to_string()),
@@ -1002,6 +1020,10 @@ fn tick_locked(ctx: &Ctx<'_>) -> Result<TickReport, Failure> {
     let mut starts: Vec<Start> = Vec::new();
     let mut open_pr: Option<bool> = None;
     let mut done: BTreeSet<u64> = BTreeSet::new();
+    // Whether this tick's sync of the default branch failed (moved, a
+    // conflict, an error): then no issue PR merges this tick, since the
+    // plan assumed the milestone branch had the default branch's head.
+    let mut sync_failed = false;
     for action in &plan.actions {
         match action {
             TickAction::SyncUpstream { head } => {
@@ -1009,12 +1031,13 @@ fn tick_locked(ctx: &Ctx<'_>) -> Result<TickReport, Failure> {
                     "Merge {} into {} (devlore milestone runner)",
                     state.default_branch, state.branch
                 );
-                let line = match agent.branch_merge(
-                    &state.branch,
-                    &state.default_branch,
-                    head,
-                    &message,
-                ) {
+                let merged =
+                    agent.branch_merge(&state.branch, &state.default_branch, head, &message);
+                sync_failed = !matches!(
+                    merged,
+                    Ok(BranchMerge::Merged { .. } | BranchMerge::UpToDate)
+                );
+                let line = match merged {
                     Ok(BranchMerge::Merged { sha }) => format!(
                         "tick: merged {} into {} (at {}){}",
                         state.default_branch,
@@ -1072,6 +1095,14 @@ fn tick_locked(ctx: &Ctx<'_>) -> Result<TickReport, Failure> {
             }
             TickAction::Merge { issue, pr, head } => {
                 done.insert(*issue);
+                if sync_failed {
+                    log(format!(
+                        "#{issue} next: merge → held: merging {} into {} didn't go through \
+                         this tick; PR #{pr} merges on a later tick",
+                        state.default_branch, state.branch
+                    ));
+                    continue;
+                }
                 let out = build_cmd::pr_merge(agent, ctx.config, ctx.policy, *pr, Some(head));
                 let line = match out {
                     Ok(o) if o.success => format!(
@@ -1343,11 +1374,17 @@ fn open_the_milestone_pr(ctx: &Ctx<'_>, state: &State) -> Result<Pr, Failure> {
         })
         .collect();
     let reviewer = role_agent(ctx.config, Role::IntegrationReviewer.as_str());
+    // What the milestone changes in `.devlore/` (merge rules, identities):
+    // flagged at the top, so the human sees it before approving.
+    let changed = agent
+        .compare(&state.default_branch, &state.branch)
+        .map_err(forge_err)?;
     let body = core_ms::milestone_pr_body(
         &state.slug,
         &state.default_branch,
         &rows,
         &core_ms::integration_line(reviewer, "pending"),
+        &core_ms::PolicyChange::of(&changed.files, changed.truncated),
     );
     agent
         .pr_create(&NewPr {

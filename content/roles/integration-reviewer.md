@@ -22,6 +22,7 @@ Each issue was reviewed against its own spec. Look for what only shows when they
 3. **Broken flows across issues.** A user flow that crosses issues and doesn't work end to end: a link to a page another issue renamed, an export another issue's import can't read.
 4. **The milestone's decisions.** The merged whole follows the parent's Decisions and the ADRs the specs cite.
 5. **The checks.** The project's checks pass at the head.
+6. **Policy changes.** Diff `.devlore/` against the default branch (`git diff origin/<default branch>...<head> -- .devlore/`). The merge rules, identities, required checks and role overrides there become the default branch's once the milestone PR merges. Call out every change in your notes, quoting it, even when it looks harmless; a change that loosens a merge rule, adds an identity, or drops a required check or QA is `changes`, unless an issue's approved spec asked for exactly that change.
 
 A problem is a finding only when the merged whole is wrong. Say which issues it involves, which files, and what would fix it.
 

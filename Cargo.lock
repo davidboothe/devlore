@@ -724,6 +724,7 @@ dependencies = [
 name = "devlore-core"
 version = "0.0.1"
 dependencies = [
+ "insta",
  "jsonschema",
  "proptest",
  "saphyr",

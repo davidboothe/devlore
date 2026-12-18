@@ -1,0 +1,12 @@
+# Bundled preset: webapp. A web application built and tested with npm.
+# Spec types (`feature`, `bug`), AC levels (unit / route / story / qa) and
+# merge rules come from `base`; this preset adds the project commands.
+# A project uses it with `extends: webapp` and states only how it differs.
+name: webapp
+extends: base
+
+commands:
+  install: npm install
+  verify: npm test
+  verify_ui: npm run test:e2e
+  dev: npm run dev

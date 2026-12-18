@@ -1,0 +1,68 @@
+{
+  "identities": {
+    "agent": "agent",
+    "reviewer": "reviewer"
+  },
+  "hashes": {
+    "H1": "17fc7c47842694ee967f207c4d779da255095310b59ae80acb993d7b5265e56b",
+    "H2": "f8c0f9af43138ab028c9fa76c22b01215560eda4cc0fa81906c6dc6699c7a8b6",
+    "H3": "40f1a64ca45b96fe71b8edbf917133ad653285ee4e081c653909b59848be213e"
+  },
+  "comments": [
+    {
+      "id": 101,
+      "author": "agent",
+      "body": "<!-- devlore:v1 {\"id\":\"ev_01JFTWOROUNDS0000000000001\",\"kind\":\"spec_start\",\"request_hash\":\"a6f4815f727f1c9e5903b35ec35b47b3bc9ee7613f21cd4f645be26d17663b4f\",\"actor\":\"agent\"} -->\nEditors keep asking for a way to get a campaign out of the studio. Let them export a campaign as a zip, one markdown file per post, so they can send it to a reviewer.\n"
+    },
+    {
+      "id": 102,
+      "author": "agent",
+      "body": "<!-- devlore:v1 {\"id\":\"ev_01JFTWOROUNDS0000000000002\",\"kind\":\"spec_submit\",\"hash\":\"17fc7c47842694ee967f207c4d779da255095310b59ae80acb993d7b5265e56b\",\"actor\":\"agent\",\"agent\":\"claude\"} -->\n**agent · claude** · Spec submitted for AI review\n"
+    },
+    {
+      "id": 103,
+      "author": "reviewer",
+      "body": "<!-- devlore:v1 {\"id\":\"ev_01JFTWOROUNDS0000000000003\",\"kind\":\"spec_review\",\"hash\":\"17fc7c47842694ee967f207c4d779da255095310b59ae80acb993d7b5265e56b\",\"round\":1,\"verdict\":\"gaps\",\"gaps\":[{\"category\":\"answered\",\"text\":\"AC3 doesn't say which status code an empty campaign gets.\"},{\"category\":\"author\",\"text\":\"Should drafts be exported?\"},{\"category\":\"human\",\"text\":\"Is PDF export wanted in this issue?\"}],\"agent\":\"codex\",\"actor\":\"reviewer\"} -->\n**reviewer · codex** · AI review round 1: 3 gaps\n"
+    },
+    {
+      "id": 104,
+      "author": "agent",
+      "body": "<!-- devlore:v1 {\"id\":\"ev_01JFTWOROUNDS0000000000004\",\"kind\":\"spec_submit\",\"hash\":\"f8c0f9af43138ab028c9fa76c22b01215560eda4cc0fa81906c6dc6699c7a8b6\",\"actor\":\"agent\",\"agent\":\"claude\"} -->\n**agent · claude** · Spec submitted for AI review\n"
+    },
+    {
+      "id": 105,
+      "author": "reviewer",
+      "body": "<!-- devlore:v1 {\"id\":\"ev_01JFTWOROUNDS0000000000005\",\"kind\":\"spec_review\",\"hash\":\"f8c0f9af43138ab028c9fa76c22b01215560eda4cc0fa81906c6dc6699c7a8b6\",\"round\":2,\"verdict\":\"passed\",\"agent\":\"codex\",\"actor\":\"reviewer\"} -->\n**reviewer · codex** · AI review round 2: passed\n"
+    },
+    {
+      "id": 106,
+      "author": "agent",
+      "body": "<!-- devlore:v1 {\"id\":\"ev_01JFTWOROUNDS0000000000006\",\"kind\":\"review_request\",\"hash\":\"f8c0f9af43138ab028c9fa76c22b01215560eda4cc0fa81906c6dc6699c7a8b6\",\"round\":1,\"acs\":{\"1\":{\"when\":\"2f7b2d4430b370da\",\"then\":\"690e09d504f7d51d\"},\"2\":{\"when\":\"48cc93bb8be5acda\",\"then\":\"ec2342257b004181\"},\"3\":{\"when\":\"d773afa0ea47d91b\",\"then\":\"e6e53e6eabc61246\"},\"4\":{\"when\":\"566b9724057142a1\",\"then\":\"9d4b7a20b51ded3b\"},\"5\":{\"when\":\"adc340e847256184\",\"then\":\"75d3a09012bc0a3d\"}},\"actor\":\"agent\",\"agent\":\"claude\"} -->\n**agent · claude** · Spec ready for your review\n"
+    },
+    {
+      "id": 107,
+      "author": "agent",
+      "body": "<!-- devlore:v1 {\"id\":\"ev_01JFTWOROUNDS0000000000007\",\"kind\":\"change_request\",\"requests\":[{\"id\":\"C1\",\"text\":\"Exported file names use the post slug\"},{\"id\":\"C2\",\"text\":\"Add PDF export\"}],\"actor\":\"agent\",\"agent\":\"claude\"} -->\n**agent · claude** · Change requests C1, C2\n"
+    },
+    {
+      "id": 108,
+      "author": "agent",
+      "body": "<!-- devlore:v1 {\"id\":\"ev_01JFTWOROUNDS0000000000008\",\"kind\":\"spec_submit\",\"hash\":\"40f1a64ca45b96fe71b8edbf917133ad653285ee4e081c653909b59848be213e\",\"changes\":[{\"id\":\"C1\",\"outcome\":\"done\",\"note\":\"Files are named after the slug (AC2)\"},{\"id\":\"C2\",\"outcome\":\"declined\",\"note\":\"out of scope for this issue; listed under Out of scope\"}],\"actor\":\"agent\",\"agent\":\"claude\"} -->\n**agent · claude** · Spec submitted for AI review\n"
+    },
+    {
+      "id": 109,
+      "author": "reviewer",
+      "body": "<!-- devlore:v1 {\"id\":\"ev_01JFTWOROUNDS0000000000009\",\"kind\":\"spec_review\",\"hash\":\"40f1a64ca45b96fe71b8edbf917133ad653285ee4e081c653909b59848be213e\",\"round\":3,\"verdict\":\"passed\",\"agent\":\"codex\",\"actor\":\"reviewer\"} -->\n**reviewer · codex** · AI review round 3: passed\n"
+    },
+    {
+      "id": 110,
+      "author": "agent",
+      "body": "<!-- devlore:v1 {\"id\":\"ev_01JFTWOROUNDS0000000000010\",\"kind\":\"review_request\",\"hash\":\"40f1a64ca45b96fe71b8edbf917133ad653285ee4e081c653909b59848be213e\",\"round\":2,\"acs\":{\"1\":{\"when\":\"2f7b2d4430b370da\",\"then\":\"690e09d504f7d51d\"},\"2\":{\"when\":\"48cc93bb8be5acda\",\"then\":\"ec2342257b004181\"},\"3\":{\"when\":\"d773afa0ea47d91b\",\"then\":\"e6e53e6eabc61246\"},\"4\":{\"when\":\"566b9724057142a1\",\"then\":\"9d4b7a20b51ded3b\"},\"5\":{\"when\":\"adc340e847256184\",\"then\":\"75d3a09012bc0a3d\"}},\"actor\":\"agent\",\"agent\":\"claude\"} -->\n**agent · claude** · Spec ready for your review\n"
+    },
+    {
+      "id": 111,
+      "author": "agent",
+      "body": "<!-- devlore:v1 {\"id\":\"ev_01JFTWOROUNDS0000000000011\",\"kind\":\"spec_approval\",\"hash\":\"40f1a64ca45b96fe71b8edbf917133ad653285ee4e081c653909b59848be213e\",\"by\":\"david\",\"via\":\"chat\",\"actor\":\"agent\"} -->\n**agent · claude** · Approved by david in chat\n"
+    }
+  ]
+}

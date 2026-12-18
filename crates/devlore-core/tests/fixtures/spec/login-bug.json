@@ -1,0 +1,21 @@
+{
+  "type": "bug",
+  "ui": false,
+  "sections": {
+    "goal": "An editor whose session expired can sign in again without losing the post they were writing.",
+    "repro": "1. Sign in and open a post in the editor.\n2. Wait until the session expires (or clear the session cookie).\n3. Type a sentence and click Save.\n4. Sign in on the login page that appears.",
+    "expected": "| | What happens |\n| --- | --- |\n| Expected | The editor returns to the post, with the unsaved sentence still there |\n| Actual | The editor lands on the dashboard and the sentence is lost |",
+    "out_of_scope": "- Extending session lifetime."
+  },
+  "acs": [
+    {
+      "id": 1,
+      "group": "",
+      "level": "route",
+      "given": "an editor with an expired session and unsaved changes to a post",
+      "when": "they sign in again from the login page",
+      "then": "they are sent back to the post, and the unsaved changes are restored",
+      "extra": ""
+    }
+  ]
+}

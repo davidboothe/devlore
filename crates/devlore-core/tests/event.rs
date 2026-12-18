@@ -248,6 +248,9 @@ fn kind_names_match_the_documented_list() {
             "qa",
             "merge_approval",
             "decision",
+            "spec_start",
+            "spec_submit",
+            "spec_review",
         ]
     );
     // The old name is no longer a kind.

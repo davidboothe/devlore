@@ -5,8 +5,8 @@ use crate::comment::NewComment;
 use crate::error::Result;
 use crate::types::{
     Capabilities, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec, LabelsEnsured,
-    MergeMethod, MergeResult, Milestone, MilestoneRef, NewIssue, NewPr, NewReview, Pr, Review,
-    ReviewComment, User,
+    MergeMethod, MergeResult, Milestone, MilestoneRef, NewIssue, NewPr, NewReview, Permission, Pr,
+    Review, ReviewComment, User,
 };
 
 /// One forge account acting on one repository.
@@ -28,6 +28,19 @@ pub trait Forge {
 
     /// The account this handle acts as. `devlore auth check` calls this.
     fn whoami(&self) -> Result<User>;
+
+    /// `login`'s permission on the repository (the trust rules ask whether
+    /// an event's author may write to it). An account that doesn't exist,
+    /// or isn't a collaborator on a private repository, is
+    /// [`Permission::None`]; on a public repository a non-collaborator may
+    /// read as [`Permission::Read`].
+    ///
+    /// Anything the backend can't answer is an error, never a guess: a
+    /// transport failure, a 5xx, a permission string it doesn't know, or a
+    /// 403 because this handle may not ask about other accounts (Gitea lets
+    /// a non-admin ask only about itself). Callers treat an error as "not
+    /// trusted".
+    fn permission(&self, login: &str) -> Result<Permission>;
 
     // Issues
 

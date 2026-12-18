@@ -19,6 +19,10 @@
 //! comments must point at a changed line, and the clock ticks one second per
 //! write so edits are visible in `updated_at`.
 //!
+//! Permissions are what [`FakeHub::set_permission`] set; a login never set
+//! is [`Permission::None`]. [`FakeHub::fail_next_permission`] makes the next
+//! `permission` call fail with a 5xx.
+//!
 //! Faults ([`FakeFault`]) make the next `comment_create` fail the way a
 //! network does. `comment_create` goes through the same
 //! [`idempotent::create_once`](crate::idempotent::create_once) path real
@@ -37,7 +41,7 @@ use crate::idempotent;
 use crate::types::{
     Capabilities, CheckState, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec,
     LabelsEnsured, MergeMethod, MergeResult, Milestone, MilestoneInfo, MilestoneRef, NewIssue,
-    NewPr, NewReview, Pr, PrState, Review, ReviewComment, ReviewState, Timestamp, User,
+    NewPr, NewReview, Permission, Pr, PrState, Review, ReviewComment, ReviewState, Timestamp, User,
 };
 
 /// A failure the next `comment_create` on the hub hits.
@@ -101,6 +105,9 @@ struct World {
     statuses: BTreeMap<String, Vec<CheckStatus>>,
     reviews: Vec<(u64, Review)>,
     faults: VecDeque<FakeFault>,
+    permissions: BTreeMap<String, Permission>,
+    /// 5xx statuses the next `permission` calls fail with.
+    permission_faults: VecDeque<u16>,
 }
 
 impl World {
@@ -373,6 +380,20 @@ impl FakeHub {
         Ok(())
     }
 
+    /// Sets `login`'s permission on the repository. A login never set is
+    /// [`Permission::None`].
+    pub fn set_permission(&self, login: &str, permission: Permission) {
+        self.lock()
+            .permissions
+            .insert(login.to_string(), permission);
+    }
+
+    /// Makes the next `permission` call (by any login) fail with a
+    /// [`ForgeError::Server`] of `status`, as a forge's 5xx would.
+    pub fn fail_next_permission(&self, status: u16) {
+        self.lock().permission_faults.push_back(status);
+    }
+
     /// Queues a fault for the next `comment_create` (by any login).
     pub fn inject(&self, fault: FakeFault) {
         self.lock().faults.push_back(fault);
@@ -464,6 +485,20 @@ impl Forge for FakeForge {
         Ok(User {
             login: self.login.clone(),
         })
+    }
+
+    fn permission(&self, login: &str) -> Result<Permission> {
+        let mut w = self.lock();
+        if let Some(status) = w.permission_faults.pop_front() {
+            return Err(ForgeError::Server {
+                status,
+                message: "injected failure".into(),
+            });
+        }
+        Ok(w.permissions
+            .get(login)
+            .copied()
+            .unwrap_or(Permission::None))
     }
 
     fn issue_get(&self, n: u64) -> Result<Issue> {
@@ -924,6 +959,34 @@ mod tests {
         let c = agent.comment_create(n, &NewComment::plain("x")).unwrap();
         assert!(hub.edit_comment("reviewer", c.id, "y").is_err());
         hub.edit_comment("agent", c.id, "y").unwrap();
+    }
+
+    #[test]
+    fn permissions_are_set_per_login_and_default_to_none() {
+        let hub = FakeHub::new();
+        let agent = hub.login("agent");
+        assert_eq!(agent.permission("agent").unwrap(), Permission::None);
+        hub.set_permission("agent", Permission::Write);
+        hub.set_permission("david", Permission::Admin);
+        assert_eq!(agent.permission("agent").unwrap(), Permission::Write);
+        assert_eq!(
+            hub.login("reviewer").permission("david").unwrap(),
+            Permission::Admin
+        );
+        assert_eq!(agent.permission("stranger").unwrap(), Permission::None);
+    }
+
+    #[test]
+    fn a_failed_permission_lookup_is_an_error_once() {
+        let hub = FakeHub::new();
+        hub.set_permission("agent", Permission::Write);
+        hub.fail_next_permission(503);
+        let agent = hub.login("agent");
+        assert!(matches!(
+            agent.permission("agent"),
+            Err(ForgeError::Server { status: 503, .. })
+        ));
+        assert_eq!(agent.permission("agent").unwrap(), Permission::Write);
     }
 
     #[test]

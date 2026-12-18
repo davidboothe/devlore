@@ -28,6 +28,9 @@
 //! - **Parent/child** is native sub-issues ([`Capabilities::native_sub_issues`]).
 //! - **Merges** check the head first and pass it as `sha`, so a push in
 //!   between fails with [`ForgeError::HeadMoved`] instead of merging.
+//! - **Permissions** are `GET /collaborators/{username}/permission`'s
+//!   legacy `permission` field (`maintain` reads as write, `triage` as
+//!   read). A 404 (no such account, or not a collaborator) is `None`.
 //! - **CI** is the combined commit status plus check runs (GitHub Actions
 //!   reports through check runs). A fine-grained token needs read access to
 //!   commit statuses and checks.
@@ -56,12 +59,12 @@ use crate::idempotent;
 use crate::types::{
     Capabilities, CheckState, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec,
     LabelsEnsured, MergeMethod, MergeResult, Milestone, MilestoneRef, NewIssue, NewPr, NewReview,
-    Pr, PrState, Review, ReviewComment, User, normalize_color,
+    Permission, Pr, PrState, Review, ReviewComment, User, normalize_color,
 };
 use etag::{Cached, EtagCache};
 use wire::{
-    GhCheckRuns, GhCombinedStatus, GhComment, GhIssue, GhLabel, GhMerged, GhMilestone, GhPull,
-    GhReview, GhReviewComment, GhStatus, GhUser,
+    GhCheckRuns, GhCombinedStatus, GhComment, GhIssue, GhLabel, GhMerged, GhMilestone,
+    GhPermission, GhPull, GhReview, GhReviewComment, GhStatus, GhUser,
 };
 
 /// GitHub's REST API base URL.
@@ -372,6 +375,16 @@ impl Forge for GitHubForge {
     fn whoami(&self) -> Result<User> {
         let user: GhUser = self.get_json("/user")?;
         Ok(User { login: user.login })
+    }
+
+    fn permission(&self, login: &str) -> Result<Permission> {
+        let path = self.repo_path(&format!("/collaborators/{}/permission", segment(login)));
+        match self.get_json::<GhPermission>(&path) {
+            Ok(raw) => raw.into_permission(),
+            // No such account, or not a collaborator.
+            Err(ForgeError::NotFound { .. }) => Ok(Permission::None),
+            Err(e) => Err(e),
+        }
     }
 
     // Issues

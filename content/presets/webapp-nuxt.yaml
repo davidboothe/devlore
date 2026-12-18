@@ -1,0 +1,11 @@
+# Bundled preset: webapp-nuxt. A Nuxt web application built with pnpm.
+# Everything else comes from `webapp` (and through it, `base`): spec types,
+# AC levels and merge rules.
+name: webapp-nuxt
+extends: webapp
+
+commands:
+  install: pnpm install
+  verify: pnpm lint && pnpm test
+  verify_ui: pnpm test:e2e
+  dev: pnpm dev

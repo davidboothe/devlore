@@ -373,3 +373,11 @@ fn gitea_ac11_statuses() {
     let fx = GiteaFixture::live();
     contract::ac11_statuses(&fx);
 }
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
+fn gitea_own_permission_allows_writes() {
+    contract::require_live(LIVE);
+    let fx = GiteaFixture::live();
+    contract::own_permission_allows_writes(&fx);
+}

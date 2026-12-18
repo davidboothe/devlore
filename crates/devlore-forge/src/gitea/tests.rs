@@ -1893,3 +1893,103 @@ fn unauthorized_token_maps_to_unauthorized() {
     let err = forge(&script).whoami().unwrap_err();
     assert!(matches!(err, ForgeError::Unauthorized { .. }), "{err:?}");
 }
+
+/// `GET /collaborators/{login}/permission` as Gitea 28 answers it.
+fn permission_json(login: &str, permission: &str) -> Value {
+    json!({ "permission": permission, "role_name": permission, "user": user(login) })
+}
+
+const PERMISSION: &str = "/api/v1/repos/o/r/collaborators/agent/permission";
+
+#[test]
+fn permission_reads_each_level_and_owner_as_admin() {
+    for (text, want) in [
+        ("none", Permission::None),
+        ("read", Permission::Read),
+        ("write", Permission::Write),
+        ("admin", Permission::Admin),
+        ("owner", Permission::Admin),
+    ] {
+        let script = Arc::new(ScriptedTransport::new());
+        script.expect(
+            Method::Get,
+            PERMISSION,
+            Reply::json(200, permission_json("agent", text)),
+        );
+        assert_eq!(forge(&script).permission("agent").unwrap(), want, "{text}");
+        script.assert_done();
+    }
+}
+
+#[test]
+fn permission_of_an_unknown_account_is_none() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        "/api/v1/repos/o/r/collaborators/nobody/permission",
+        Reply::json(
+            404,
+            json!({ "message": "user does not exist [name: nobody]" }),
+        ),
+    );
+    assert_eq!(
+        forge(&script).permission("nobody").unwrap(),
+        Permission::None
+    );
+    script.assert_done();
+}
+
+#[test]
+fn permission_encodes_the_login() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        "/api/v1/repos/o/r/collaborators/a%2Fb/permission",
+        Reply::json(200, permission_json("a/b", "read")),
+    );
+    assert_eq!(forge(&script).permission("a/b").unwrap(), Permission::Read);
+    script.assert_done();
+}
+
+#[test]
+fn permission_a_handle_may_not_ask_for_is_forbidden_not_none() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        PERMISSION,
+        Reply::json(
+            403,
+            json!({ "message": "Only admins can query all permissions, repo admins can query all repo permissions, collaborators can query only their own" }),
+        ),
+    );
+    let err = forge(&script).permission("agent").unwrap_err();
+    assert!(matches!(err, ForgeError::Forbidden { .. }), "{err:?}");
+    script.assert_done();
+}
+
+#[test]
+fn permission_after_server_errors_is_an_error_not_a_guess() {
+    let script = Arc::new(ScriptedTransport::new());
+    // The first attempt and three retries.
+    for _ in 0..4 {
+        script.expect(Method::Get, PERMISSION, Reply::status(500));
+    }
+    let err = forge(&script).permission("agent").unwrap_err();
+    assert!(
+        matches!(err, ForgeError::Server { status: 500, .. }),
+        "{err:?}"
+    );
+    script.assert_done();
+}
+
+#[test]
+fn an_unknown_permission_is_a_decode_error() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        PERMISSION,
+        Reply::json(200, permission_json("agent", "superuser")),
+    );
+    let err = forge(&script).permission("agent").unwrap_err();
+    assert!(matches!(err, ForgeError::Decode { .. }), "{err:?}");
+}

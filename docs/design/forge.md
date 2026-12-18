@@ -110,7 +110,7 @@ human:
 - **`auth check`** prints a `human` row after the identity rows, and flags a token that signs in as someone other than `human.user`. `devlore auth set human` checks and stores the human's token.
 - **The name `human` is reserved:** an identity whose token variable would be `DEVLORE_TOKEN_HUMAN` would share the human's token sources, so it's a config error. The rule ignores case and maps anything but letters and digits to `_`, as the variable does: `human`, `Human` and `HUMAN` are refused; `hu-man` (`DEVLORE_TOKEN_HU_MAN`) is fine. An identity whose `auth.<id>.env`, `auth.<id>.keychain` or `auth.<id>.file` is one of the human's sources (`DEVLORE_TOKEN_HUMAN`, `human.env`, the human's keychain entry, `human.file`) is refused too.
 
-The human's login isn't what the trust rules below check: a human event is one from any non-identity account.
+The human's login isn't what the trust rules below check: a human event is one from any non-identity account with write access to the repo.
 
 **GitHub reviews by the machine account are `COMMENT` reviews.** GitHub doesn't let a PR's author approve or request changes on it, and the machine account authors both the PR and the review. So the verdict lives in the devlore event, not in GitHub's review state. On Gitea, devlore also sets the native state (approve / request changes) because it's readable in the UI, but the event is authoritative on both forges.
 
@@ -137,10 +137,13 @@ Every comment devlore writes starts with one machine-readable line, followed by 
   - `qa`: a QA result.
   - `merge_approval`: a human approves a merge at a head.
   - `decision`: a human's answer to a question devlore asked.
+  - `spec_start`: a spec is started; records the original request's hash (`request_hash`), with the request text in the comment.
+  - `spec_submit`: a spec is submitted for AI review at a body hash, with the author's `done` / `declined` outcome for each change request.
+  - `spec_review`: the AI spec review's result at a body hash: `passed`, or `gaps` sorted as answered, author's call and human's.
 - **Where events live:** issue comments (spec lifecycle: review requests, change requests, approvals, drift, escalations) and PR comments and reviews (findings, responses, rulings, fix checks, QA, merge approval). The spec itself is the issue body, with its own header block (see spec.md, coming next).
 - **Who may write which event (trust rules).** The reducer only accepts an event from an allowed author:
   - Agent events must be authored by a devlore identity account.
-  - Human events (spec approval, merge approval, decisions) must be authored by a non-identity account, or by the agent identity with `"via":"chat"`, which only `devlore spec approve --by <login>` / `devlore pr approve --by <login>` writes after a human's explicit words in chat.
+  - Human events (spec approval, merge approval, decisions) must be authored by a non-identity account **with write access (or higher) to the repo**, or by the agent identity with `"via":"chat"`, which only `devlore spec approve --by <login>` / `devlore pr approve --by <login>` writes after a human's explicit words in chat. devlore looks up the author's permission on the forge; an account with read access or none, or one whose lookup fails, is ignored and reported. (Tightened in #10: before, any non-identity account counted, so anyone able to comment on a public repo could approve.)
   - Anyone can type a marker, but a marker from the wrong author is ignored, and `devlore doctor` reports it.
 - **Edits.** A devlore event whose comment was edited after posting is ignored and reported. Events are append-only, and corrections are new events.
 - **Labels are a projection.** devlore keeps labels (`devlore/stage:review`, `devlore/spec:approved`, …) in sync because they're useful for humans and for filtering lists, but the reducer never reads them. A wrong label is a cosmetic bug, not a state bug. (Today the `dl-*` suite already treats `spec/approved` this way; devlore extends it to every label.)

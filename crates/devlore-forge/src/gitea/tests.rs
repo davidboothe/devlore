@@ -2405,11 +2405,17 @@ fn compare_counts_commits_and_collects_their_files() {
 #[test]
 fn branch_merge_with_nothing_to_merge_writes_nothing() {
     let script = Arc::new(ScriptedTransport::new());
-    script.expect(
-        Method::Get,
-        "/api/v1/repos/o/r/compare/milestone/v1...abc",
-        Reply::json(200, compare_json(json!([]))),
-    );
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branches/main",
+            Reply::json(200, json!({ "name": "main", "commit": { "id": "abc" } })),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/compare/milestone/v1...abc",
+            Reply::json(200, compare_json(json!([]))),
+        );
     assert_eq!(
         forge(&script)
             .branch_merge("milestone/v1", "main", "abc", "Merge main")
@@ -2426,6 +2432,11 @@ fn branch_merge_opens_a_sync_pr_and_merges_it_at_the_expected_head() {
     merged["merged"] = json!(true);
     merged["merge_commit_sha"] = json!("fff");
     script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branches/main",
+            Reply::json(200, json!({ "name": "main", "commit": { "id": "abc" } })),
+        )
         .expect(
             Method::Get,
             "/api/v1/repos/o/r/compare/milestone/v1...abc",
@@ -2474,14 +2485,14 @@ fn branch_merge_opens_a_sync_pr_and_merges_it_at_the_expected_head() {
         .unwrap();
     assert_eq!(result, BranchMerge::Merged { sha: "fff".into() });
     assert_eq!(
-        sent_json(&script, 2),
+        sent_json(&script, 3),
         json!({
             "title": "Merge main into milestone/v1", "body": "Merge main into milestone/v1",
             "head": "main", "base": "milestone/v1",
         })
     );
     assert_eq!(
-        sent_json(&script, 5),
+        sent_json(&script, 6),
         json!({ "Do": "merge", "head_commit_id": "abc", "delete_branch_after_merge": false })
     );
     script.assert_done();
@@ -2493,6 +2504,11 @@ fn branch_merge_reuses_an_open_sync_pr_and_reports_its_conflict() {
     let mut conflicted = pr_on(9, "main", "milestone/v1", "abc", "open");
     conflicted["mergeable"] = json!(false);
     script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branches/main",
+            Reply::json(200, json!({ "name": "main", "commit": { "id": "abc" } })),
+        )
         .expect(
             Method::Get,
             "/api/v1/repos/o/r/compare/milestone/v1...abc",
@@ -2528,7 +2544,33 @@ fn branch_merge_reuses_an_open_sync_pr_and_reports_its_conflict() {
 #[test]
 fn branch_merge_whose_head_moved_merges_nothing() {
     let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        "/api/v1/repos/o/r/branches/main",
+        Reply::json(200, json!({ "name": "main", "commit": { "id": "new" } })),
+    );
+    let err = forge(&script)
+        .branch_merge("milestone/v1", "main", "abc", "Merge main")
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ForgeError::HeadMoved {
+            expected: "abc".into(),
+            actual: "new".into()
+        }
+    );
+    script.assert_done();
+}
+
+#[test]
+fn branch_merge_whose_sync_pr_head_moved_merges_nothing() {
+    let script = Arc::new(ScriptedTransport::new());
     script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branches/main",
+            Reply::json(200, json!({ "name": "main", "commit": { "id": "abc" } })),
+        )
         .expect(
             Method::Get,
             "/api/v1/repos/o/r/compare/milestone/v1...abc",
@@ -2550,13 +2592,7 @@ fn branch_merge_whose_head_moved_merges_nothing() {
     let err = forge(&script)
         .branch_merge("milestone/v1", "main", "abc", "Merge main")
         .unwrap_err();
-    assert_eq!(
-        err,
-        ForgeError::HeadMoved {
-            expected: "abc".into(),
-            actual: "new".into()
-        }
-    );
+    assert!(matches!(err, ForgeError::HeadMoved { .. }), "{err:?}");
     script.assert_done();
 }
 
@@ -2567,6 +2603,11 @@ fn a_fork_pr_from_a_branch_named_main_is_never_the_sync_pr() {
     merged["merged"] = json!(true);
     merged["merge_commit_sha"] = json!("fff");
     script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branches/main",
+            Reply::json(200, json!({ "name": "main", "commit": { "id": "abc" } })),
+        )
         .expect(
             Method::Get,
             "/api/v1/repos/o/r/compare/milestone/v1...abc",

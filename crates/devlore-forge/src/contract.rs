@@ -744,7 +744,13 @@ pub fn pr_list_files_and_milestones<X: ContractFixture>(fx: &X) {
 /// conflict leaves the branch as it was.
 pub fn branch_merge_keeps_a_branch_up_to_date<X: ContractFixture>(fx: &X) {
     let agent = fx.agent();
-    let upstream = fx.base_branch();
+    // An upstream of its own, not the base branch: other tests merge into
+    // the base branch in parallel on a live forge.
+    let upstream = fx.unique("contract/upstream");
+    ok(
+        "branch_create",
+        agent.branch_create(&upstream, &BranchStart::From(fx.base_branch())),
+    );
     let target = fx.unique("contract/milestone");
     ok(
         "branch_create",

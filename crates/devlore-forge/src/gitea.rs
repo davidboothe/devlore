@@ -1341,6 +1341,18 @@ impl Forge for GiteaForge {
         expected_head: &str,
         message: &str,
     ) -> Result<BranchMerge> {
+        // The head first, as on every backend: a moved head merges
+        // nothing, even when what it was is already merged.
+        let actual = self
+            .branch_get(head)?
+            .ok_or_else(|| ForgeError::not_found(format!("branch `{head}`")))?
+            .sha;
+        if actual != expected_head {
+            return Err(ForgeError::HeadMoved {
+                expected: expected_head.to_string(),
+                actual,
+            });
+        }
         if self.compare(base, expected_head)?.ahead_by == 0 {
             return Ok(BranchMerge::UpToDate);
         }

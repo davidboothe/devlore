@@ -545,6 +545,9 @@ fn init_refuses_to_write_through_a_link_that_leaves_the_repository() {
         !text.contains(".claude/settings.json            (added"),
         "{text}"
     );
+    // Each refusal is said once, and no forge setup hint follows it.
+    assert_eq!(text.matches("✗ .claude is a link").count(), 1, "{text}");
+    assert!(!text.contains("devlore forge setup"), "{text}");
     // What lies inside the repository was written.
     assert!(
         repo.root()
@@ -603,4 +606,17 @@ fn init_says_answer_flags_are_ignored_when_the_config_exists() {
     ok(&repo.run(&["init", "--yes"]));
     let text = ok(&repo.run(&["init", "--yes", "--preset", "base"]));
     assert!(text.contains("flags were ignored"), "{text}");
+}
+
+#[test]
+fn init_removes_its_own_stale_temp_files_and_nothing_else() {
+    let repo = Repo::fresh_nuxt();
+    ok(&repo.run(&["init", "--yes"]));
+    let stale = ".claude/.settings.json.devlore-0123456789abcdef.tmp";
+    let other = ".claude/.settings.json.backup.tmp";
+    repo.write(stale, "half written");
+    repo.write(other, "mine");
+    ok(&repo.run(&["init", "--yes"]));
+    assert!(!repo.root().join(stale).exists());
+    assert_eq!(repo.read(other), "mine");
 }

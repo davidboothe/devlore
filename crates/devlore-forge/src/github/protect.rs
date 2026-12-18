@@ -68,17 +68,37 @@ fn parse_actor(text: &str) -> Option<Value> {
     Some(json!({ "actor_type": kind, "actor_id": id, "bypass_mode": mode }))
 }
 
+/// Whether exclude entry `entry` can exclude a ref `pattern` names:
+/// `refs/heads/<pattern>` itself, a glob over it, or one of GitHub's
+/// special values (`~ALL`, `~DEFAULT_BRANCH`). Conservative: unknown
+/// entries count.
+fn excludes_own(pattern: &str, entry: &Value) -> bool {
+    match entry.as_str() {
+        Some(e) if e.starts_with('~') => true,
+        // GitHub's ref globs may let `*` cross `/`: read every `*` as `**`
+        // (broader, so more excludes go).
+        Some(e) => {
+            let wide = |g: &str| g.replace("**", "*").replace('*', "**");
+            devlore_core::protect::globs_may_overlap(
+                &wide(&format!("refs/heads/{pattern}")),
+                &wide(e),
+            )
+        }
+        None => true,
+    }
+}
+
 /// The protection a full ruleset (`GET /rulesets/{id}`) gives `pattern`;
 /// `None` when it isn't enforced.
 pub(crate) fn from_ruleset(pattern: &str, ruleset: &Value) -> Option<BranchProtection> {
     if ruleset["enforcement"].as_str() != Some("active") {
         return None;
     }
-    // A ruleset that excludes the pattern's own ref doesn't protect it.
-    let own = format!("refs/heads/{pattern}");
+    // A ruleset that excludes (any of) the pattern's own refs doesn't
+    // protect it.
     let excluded = ruleset["conditions"]["ref_name"]["exclude"]
         .as_array()
-        .is_some_and(|ex| ex.iter().any(|r| r.as_str() == Some(own.as_str())));
+        .is_some_and(|ex| ex.iter().any(|r| excludes_own(pattern, r)));
     if excluded {
         return None;
     }
@@ -192,7 +212,13 @@ pub(crate) fn ruleset_body(p: &BranchProtection, existing: Option<&Value>) -> Va
     body["name"] = json!(ruleset_name(&p.pattern));
     body["target"] = json!("branch");
     body["enforcement"] = json!("active");
-    body["conditions"]["ref_name"] = json!({ "include": include, "exclude": refs("exclude") });
+    // Excludes that would take the pattern's own refs out go (tightening),
+    // so the ruleset really covers them.
+    let exclude: Vec<Value> = refs("exclude")
+        .into_iter()
+        .filter(|e| !excludes_own(&p.pattern, e))
+        .collect();
+    body["conditions"]["ref_name"] = json!({ "include": include, "exclude": exclude });
     body["rules"] = json!(rules);
     body["bypass_actors"] = json!(bypass);
     body
@@ -264,6 +290,41 @@ mod tests {
         assert_eq!(pr["require_code_owner_review"], true);
         assert_eq!(pr["allowed_merge_methods"], json!(["squash"]));
         assert_eq!(body["bypass_actors"][0]["actor_id"], 5);
+    }
+
+    #[test]
+    fn an_exclude_of_the_own_ref_is_dropped_and_a_rerun_changes_nothing() {
+        for exclude in ["refs/heads/main", "refs/heads/ma*", "~DEFAULT_BRANCH"] {
+            let existing = json!({
+                "enforcement": "active",
+                "conditions": { "ref_name": {
+                    "include": ["refs/heads/main"],
+                    "exclude": [exclude, "refs/heads/dev"] } },
+                "rules": [], "bypass_actors": []
+            });
+            // Read as unprotected: devlore tightens it.
+            assert_eq!(from_ruleset("main", &existing), None, "{exclude}");
+            let body = ruleset_body(&main_rule(), Some(&existing));
+            assert_eq!(
+                body["conditions"]["ref_name"]["exclude"],
+                json!(["refs/heads/dev"]),
+                "{exclude}"
+            );
+            // What was written reads back as written: a rerun is a no-op.
+            let read = from_ruleset("main", &body).unwrap();
+            assert_eq!(read, main_rule(), "{exclude}");
+            assert_eq!(ruleset_body(&read, Some(&body)), body);
+        }
+    }
+
+    #[test]
+    fn excludes_that_may_cover_the_own_refs_count() {
+        let own = |p: &str, e: &str| excludes_own(p, &json!(e));
+        assert!(own("milestone/*", "refs/heads/*"));
+        assert!(own("milestone/*", "refs/heads/milestone/v1"));
+        assert!(own("main", "refs/heads/m*"));
+        assert!(!own("main", "refs/heads/dev"));
+        assert!(!own("milestone/*", "refs/heads/release/*"));
     }
 
     #[test]

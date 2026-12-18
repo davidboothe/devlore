@@ -669,9 +669,8 @@ fn redact(url: &str) -> String {
 
 /// Makes the orphan branch with git where the forge's API can't (Gitea):
 /// a commit with no parent holding `files`, pushed (never forced) to
-/// `origin`'s push URL, which must be repository `repo` on the forge at
-/// `forge_url`. The push goes to that verified URL itself, not to the
-/// remote's name. Nothing in the checkout changes.
+/// `origin`, whose push URL must be repository `repo` on the forge at
+/// `forge_url` (and its only one). Nothing in the checkout changes.
 pub fn git_orphan(
     root: &std::path::Path,
     forge_url: &str,
@@ -680,8 +679,24 @@ pub fn git_orphan(
     files: &[(String, Vec<u8>)],
     message: &str,
 ) -> Result<(), String> {
-    let push_url = git_in(root, &["remote", "get-url", "--push", "origin"], None)
-        .map_err(|_| "no git remote `origin` to push the assets branch to".to_string())?;
+    let urls = git_in(
+        root,
+        &["remote", "get-url", "--push", "--all", "origin"],
+        None,
+    )
+    .map_err(|_| "no git remote `origin` to push the assets branch to".to_string())?;
+    let urls: Vec<&str> = urls.lines().filter(|l| !l.trim().is_empty()).collect();
+    let push_url = match urls.as_slice() {
+        [one] => one.trim().to_string(),
+        [] => return Err("no git remote `origin` to push the assets branch to".into()),
+        more => {
+            return Err(format!(
+                "git remote `origin` pushes to {} URLs: devlore pushes the assets branch only \
+                 to a remote with one push URL; create {branch} by hand",
+                more.len()
+            ));
+        }
+    };
     if !remote_is_forge_repo(&push_url, forge_url, repo) {
         return Err(format!(
             "git remote `origin` pushes to {}, not {repo} on {forge_url}: create the orphan \
@@ -714,7 +729,9 @@ pub fn git_orphan(
     args.extend(["commit-tree", &tree, "-m", message]);
     let commit = git_in(root, &args, None)?;
     let refspec = format!("{commit}:refs/heads/{branch}");
-    git_in(root, &["push", "--quiet", &push_url, &refspec], None)
+    // To `origin`, whose one push URL was checked above: the URL itself
+    // (which may hold a token) never goes on the command line.
+    git_in(root, &["push", "--quiet", "origin", &refspec], None)
         .map_err(|e| e.replace(&push_url, &redact(&push_url)))?;
     Ok(())
 }

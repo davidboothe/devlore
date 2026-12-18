@@ -609,3 +609,65 @@ fn doctor_on_github_warns_that_merges_are_not_restricted_without_code_owner_revi
     assert!(!text.contains("can't limit who merges"), "{text}");
     assert!(text.contains("✓ main"), "{text}");
 }
+
+#[test]
+fn the_git_orphan_push_refuses_an_origin_with_several_push_urls() {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "http://gitea.test/o/r.git"]);
+    git(&[
+        "remote",
+        "set-url",
+        "--add",
+        "--push",
+        "origin",
+        "http://gitea.test/o/r.git",
+    ]);
+    git(&[
+        "remote",
+        "set-url",
+        "--add",
+        "--push",
+        "origin",
+        "http://mirror.test/o/r.git",
+    ]);
+    let files = vec![("README.md".to_string(), b"x\n".to_vec())];
+    let err = forge_cmd::git_orphan(
+        dir.path(),
+        "http://gitea.test",
+        "o/r",
+        "devlore-assets",
+        &files,
+        "m",
+    )
+    .unwrap_err();
+    assert!(err.contains("pushes to 2 URLs"), "{err}");
+    // One push URL on another host: refused too, token not shown.
+    git(&["remote", "remove", "origin"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "http://u:s3cr3t@mirror.test/o/r.git",
+    ]);
+    let err = forge_cmd::git_orphan(
+        dir.path(),
+        "http://gitea.test",
+        "o/r",
+        "devlore-assets",
+        &files,
+        "m",
+    )
+    .unwrap_err();
+    assert!(err.contains("not o/r on http://gitea.test"), "{err}");
+    assert!(!err.contains("s3cr3t"), "{err}");
+}

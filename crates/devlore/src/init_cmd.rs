@@ -287,18 +287,103 @@ fn write_file(root: &Path, rel: &str, text: &str) -> Result<(), Failure> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.devlore-{}.tmp", std::process::id()));
-    let result = fs::write(&tmp, text).and_then(|()| {
-        // Keep an existing file's mode.
-        if let Ok(meta) = fs::metadata(&path) {
-            fs::set_permissions(&tmp, meta.permissions())?;
+    // A new file (never one planted at the name: `create_new` doesn't
+    // follow links), with an unguessable suffix and the target's mode from
+    // the start.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = fs::symlink_metadata(&path)
+            .map(|m| m.permissions().mode() & 0o7777)
+            .unwrap_or(0o644);
+        options.mode(mode);
+    }
+    let (tmp, mut file) = loop {
+        let tmp = dir.join(format!(".{name}.devlore-{}.tmp", random_suffix()));
+        match options.open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(Failure::Message(format!("could not write {rel}: {e}")));
+            }
         }
-        fs::rename(&tmp, &path)
-    });
+    };
+    let result = io::Write::write_all(&mut file, text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&tmp, &path));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result.map_err(|e| Failure::Message(format!("could not write {rel}: {e}")))
+}
+
+/// 16 hex digits no other run picks: the clock, the process and a
+/// counter, hashed.
+fn random_suffix() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default(),
+    );
+    h.write_u32(std::process::id());
+    h.write_u64(COUNT.fetch_add(1, Ordering::Relaxed));
+    format!("{:016x}", h.finish())
+}
+
+/// Whether `name` is a temporary file [`write_file`] makes:
+/// `.<name>.devlore-<16 hex>.tmp`.
+fn is_init_temp(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(".tmp") else {
+        return false;
+    };
+    match rest.rsplit_once(".devlore-") {
+        Some((file, hex)) => {
+            !file.is_empty() && hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        None => false,
+    }
+}
+
+/// Removes temporary files an interrupted `init` left in the folders it
+/// writes to (only regular files named as [`write_file`] names them, in
+/// folders that are inside the repository).
+fn remove_stale_temps(root: &Path, set: &StubSet) {
+    let mut dirs: Vec<String> = vec![
+        String::new(),
+        ".devlore".into(),
+        ".claude".into(),
+        CLAUDE_AGENTS.into(),
+    ];
+    dirs.extend(
+        set.skills
+            .iter()
+            .map(|s| format!("{STUBS_DIR}/devlore-{s}")),
+    );
+    for rel in dirs {
+        if !rel.is_empty() && unsafe_path(root, &rel).is_some() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(root.join(&rel)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let regular = entry.file_type().is_ok_and(|t| t.is_file());
+            if regular && is_init_temp(&name) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -678,6 +763,7 @@ pub fn init(
     prompt: &mut dyn Prompt,
 ) -> Result<Initialized, Failure> {
     let set = stub_set(source)?;
+    remove_stale_temps(root, &set);
     let mut head = String::new();
     let mut plan = Plan {
         root,
@@ -790,8 +876,11 @@ pub fn init(
     for w in &plan.warnings {
         stdout.push_str(&format!("  ! {w}\n"));
     }
+    let mut said = std::collections::BTreeSet::new();
     for r in &plan.refused {
-        stdout.push_str(&format!("  ✗ {r}: not written\n"));
+        if said.insert(r) {
+            stdout.push_str(&format!("  ✗ {r}: not written\n"));
+        }
     }
     if settings_changed {
         stdout.push_str(
@@ -800,7 +889,7 @@ pub fn init(
         );
     }
     let mut run_forge_setup = false;
-    if !opts.refresh && !plan.changes.is_empty() {
+    if !opts.refresh && !plan.changes.is_empty() && plan.refused.is_empty() {
         stdout.push('\n');
         if opts.forge_setup {
             run_forge_setup = true;
@@ -884,6 +973,16 @@ mod tests {
             Some((ForgeKind::Gitea, None, "o/r".into()))
         );
         assert_eq!(parse_remote("nonsense"), None);
+    }
+
+    #[test]
+    fn only_inits_own_temp_names_are_stale_temps() {
+        assert!(is_init_temp(".settings.json.devlore-0123456789abcdef.tmp"));
+        assert!(!is_init_temp("settings.json.devlore-0123456789abcdef.tmp"));
+        assert!(!is_init_temp(".settings.json.devlore-123.tmp"));
+        assert!(!is_init_temp(".x.devlore-0123456789abcdeg.tmp"));
+        assert!(!is_init_temp(".devlore-0123456789abcdef.tmp"));
+        assert_ne!(random_suffix(), random_suffix());
     }
 
     #[test]

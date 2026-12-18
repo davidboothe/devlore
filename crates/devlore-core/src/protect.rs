@@ -391,9 +391,33 @@ pub fn gitea_rule_matches(rule: &str, name: &str) -> Option<bool> {
 /// tried against a branch the other names (a glob's wildcards read as
 /// `x`). Unknown glob syntax counts as overlapping.
 pub fn gitea_rules_overlap(a: &str, b: &str) -> bool {
-    let sample = |r: &str| r.replace("**", "x").replace(['*', '?'], "x");
-    let hit = |rule: &str, name: &str| gitea_rule_matches(rule, name).unwrap_or(true);
-    a != b && (hit(a, &sample(b)) || hit(b, &sample(a)))
+    a != b && globs_may_overlap(a, b)
+}
+
+/// Glob syntax that makes a name match more than itself.
+const WILD: [char; 5] = ['*', '?', '[', '{', '\\'];
+
+/// Whether two branch globs (or names) can match one branch name. With
+/// wildcards in both it is conservative: they overlap unless their literal
+/// prefixes, up to the first wildcard, diverge (neither is a prefix of the
+/// other), or (with only `*` and `?`, which stay within a path segment)
+/// their depths differ. With wildcards in at most one, the name is matched
+/// exactly.
+pub fn globs_may_overlap(a: &str, b: &str) -> bool {
+    let prefix = |g: &str| g.find(WILD).map(|i| g[..i].to_string());
+    match (prefix(a), prefix(b)) {
+        (Some(pa), Some(pb)) => {
+            // With only `*` and `?` (each within one path segment), a glob
+            // matches names with exactly as many `/` as it has.
+            let simple = |g: &str| !g.contains("**") && !g.contains(['[', '{', '\\']);
+            let same_depth =
+                !(simple(a) && simple(b)) || a.matches('/').count() == b.matches('/').count();
+            same_depth && (pa.starts_with(&pb) || pb.starts_with(&pa))
+        }
+        (Some(_), None) => gitea_rule_matches(a, b).unwrap_or(true),
+        (None, Some(_)) => gitea_rule_matches(b, a).unwrap_or(true),
+        (None, None) => a == b,
+    }
 }
 
 /// What [`tighten`] made of one rule.
@@ -644,6 +668,15 @@ mod tests {
         assert!(!gitea_rules_overlap("main", "release"));
         assert!(!gitea_rules_overlap("main", "main"));
         assert!(gitea_rules_overlap("main", "{main,dev}"));
+        // Glob against glob: one branch (`milestone/v1`) matches both.
+        assert!(gitea_rules_overlap("milestone/*", "**/v1"));
+        assert!(gitea_rules_overlap("milestone/*", "*/v*"));
+        assert!(gitea_rules_overlap("milestone/*", "mile**"));
+        assert!(!gitea_rules_overlap("milestone/*", "mile*"));
+        assert!(!gitea_rules_overlap("milestone/*", "release/*"));
+        assert!(!gitea_rules_overlap("milestone/*", "task/*"));
+        assert!(globs_may_overlap("refs/heads/main", "refs/heads/ma*"));
+        assert!(!globs_may_overlap("refs/heads/main", "refs/heads/dev"));
     }
 
     #[test]

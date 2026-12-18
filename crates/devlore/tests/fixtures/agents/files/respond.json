@@ -1,0 +1,7 @@
+{
+  "responses": [
+    { "id": "R1.1", "action": "fixed", "note": "Uses the slug now." },
+    { "id": "R1.2", "action": "fixed", "note": "Empty campaigns get an empty zip." },
+    { "id": "R1.3", "action": "declined", "note": "matches existing naming" }
+  ]
+}

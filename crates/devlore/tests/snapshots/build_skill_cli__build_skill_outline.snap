@@ -1,0 +1,17 @@
+---
+source: crates/devlore/tests/build_skill_cli.rs
+expression: "outline.join(\"\\n\")"
+---
+# Building an issue with devlore
+## The loop
+   devlore next <n> --json
+### `run-role` with `"via": "launcher"`
+devlore run start <n>
+devlore run status <n>
+### `run-role` with `"via": "subagent"`
+devlore role show <role>
+### `merge`
+devlore pr merge <pr> --head <head>
+### `wait`
+### `ask-human`, `blocked`, `done`
+## Rules

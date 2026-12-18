@@ -1021,17 +1021,11 @@ pub fn parse_approve_hashes(
     Ok(out)
 }
 
-/// `spec approve` with `--hash`: each issue in `hashes` is approved only if
-/// the hash the human saw is a prefix of both its current and its hand-off
-/// hash. Every issue is checked before any is written.
-pub fn approve_pinned(
-    forge: &dyn Forge,
-    config: &Config,
-    n: u64,
-    by: &str,
-    children: &[u64],
-    hashes: &BTreeMap<u64, String>,
-) -> Result<Output, Failure> {
+/// Refuses inside a launched agent run
+/// ([`crate::run_cmd::refuse_in_launched_run`]), and a `--by` that is empty
+/// or names a devlore identity.
+fn check_by<'a>(config: &Config, by: &'a str) -> Result<&'a str, Failure> {
+    crate::run_cmd::refuse_in_launched_run(config)?;
     let by = by.trim();
     if by.is_empty() {
         return Err(fail("--by needs the human's forge login"));
@@ -1044,6 +1038,21 @@ pub fn approve_pinned(
             "`{by}` is a devlore identity; --by names the human who approved"
         )));
     }
+    Ok(by)
+}
+
+/// `spec approve` with `--hash`: each issue in `hashes` is approved only if
+/// the hash the human saw is a prefix of both its current and its hand-off
+/// hash. Every issue is checked before any is written.
+pub fn approve_pinned(
+    forge: &dyn Forge,
+    config: &Config,
+    n: u64,
+    by: &str,
+    children: &[u64],
+    hashes: &BTreeMap<u64, String>,
+) -> Result<Output, Failure> {
+    let by = check_by(config, by)?;
     let mut issues: Vec<u64> = vec![n];
     for child in children {
         if !issues.contains(child) {

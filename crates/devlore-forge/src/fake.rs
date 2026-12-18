@@ -19,7 +19,9 @@
 //! comments must point at a changed line, and the clock ticks one second per
 //! write so edits are visible in `updated_at`.
 //!
-//! The merge-gate knobs: [`FakeHub::push_commit`] moves a PR's head,
+//! The merge-gate knobs: [`FakeHub::push_commit`] moves a PR's head
+//! ([`FakeHub::push`] does too, with the files a push carries, creating the
+//! branch from its base when new),
 //! [`FakeHub::set_status`] sets a CI status on a SHA,
 //! [`FakeHub::set_mergeable`] makes a PR conflict (or "still computing"),
 //! [`FakeHub::merges`] lists the merges done, and [`FakeHub::put_file`] /
@@ -35,6 +37,11 @@
 //! network does. `comment_create` goes through the same
 //! [`idempotent::create_once`](crate::idempotent::create_once) path real
 //! backends use.
+//!
+//! With feature `fake-state`, [`FakeHub::with_state_file`] and
+//! [`FakeHub::open`] keep the hub's world in a JSON file under an exclusive
+//! file lock, so several processes (the `devlore` binary, fake agents) share
+//! one fake forge. Like the rest of this module it is test-only.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -53,6 +60,7 @@ use crate::types::{
 };
 
 /// A failure the next `comment_create` on the hub hits.
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakeFault {
     /// The comment is stored, then the response is lost (a timeout).
@@ -61,6 +69,7 @@ pub enum FakeFault {
     ServerErrorBeforeAccept(u16),
 }
 
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 struct IssueRec {
     title: String,
@@ -72,6 +81,7 @@ struct IssueRec {
     pr: Option<PrRec>,
 }
 
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 struct PrRec {
     head_ref: String,
@@ -84,6 +94,7 @@ struct PrRec {
     mergeable: Option<Option<bool>>,
 }
 
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 struct CommentRec {
     id: u64,
@@ -94,6 +105,7 @@ struct CommentRec {
     updated: i64,
 }
 
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 struct Branch {
     sha: String,
@@ -104,6 +116,7 @@ struct Branch {
 }
 
 /// A merge the hub performed, as [`FakeHub::merges`] lists it.
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeMerge {
     pub pr: u64,
@@ -114,6 +127,7 @@ pub struct FakeMerge {
     pub by: String,
 }
 
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Default)]
 struct World {
     clock: i64,
@@ -257,6 +271,52 @@ pub struct FakeHub {
     world: Arc<Mutex<World>>,
     capabilities: Capabilities,
     default_branch: String,
+    /// The JSON file the world lives in, when it is shared across
+    /// processes (feature `fake-state`).
+    #[cfg(feature = "fake-state")]
+    state: Option<Arc<state::StateFile>>,
+}
+
+/// The hub's world, locked. With a state file it was read from the file
+/// under an exclusive lock, and is written back (if changed) when the
+/// guard drops, before the file lock is released.
+struct WorldGuard<'a> {
+    world: MutexGuard<'a, World>,
+    #[cfg(feature = "fake-state")]
+    file: Option<(&'a state::StateFile, std::fs::File)>,
+    #[cfg(feature = "fake-state")]
+    dirty: bool,
+}
+
+impl std::ops::Deref for WorldGuard<'_> {
+    type Target = World;
+    fn deref(&self) -> &World {
+        &self.world
+    }
+}
+
+impl std::ops::DerefMut for WorldGuard<'_> {
+    fn deref_mut(&mut self) -> &mut World {
+        #[cfg(feature = "fake-state")]
+        {
+            self.dirty = true;
+        }
+        &mut self.world
+    }
+}
+
+#[cfg(feature = "fake-state")]
+impl Drop for WorldGuard<'_> {
+    fn drop(&mut self) {
+        if let Some((state, _lock)) = &self.file
+            && self.dirty
+            && let Err(err) = state.save(&self.world)
+            && !std::thread::panicking()
+        {
+            panic!("fake forge state {}: {err}", state.path.display());
+        }
+        // `_lock` (the locked file) closes after this, releasing the lock.
+    }
 }
 
 impl Default for FakeHub {
@@ -289,6 +349,8 @@ impl FakeHub {
             world: Arc::default(),
             capabilities,
             default_branch: "main".into(),
+            #[cfg(feature = "fake-state")]
+            state: None,
         };
         {
             let mut w = hub.lock();
@@ -443,6 +505,43 @@ impl FakeHub {
         Ok(sha)
     }
 
+    /// A `git push` of `branch` whose commits leave `files` (path, text) as
+    /// they are on the branch: one new head SHA. A branch the hub doesn't
+    /// have yet is created from `base`'s files, as pushing a new branch
+    /// does. Each file counts as changed, so inline comments may point at
+    /// any of its lines. Returns the new head SHA.
+    pub fn push(&self, branch: &str, base: &str, files: &[(String, String)]) -> Result<String> {
+        let mut w = self.lock();
+        if branch == self.default_branch {
+            return Err(ForgeError::Rejected {
+                status: 403,
+                message: format!("pushing to the default branch `{branch}` is not allowed"),
+            });
+        }
+        if !w.branches.contains_key(branch) {
+            let Some(base_files) = w.branches.get(base).map(|b| b.files.clone()) else {
+                return Err(ForgeError::not_found(format!("branch `{base}`")));
+            };
+            w.branches.insert(
+                branch.to_string(),
+                Branch {
+                    sha: String::new(),
+                    changed: BTreeMap::new(),
+                    files: base_files,
+                },
+            );
+        }
+        let sha = w.sha();
+        let b = w.branches.get_mut(branch).expect("present above");
+        b.sha = sha.clone();
+        for (path, text) in files {
+            b.files.insert(path.clone(), text.clone());
+            b.changed
+                .insert(path.clone(), text.lines().count().max(1) as u64);
+        }
+        Ok(sha)
+    }
+
     /// Sets the CI status `name` on `sha`, replacing an earlier one.
     pub fn set_status(&self, sha: &str, name: &str, state: CheckState) {
         let mut w = self.lock();
@@ -499,8 +598,172 @@ impl FakeHub {
         self.lock().faults.len()
     }
 
-    fn lock(&self) -> MutexGuard<'_, World> {
-        self.world.lock().unwrap_or_else(|e| e.into_inner())
+    /// The world, locked: across threads always, and across processes too
+    /// when the hub has a state file (then it is read from the file now and
+    /// written back when the guard drops).
+    fn lock(&self) -> WorldGuard<'_> {
+        #[allow(unused_mut)]
+        let mut world = self.world.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "fake-state")]
+        let file = self.state.as_deref().map(|state| {
+            let locked = state
+                .acquire()
+                .unwrap_or_else(|err| panic!("fake forge state {}: {err}", state.path.display()));
+            *world = state
+                .load()
+                .unwrap_or_else(|err| panic!("fake forge state {}: {err}", state.path.display()));
+            (state, locked)
+        });
+        WorldGuard {
+            world,
+            #[cfg(feature = "fake-state")]
+            file,
+            #[cfg(feature = "fake-state")]
+            dirty: false,
+        }
+    }
+}
+
+/// A hub whose world lives in a JSON file (feature `fake-state`), so
+/// separate processes (the `devlore` binary run by a test, fake agents'
+/// shell scripts) act on one forge. Every access takes an exclusive lock on
+/// `<file>.lock`, reads the file, and writes it back (atomically, by
+/// rename) if it changed, so concurrent writers never lose a write.
+/// Test-only, like the rest of the fake.
+#[cfg(feature = "fake-state")]
+impl FakeHub {
+    /// Saves this hub's world to `path` and returns a hub backed by that
+    /// file. Clones of `self` made before this keep the in-memory world;
+    /// use the returned hub (or [`FakeHub::open`]) from here on.
+    pub fn with_state_file(self, path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
+        let state = state::StateFile {
+            path: path.into(),
+            capabilities: self.capabilities,
+            default_branch: self.default_branch.clone(),
+        };
+        {
+            let _locked = state.acquire()?;
+            state.save(&self.lock())?;
+        }
+        Ok(FakeHub {
+            state: Some(Arc::new(state)),
+            ..self
+        })
+    }
+
+    /// A hub backed by the state file at `path`, as
+    /// [`FakeHub::with_state_file`] wrote it.
+    pub fn open(path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
+        let path = path.into();
+        let (capabilities, default_branch) = state::StateFile::header(&path)?;
+        Ok(FakeHub {
+            world: Arc::default(),
+            capabilities,
+            default_branch: default_branch.clone(),
+            state: Some(Arc::new(state::StateFile {
+                path,
+                capabilities,
+                default_branch,
+            })),
+        })
+    }
+
+    /// The state file, if the hub has one.
+    pub fn state_file(&self) -> Option<&std::path::Path> {
+        self.state.as_deref().map(|s| s.path.as_path())
+    }
+}
+
+#[cfg(feature = "fake-state")]
+mod state {
+    use std::fs::{self, File, OpenOptions};
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize, Serialize};
+
+    use super::World;
+    use crate::types::Capabilities;
+
+    /// Where a hub's world lives, and the hub's fixed settings.
+    #[derive(Debug)]
+    pub(super) struct StateFile {
+        pub path: PathBuf,
+        pub capabilities: Capabilities,
+        pub default_branch: String,
+    }
+
+    #[derive(Serialize)]
+    struct Saved<'a> {
+        capabilities: Capabilities,
+        default_branch: &'a str,
+        world: &'a World,
+    }
+
+    #[derive(Deserialize)]
+    struct Loaded {
+        capabilities: Capabilities,
+        default_branch: String,
+        #[serde(default)]
+        world: World,
+    }
+
+    fn invalid(path: &Path, err: serde_json::Error) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {err}", path.display()),
+        )
+    }
+
+    impl StateFile {
+        fn lock_path(&self) -> PathBuf {
+            let mut name = self.path.clone().into_os_string();
+            name.push(".lock");
+            PathBuf::from(name)
+        }
+
+        /// Takes the exclusive lock (blocking). It is released when the
+        /// returned file closes.
+        pub fn acquire(&self) -> io::Result<File> {
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(self.lock_path())?;
+            fs4::FileExt::lock(&file)?;
+            Ok(file)
+        }
+
+        fn read(path: &Path) -> io::Result<Loaded> {
+            let text = fs::read_to_string(path)?;
+            serde_json::from_str(&text).map_err(|e| invalid(path, e))
+        }
+
+        /// The capabilities and default branch saved in `path`.
+        pub fn header(path: &Path) -> io::Result<(Capabilities, String)> {
+            let loaded = Self::read(path)?;
+            Ok((loaded.capabilities, loaded.default_branch))
+        }
+
+        /// Reads the world. Call with the lock held.
+        pub fn load(&self) -> io::Result<World> {
+            Ok(Self::read(&self.path)?.world)
+        }
+
+        /// Writes the world (to a temporary file, then renamed over the
+        /// state file). Call with the lock held.
+        pub fn save(&self, world: &World) -> io::Result<()> {
+            let saved = Saved {
+                capabilities: self.capabilities,
+                default_branch: &self.default_branch,
+                world,
+            };
+            let text = serde_json::to_string(&saved).map_err(|e| invalid(&self.path, e))?;
+            let mut tmp = self.path.clone().into_os_string();
+            tmp.push(".tmp");
+            fs::write(&tmp, text)?;
+            fs::rename(&tmp, &self.path)
+        }
     }
 }
 
@@ -523,7 +786,7 @@ impl FakeForge {
         &self.login
     }
 
-    fn lock(&self) -> MutexGuard<'_, World> {
+    fn lock(&self) -> WorldGuard<'_> {
         self.hub.lock()
     }
 
@@ -1000,6 +1263,74 @@ impl Forge for FakeForge {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "fake-state")]
+    #[test]
+    fn hubs_on_one_state_file_share_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.json");
+        let hub = FakeHub::with_capabilities(Capabilities {
+            native_review_state: false,
+            native_sub_issues: true,
+        });
+        hub.set_permission("david", Permission::Write);
+        let hub = hub.with_state_file(&path).unwrap();
+        assert_eq!(hub.state_file(), Some(path.as_path()));
+
+        let other = FakeHub::open(&path).unwrap();
+        assert_eq!(
+            other.login("x").capabilities(),
+            hub.login("x").capabilities()
+        );
+        assert_eq!(
+            other.login("agent").permission("david").unwrap(),
+            Permission::Write
+        );
+        let issue = hub
+            .login("agent")
+            .issue_create(&NewIssue {
+                title: "t".into(),
+                ..NewIssue::default()
+            })
+            .unwrap();
+        assert_eq!(
+            other.login("bot").issue_get(issue.number).unwrap().title,
+            "t"
+        );
+        assert!(FakeHub::open(dir.path().join("missing.json")).is_err());
+    }
+
+    #[cfg(feature = "fake-state")]
+    #[test]
+    fn concurrent_writers_on_one_state_file_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("forge.json");
+        let hub = FakeHub::new().with_state_file(&path).unwrap();
+        let n = hub
+            .login("agent")
+            .issue_create(&NewIssue::default())
+            .unwrap()
+            .number;
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    // A hub of its own per thread: only the file lock
+                    // keeps them apart, as between processes.
+                    let forge = FakeHub::open(&path).unwrap().login("agent");
+                    for i in 0..10 {
+                        forge
+                            .comment_create(n, &NewComment::plain(format!("{t}-{i}")))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(hub.login("agent").comments(n).unwrap().len(), 40);
+    }
+
     #[test]
     fn issues_and_prs_share_numbers_but_not_reads() {
         let hub = FakeHub::new();
@@ -1148,6 +1479,56 @@ mod tests {
         hub.delete_file("main", "f.txt").unwrap();
         assert_eq!(agent.file_get("main", "f.txt").unwrap(), None);
         assert!(hub.delete_file("main", "f.txt").is_err());
+    }
+
+    #[test]
+    fn a_push_creates_the_branch_from_its_base_then_moves_its_head() {
+        let hub = FakeHub::new();
+        let agent = hub.login("agent");
+        hub.put_file("main", "README.md", "app\n").unwrap();
+        let files = |text: &str| vec![("app/export.ts".to_string(), text.to_string())];
+        let first = hub.push("b", "main", &files("a\nb\nc\n")).unwrap();
+        assert_eq!(
+            agent.file_get("b", "README.md").unwrap().as_deref(),
+            Some("app\n")
+        );
+        let pr = agent
+            .pr_create(&NewPr {
+                title: "p".into(),
+                body: String::new(),
+                head: "b".into(),
+                base: "main".into(),
+            })
+            .unwrap();
+        assert_eq!(pr.head_sha, first);
+        let second = hub.push("b", "main", &files("a\nb\nc\nd\n")).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(agent.pr_get(pr.number).unwrap().head_sha, second);
+        assert_eq!(
+            agent.file_get("b", "app/export.ts").unwrap().as_deref(),
+            Some("a\nb\nc\nd\n")
+        );
+        // Every line of a pushed file is in the diff.
+        agent
+            .review_submit(
+                pr.number,
+                &NewReview {
+                    body: NewComment {
+                        marker: None,
+                        header: None,
+                        body: "r".into(),
+                    },
+                    state: ReviewState::Comment,
+                    comments: vec![crate::types::NewInlineComment {
+                        path: "app/export.ts".into(),
+                        line: 4,
+                        body: "x".into(),
+                    }],
+                },
+            )
+            .unwrap();
+        assert!(hub.push("main", "main", &files("x\n")).is_err());
+        assert!(hub.push("c", "nope", &files("x\n")).is_err());
     }
 
     #[test]

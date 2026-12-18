@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 mod auth_cmd;
+#[cfg(all(feature = "test-fake-forge", debug_assertions))]
+mod fake_forge_cmd;
 
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -11,6 +13,7 @@ use clap::{Args, Parser, Subcommand};
 
 use devlore::config_cmd::{self, Failure};
 use devlore::content::{self, ContentError, Source};
+use devlore::run_cmd::{self, RunEnv};
 use devlore::{InputFile, Output, build_cmd, spec_cmd, text_cmd};
 use devlore_core::build::events::{DriftVerdict, QaVerdict};
 use devlore_core::config::Config;
@@ -104,6 +107,61 @@ enum Command {
     Stage {
         #[command(subcommand)]
         command: StageCommand,
+    },
+    /// Start, watch and stop an agent's run in an issue's worktree
+    Run {
+        #[command(subcommand)]
+        command: RunCommand,
+    },
+    /// Test-only (debug builds with feature `test-fake-forge`): act on the
+    /// fake forge
+    #[cfg(all(feature = "test-fake-forge", debug_assertions))]
+    #[command(hide = true)]
+    FakeForge {
+        #[command(subcommand)]
+        command: FakeForgeCommand,
+    },
+}
+
+/// Test-only: what fake agents do on the fake forge that real ones do with
+/// git.
+#[cfg(all(feature = "test-fake-forge", debug_assertions))]
+#[derive(Debug, Subcommand)]
+enum FakeForgeCommand {
+    /// `git push` of the checked-out branch, to the fake forge
+    Push {
+        /// The branch a new branch starts from (default: the fake's
+        /// default branch)
+        #[arg(long)]
+        base: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RunCommand {
+    /// Start the role `next` asks for (or --role) in the issue's worktree;
+    /// returns once the run is live
+    Start {
+        issue: u64,
+        /// The role to run instead of the one `next` asks for
+        #[arg(long)]
+        role: Option<String>,
+        /// The mode to run the role in
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// Show an issue's run, or every issue worktree's
+    Status { issue: Option<u64> },
+    /// Stop an issue's live run: the agent and everything it started
+    Stop { issue: u64 },
+    /// Print the issue's latest run log
+    Log { issue: u64 },
+    /// Internal: the process a run lives under
+    #[command(hide = true)]
+    Supervise {
+        /// Internal: the supervisor's watchdog
+        #[arg(long)]
+        watchdog: bool,
     },
 }
 
@@ -432,6 +490,17 @@ enum SkillCommand {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Command::Run {
+        command: RunCommand::Supervise { watchdog },
+    } = cli.command
+    {
+        let code = if watchdog {
+            devlore_launch::supervise::watchdog(io::stdin())
+        } else {
+            devlore_launch::supervise::supervise(io::stdin(), io::stdout())
+        };
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     let result = match cli.command {
         Command::Auth(args) => auth(args),
         Command::Config(args) => config(args),
@@ -451,6 +520,13 @@ fn main() -> ExitCode {
             })
             .and_then(print),
         Command::Spec { command } => spec(command).and_then(print),
+        Command::Run { command } => run(command).and_then(print),
+        #[cfg(all(feature = "test-fake-forge", debug_assertions))]
+        Command::FakeForge {
+            command: FakeForgeCommand::Push { base },
+        } => current_dir()
+            .and_then(|cwd| fake_forge_cmd::push(&cwd, base.as_deref()))
+            .and_then(print),
         other => build(other).and_then(print),
     };
     match result {
@@ -589,6 +665,9 @@ fn spec(command: SpecCommand) -> Result<Output, Failure> {
             children,
             hash,
         } => {
+            // Before any forge read: a launched agent run records no
+            // human decision.
+            run_cmd::refuse_in_launched_run(config)?;
             let hashes = match hash {
                 Some(arg) => spec_cmd::parse_approve_hashes(&arg, n, &children)?,
                 None => Default::default(),
@@ -617,6 +696,28 @@ fn current_branch() -> Result<String, Failure> {
         ));
     }
     Ok(branch)
+}
+
+fn run(command: RunCommand) -> Result<Output, Failure> {
+    let config = config_cmd::resolve(Vec::new())?.config;
+    let config = &config;
+    let env = RunEnv::from_process()?;
+    let policy: build_cmd::PolicyFn<'_> = &policy;
+    match command {
+        RunCommand::Start { issue, role, mode } => run_cmd::start(
+            agent(config)?.as_ref(),
+            config,
+            policy,
+            &env,
+            issue,
+            role.as_deref(),
+            mode.as_deref(),
+        ),
+        RunCommand::Status { issue } => run_cmd::status(config, &env, issue),
+        RunCommand::Stop { issue } => run_cmd::stop(config, &env, issue),
+        RunCommand::Log { issue } => run_cmd::log(config, &env, issue),
+        RunCommand::Supervise { .. } => unreachable!("dispatched in main"),
+    }
 }
 
 fn reviewer(config: &Config) -> Result<Box<dyn Forge>, Failure> {
@@ -651,6 +752,7 @@ fn build(command: Command) -> Result<Output, Failure> {
                 )
             }
             PrCommand::Approve { pr, head, by } => {
+                run_cmd::refuse_in_launched_run(config)?;
                 build_cmd::pr_approve(agent(config)?.as_ref(), config, policy, pr, &head, &by)
             }
             PrCommand::Merge { pr, head } => {
@@ -751,6 +853,7 @@ fn build(command: Command) -> Result<Output, Failure> {
         Command::Escalation {
             command: EscalationCommand::Resolve { issue, by, notes },
         } => {
+            run_cmd::refuse_in_launched_run(config)?;
             let notes = InputFile::read(&notes)?;
             build_cmd::escalation_resolve(
                 agent(config)?.as_ref(),
@@ -769,12 +872,18 @@ fn build(command: Command) -> Result<Output, Failure> {
         }
         Command::Stage {
             command: StageCommand::Set { issue, stage },
-        } => build_cmd::stage_set(agent(config)?.as_ref(), config, policy, issue, &stage),
+        } => {
+            run_cmd::refuse_in_launched_run(config)?;
+            build_cmd::stage_set(agent(config)?.as_ref(), config, policy, issue, &stage)
+        }
         Command::Auth(_)
         | Command::Config(_)
         | Command::Skill { .. }
         | Command::Role { .. }
-        | Command::Spec { .. } => unreachable!("dispatched in main"),
+        | Command::Spec { .. }
+        | Command::Run { .. } => unreachable!("dispatched in main"),
+        #[cfg(all(feature = "test-fake-forge", debug_assertions))]
+        Command::FakeForge { .. } => unreachable!("dispatched in main"),
     }
 }
 

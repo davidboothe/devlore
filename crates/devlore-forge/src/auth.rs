@@ -306,17 +306,7 @@ fn forge_of(config: &Config) -> Result<(ForgeKind, String), String> {
 /// `DEVLORE_TOKEN_<NAME>` for `name`: uppercased, anything but ASCII
 /// letters and digits as `_`.
 pub fn env_var(name: &str) -> String {
-    let suffix: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("DEVLORE_TOKEN_{suffix}")
+    devlore_core::run::token_var(name)
 }
 
 /// Reads token sources. Each returns `None` (or `Ok(None)`) when the source

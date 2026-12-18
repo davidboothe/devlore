@@ -33,6 +33,13 @@ time = { version = "0.3", features = ["parsing", "formatting", "macros", "serde"
 ulid = "1"
 base64 = "0.22"
 rpassword = "7"
+# Exclusive `flock` locks, through `fs4::FileExt` (its default `sync`
+# feature): the local launcher's run records (devlore-launch), and the fake
+# forge's state file in tests. Callers name the trait (`FileExt::try_lock`),
+# because std's own `File::lock` and `File::try_lock` would otherwise be
+# picked by method syntax.
+fs4 = "1"
+shell-words = "1"
 
 # The profile that 'dist' will build with
 [profile.dist]

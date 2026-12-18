@@ -13,6 +13,14 @@ readme = "../../README.md"
 name = "devlore"
 path = "src/main.rs"
 
+[features]
+# Test-only: with `DEVLORE_TEST_FAKE_FORGE=<state file>` set, every command
+# acts on the file-backed fake forge instead of a real backend (no token
+# lookup). This crate's own tests enable it, through the dev-dependency on
+# itself below. The code is also gated on `debug_assertions`, so no release
+# binary ever contains it, whatever turned the feature on.
+test-fake-forge = ["devlore-forge/fake-state"]
+
 [dependencies]
 devlore-core.workspace = true
 devlore-forge.workspace = true
@@ -22,10 +30,19 @@ rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rpassword.workspace = true
+shell-words.workspace = true
 
 [dev-dependencies]
-devlore-forge = { workspace = true, features = ["fake"] }
+# Builds the binary the tests run with `test-fake-forge`. Dev-dependency
+# features apply to every build that includes dev dependencies: `cargo
+# test`, and `cargo build --all-targets` (`--release` too), whose
+# `target/*/devlore` then has the feature. Only `debug_assertions` (see the
+# feature above) keeps the hook out of release binaries; plain `cargo
+# build` and `cargo install` never enable the feature.
+devlore = { path = ".", features = ["test-fake-forge"] }
+devlore-forge = { workspace = true, features = ["fake", "fake-state"] }
 assert_cmd.workspace = true
 insta.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+fs4.workspace = true

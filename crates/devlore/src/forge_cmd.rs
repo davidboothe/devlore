@@ -656,7 +656,7 @@ pub fn remote_is_forge_repo(remote: &str, forge_url: &str, repo: &str) -> bool {
 }
 
 /// `url` with any user name or token taken out, for messages.
-fn redact(url: &str) -> String {
+pub(crate) fn redact(url: &str) -> String {
     match url.split_once("://") {
         Some((scheme, rest)) => {
             let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));

@@ -88,16 +88,26 @@ fn excludes_own(pattern: &str, entry: &Value) -> bool {
     }
 }
 
+/// Whether `pattern` has glob syntax, so it names a set of branches.
+fn is_glob(pattern: &str) -> bool {
+    pattern.contains(['*', '?', '[', ']', '{', '}', '\\'])
+}
+
 /// Whether include entry `entry` covers every ref `pattern` names:
 /// `refs/heads/<pattern>` itself, `~ALL`, `~DEFAULT_BRANCH` when the
-/// pattern is the default branch, or a glob that matches the pattern
-/// (with `*` kept within one path segment: stricter than GitHub may be).
+/// pattern is the default branch, or, for a literal pattern only, a glob
+/// that matches it (with `*` kept within one path segment: stricter than
+/// GitHub may be).
 fn includes_own(pattern: &str, default_branch: Option<&str>, entry: &Value) -> bool {
     let own = format!("refs/heads/{pattern}");
     match entry.as_str() {
         Some("~ALL") => true,
         Some("~DEFAULT_BRANCH") => default_branch == Some(pattern),
         Some(e) if e == own => true,
+        // A wildcard pattern names a set of branches: a glob that matches
+        // its literal text (`release/?` matches `release/*`) may still miss
+        // most of them, so only the exact entry counts for it.
+        Some(_) if is_glob(pattern) => false,
         Some(e) => devlore_core::protect::gitea_rule_matches(e, &own) == Some(true),
         None => false,
     }
@@ -532,6 +542,55 @@ mod tests {
                 from_ruleset("main", Some("main"), &with(target, json!(["~ALL"]))).unwrap_err();
             assert!(err.contains("won't rewrite it"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_wildcard_pattern_is_covered_only_by_its_exact_include_or_all() {
+        let rule = BranchProtection {
+            pattern: "release/*".into(),
+            ..main_rule()
+        };
+        let with = |include: Value| {
+            let mut body = ruleset_body(&rule, None);
+            body["name"] = json!(ruleset_name("release/*"));
+            body["conditions"]["ref_name"]["include"] = include;
+            body
+        };
+        let read = |body: &Value| {
+            from_ruleset("release/*", Some("main"), body)
+                .unwrap()
+                .unwrap()
+        };
+        for covering in [json!(["refs/heads/release/*"]), json!(["~ALL"])] {
+            assert!(read(&with(covering.clone())).covers_pattern, "{covering}");
+        }
+        // `?` matches the `*` character, but not `release/v1`; a glob that
+        // matches the pattern's text proves nothing about its branches.
+        for not_covering in [
+            json!(["refs/heads/release/?"]),
+            json!(["refs/heads/release/[*]"]),
+            json!(["refs/heads/release/**"]),
+            json!(["~DEFAULT_BRANCH"]),
+        ] {
+            assert!(
+                !read(&with(not_covering.clone())).covers_pattern,
+                "{not_covering}"
+            );
+        }
+        // The repair adds the exact include and keeps the other one; a rerun
+        // reads it as covered and writes the same body.
+        let existing = with(json!(["refs/heads/release/?"]));
+        let mut repaired = read(&existing);
+        repaired.covers_pattern = true;
+        let body = ruleset_body(&repaired, Some(&existing));
+        let include = body["conditions"]["ref_name"]["include"]
+            .as_array()
+            .unwrap();
+        assert!(include.contains(&json!("refs/heads/release/*")), "{body}");
+        assert!(include.contains(&json!("refs/heads/release/?")), "{body}");
+        let again = read(&body);
+        assert!(again.covers_pattern);
+        assert_eq!(ruleset_body(&again, Some(&body)), body);
     }
 
     #[test]

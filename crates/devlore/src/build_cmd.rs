@@ -476,6 +476,8 @@ fn protected_merge_hint(config: &Config, base: &str, pr: u64, url: &str) -> Stri
         .as_ref()
         .and_then(|h| h.user.as_deref())
         .map_or_else(|| "the human".to_string(), |u| format!("`{u}`"));
+    // `forge.url` may carry a user name or token: never print them.
+    let url = crate::forge_cmd::redact(url);
     format!(
         "If {base} is protected (`devlore forge protect`), the forge only merges once a human \
          approved this head on the forge itself: an approval recorded in chat (`devlore pr \
@@ -1688,7 +1690,24 @@ mod tests {
         );
         assert!(hint.contains("`devlore pr merge 57`"), "{hint}");
         let anyone = protected_merge_hint(&Config::default(), "main", 1, "#1");
+        assert!(anyone.contains("natively at #1 "), "{anyone}");
         assert!(anyone.contains("Ask the human to approve"), "{anyone}");
+    }
+
+    #[test]
+    fn a_refused_merge_hint_never_shows_credentials_from_the_forge_url() {
+        let hint = protected_merge_hint(
+            &Config::default(),
+            "main",
+            57,
+            "https://david:t0kenS3cret@gitea.test/o/r/pulls/57",
+        );
+        assert!(!hint.contains("t0kenS3cret"), "{hint}");
+        assert!(!hint.contains("david:"), "{hint}");
+        assert!(
+            hint.contains("natively at https://gitea.test/o/r/pulls/57 "),
+            "{hint}"
+        );
     }
 
     #[test]

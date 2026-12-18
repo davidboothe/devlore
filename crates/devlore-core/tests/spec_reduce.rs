@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use devlore_core::event::{Event, EventKind};
 use devlore_core::spec::approval::approval_line;
-use devlore_core::spec::events::{Outcome, Payload, SpecApproval, SpecStart, request_hash};
+use devlore_core::spec::events::{
+    Outcome, Payload, SpecApproval, SpecStart, SpecSubmit, request_hash,
+};
 use devlore_core::spec::reduce::{
     Comment, Permission, State, Trust, human_trust, permission_lookups, reduce,
 };
@@ -382,4 +384,112 @@ fn change_request_numbers_continue_across_rounds() {
         .map(|cr| cr.id.as_str())
         .collect();
     assert_eq!(open, ["C3"]);
+}
+
+/// The approval line, from a human with write access, on a spec that
+/// isn't awaiting approval: ignored as "not awaiting approval".
+#[test]
+fn approval_line_counts_only_while_awaiting_approval() {
+    let s = scenario();
+    let t = trust(&s);
+    let line = |hash: &str| comment(990, "david", approval_line(hash));
+    let cases: [(&str, Vec<Comment>, &str); 3] = [
+        // Draft: started, written, never handed off.
+        ("draft", s.comments[..1].to_vec(), &s.hashes["H1"]),
+        // An open change request after the first hand-off.
+        (
+            "open change request",
+            s.comments[..7].to_vec(),
+            &s.hashes["H2"],
+        ),
+        // Never started at all.
+        ("never started", Vec::new(), &s.hashes["H1"]),
+    ];
+    for (name, mut comments, hash) in cases {
+        comments.push(line(hash));
+        let state = reduce(&comments, &t, hash);
+        assert_eq!(state.state, State::Draft, "{name}");
+        assert_eq!(state.approval, None, "{name}");
+        let ignored = state.ignored.last().expect(name);
+        assert_eq!(ignored.kind.as_deref(), Some("approval_line"), "{name}");
+        assert_eq!(
+            ignored.reason, "not awaiting approval (the spec was draft)",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn approval_event_counts_only_while_awaiting_approval() {
+    let s = scenario();
+    let t = trust(&s);
+    let h2 = &s.hashes["H2"];
+    let mut comments = s.comments[..7].to_vec(); // C1 and C2 open
+    let event = SpecApproval {
+        hash: h2.clone(),
+        by: "david".into(),
+        via: Some("chat".into()),
+    }
+    .to_event("ev_early", "");
+    comments.push(event_comment(991, "agent", event));
+    let state = reduce(&comments, &t, h2);
+    assert_eq!(state.state, State::Draft);
+    assert_eq!(state.approval, None);
+    assert!(state.ignored[0].reason.starts_with("not awaiting approval"));
+}
+
+#[test]
+fn a_forge_approval_event_must_be_by_its_author() {
+    let s = scenario();
+    let t = trust(&s).with_permission("carol", Permission::Write);
+    let h3 = &s.hashes["H3"];
+    let mut comments = awaiting_approval(&s);
+    let event = SpecApproval {
+        hash: h3.clone(),
+        by: "david".into(),
+        via: None,
+    }
+    .to_event("ev_carol", "");
+    comments.push(event_comment(992, "carol", event));
+    let state = reduce(&comments, &t, h3);
+    assert_eq!(state.state, State::AwaitingApproval);
+    assert_eq!(
+        state.ignored[0].reason,
+        "approval by `david` posted from `carol`: only the approver may post it"
+    );
+}
+
+#[test]
+fn a_submit_at_the_approved_hash_does_not_clear_the_approval() {
+    let s = scenario();
+    let t = trust(&s);
+    let h3 = &s.hashes["H3"];
+    let submit = |hash: &str| SpecSubmit {
+        hash: hash.to_string(),
+        changes: Vec::new(),
+    };
+
+    let mut comments = s.comments.clone(); // approved at H3
+    comments.push(event_comment(993, "agent", submit(h3).to_event("ev_s", "")));
+    let state = reduce(&comments, &t, h3);
+    assert_eq!(state.state, State::Approved);
+    assert_eq!(state.approval.as_ref().unwrap().hash, *h3);
+    assert_eq!(
+        state.ignored[0].reason,
+        "submitted while approved at the same hash: only a draft can be submitted"
+    );
+
+    // Edited after approval (stale, so a draft), a submit at the new hash
+    // counts.
+    let h4 = "aa".repeat(32);
+    let mut comments = s.comments.clone();
+    comments.push(event_comment(
+        994,
+        "agent",
+        submit(&h4).to_event("ev_s", ""),
+    ));
+    let state = reduce(&comments, &t, &h4);
+    assert_eq!(state.state, State::AiReview);
+    assert_eq!(state.approval, None);
+    assert!(state.ignored.is_empty());
 }

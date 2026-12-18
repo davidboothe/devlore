@@ -179,7 +179,7 @@ Approval is the human's alone, and it is pinned to the body hash. There are two 
   devlore: approved at <first 12 hex digits of the body hash>
   ```
 
-  The hand-off comment shows the line with the right hash filled in.
+  The hand-off comment shows the line with the right hash filled in. The line counts only from an account with write access to the repository, and only while the spec is awaiting approval. On Gitea, devlore can check that access only when the agent identity is an admin of the repository; otherwise the line is ignored and reported, and the human should approve in chat instead.
 
 Never fake an approval. Don't run `spec approve` on a hint, a thumbs-up to something else, or your own reading of their mood. If you're unsure, ask: "Do you approve #42 as it stands?" Don't post the approval line yourself: devlore ignores it from an agent account, and reports it.
 

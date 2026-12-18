@@ -36,7 +36,8 @@ stateDiagram-v2
 - **`devlore spec submit`** runs validation and refuses on any error.
 - **Spec review (AI)** reads the spec cold, from the issue alone, the way a builder would. It submits gaps through `devlore spec review submit`, sorted the way `dl-spec`'s builder check sorts them: **answered** (fix the wording), **author's call** (the spec author decides and records it), **human's** (must be asked). The author resolves each one, and the review repeats if the spec changed materially.
 - **Hand-off to the human** requires a passing AI review **at the current body hash**, so a spec edited after its review gets reviewed again. That rule is a config option (see below).
-- **Approval** works as in `dl-spec`: the human approves in chat (recorded by `devlore spec approve --by <login>`) or by posting the approval line on the forge from their own account. A parent's approval can cover its children in one batch.
+- **Approval** works as in `dl-spec`: the human approves in chat (recorded by `devlore spec approve --by <login>`) or by posting the approval line on the forge from their own account. A parent's approval can cover its children in one batch (each child's header names the parent, and each is pinned to its own hash).
+- **The approval line** is `devlore: approved at <hash>`, where `<hash>` is the first 12 lowercase hex digits of the body hash. It must stand on its own line of the comment (surrounding whitespace is ignored; the text is case-sensitive). It counts only when it is a prefix of the **current** body hash (otherwise the approval is stale), only while the spec is awaiting approval, and only from an account that is not a devlore identity and has **write access (or admin) to the repo**, as looked up on the forge (forge.md, trust rules). An account with read access or none, or whose lookup fails, is ignored and reported. The hand-off comment shows the exact line to post.
 
 ## Spec header
 

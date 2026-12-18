@@ -332,6 +332,17 @@ pub fn validate(
                     &label,
                     format!("missing {word}"),
                 ));
+            } else if value.trim().lines().any(|line| line.trim().is_empty()) {
+                // A blank line ends the bullet in the rendered body, so the
+                // rest would read back as `extra`.
+                out.push(Diagnostic::new(
+                    Level::Error,
+                    &label,
+                    format!(
+                        "{}: a blank line ends the field; put more text in extra",
+                        word.to_lowercase()
+                    ),
+                ));
             }
         }
     }

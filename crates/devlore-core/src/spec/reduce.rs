@@ -13,6 +13,14 @@
 //!   that is not an identity and has write access or higher, as the caller
 //!   looked it up ([`Trust::permissions`]). A `spec_approval` also counts
 //!   from the agent identity with `"via":"chat"`.
+//! - A non-chat `spec_approval` counts only when its `by` is the comment's
+//!   author.
+//! - An approval (line or event) counts only while the spec is
+//!   `awaiting_approval`; any other time it is ignored ("not awaiting
+//!   approval").
+//! - A `spec_submit` counts only from a draft: one made while the spec was
+//!   in `ai_review`, `awaiting_approval` or `approved` at the submitted hash
+//!   is ignored, so it can't clear a pinned approval.
 //! - An edited comment never counts.
 //!
 //! Anything that doesn't count is listed in [`SpecState::ignored`] with the
@@ -326,6 +334,11 @@ impl SpecState {
     }
 }
 
+/// Why an approval was ignored: it came while the spec wasn't handed off.
+fn not_awaiting(state: State) -> String {
+    format!("not awaiting approval (the spec was {state})")
+}
+
 /// Reduces an issue's comments, oldest first, given the current body hash.
 pub fn reduce(comments: &[Comment], trust: &Trust, current_hash: &str) -> SpecState {
     let mut s = SpecState {
@@ -368,6 +381,9 @@ pub fn reduce(comments: &[Comment], trust: &Trust, current_hash: &str) -> SpecSt
                     ignore(&mut s, kind, "edited after posting".into());
                 } else if let Err(why) = human_trust(&c.author, trust) {
                     ignore(&mut s, kind, format!("approval line from {why}"));
+                } else if s.state != State::AwaitingApproval {
+                    let reason = not_awaiting(s.state);
+                    ignore(&mut s, kind, reason);
                 } else {
                     s.approval = Some(Approval {
                         hash: prefix,
@@ -427,6 +443,19 @@ pub fn reduce(comments: &[Comment], trust: &Trust, current_hash: &str) -> SpecSt
                 ignore(&mut s, Some(kind), reason);
                 continue;
             }
+            if !chat && !approval.by.eq_ignore_ascii_case(&c.author) {
+                let reason = format!(
+                    "approval by `{}` posted from `{}`: only the approver may post it",
+                    approval.by, c.author
+                );
+                ignore(&mut s, Some(kind), reason);
+                continue;
+            }
+            if s.state != State::AwaitingApproval {
+                let reason = not_awaiting(s.state);
+                ignore(&mut s, Some(kind), reason);
+                continue;
+            }
             s.approval = Some(Approval {
                 hash: approval.hash,
                 by: approval.by,
@@ -457,6 +486,25 @@ pub fn reduce(comments: &[Comment], trust: &Trust, current_hash: &str) -> SpecSt
                 }
             }),
             EventKind::SpecSubmit => SpecSubmit::from_event(&event).map(|submit| {
+                // The state as it stood for the submitted body: a step
+                // taken at another hash no longer held when it was edited.
+                let held = match s.state {
+                    State::Approved => s
+                        .approval
+                        .as_ref()
+                        .is_some_and(|a| pins(&a.hash, &submit.hash)),
+                    State::AwaitingApproval => handoff_hash.as_deref() == Some(&submit.hash),
+                    State::AiReview => s.submitted.as_deref() == Some(&submit.hash),
+                    State::Draft => false,
+                };
+                if held {
+                    let reason = format!(
+                        "submitted while {} at the same hash: only a draft can be submitted",
+                        s.state
+                    );
+                    ignore(&mut s, Some(kind), reason);
+                    return;
+                }
                 for change in submit.changes {
                     if let Some(cr) = s.change_requests.iter_mut().find(|cr| cr.id == change.id) {
                         cr.outcome = Some((change.outcome, change.note));

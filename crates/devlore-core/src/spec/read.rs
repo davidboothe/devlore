@@ -255,11 +255,12 @@ fn dedent(line: &str) -> &str {
         .unwrap_or(line)
 }
 
-/// Parses `**ACn.**` with an optional level after it.
+/// Parses `**ACn.**` with an optional level after it. `**AC?.**` (how an
+/// AC without an id renders) and `**AC.**` read as no id.
 fn parse_ac_line(line: &str) -> Option<(Option<u64>, String)> {
     let rest = line.trim().strip_prefix("**AC")?;
     let (id, rest) = rest.split_once(".**")?;
-    let id = if id.is_empty() {
+    let id = if id.is_empty() || id == "?" {
         None
     } else {
         Some(id.parse().ok()?)

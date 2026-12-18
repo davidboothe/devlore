@@ -96,16 +96,29 @@ fn trust_for(forge: &dyn Forge, config: &Config, comments: &[reduce::Comment]) -
         let permission = match forge.permission(&login) {
             Ok(p) => trust_permission(p),
             Err(err) => {
-                warnings.push_str(&format!(
-                    "warning: could not look up `{login}`'s permission on the repository \
-                     ({err}); their approval is not trusted\n"
-                ));
+                warnings.push_str(&permission_warning(&login, &err));
                 TrustPermission::Unknown
             }
         };
         trust = trust.with_permission(&login, permission);
     }
     (trust, warnings)
+}
+
+/// The warning for a failed permission lookup. A 403 is how Gitea answers
+/// a non-admin asking about another account, so it says what to do.
+fn permission_warning(login: &str, err: &ForgeError) -> String {
+    let hint = if matches!(err, ForgeError::Forbidden { .. }) {
+        " On Gitea only a repository admin may look up another account's \
+         permission: make the agent identity an admin of the repository, or \
+         approve in chat with `devlore spec approve <n> --by <login>`."
+    } else {
+        ""
+    };
+    format!(
+        "warning: could not look up `{login}`'s permission on the repository \
+         ({err}); their approval is not trusted.{hint}\n"
+    )
 }
 
 fn to_reducer(comments: &[Comment]) -> Vec<reduce::Comment> {
@@ -279,8 +292,34 @@ pub fn start(
     let (n, verb) = match n {
         Some(n) => {
             let loaded = load(forge, config, n)?;
-            if loaded.state.started || loaded.issue.body.starts_with(HEADER_PREFIX) {
+            if loaded.state.started {
                 return Err(fail(format!("issue #{n} is already a devlore spec")));
+            }
+            if loaded.issue.body.starts_with(HEADER_PREFIX) {
+                // A spec whose start event is missing (e.g. a start that
+                // failed after writing the body): record the request the
+                // body already holds, and leave the body alone.
+                let text = read(&loaded.issue.body, config)
+                    .map_err(|e| fail(format!("issue #{n}: {e}")))?
+                    .original_request
+                    .map(|t| tidy(&t).to_string())
+                    .filter(|t| !t.is_empty())
+                    .ok_or_else(|| {
+                        fail(format!(
+                            "issue #{n} has a devlore header but no original-request block: \
+                             there is no request to record"
+                        ))
+                    })?;
+                record_start(forge, n, &text)?;
+                let loaded = settle(forge, config, n)?;
+                return Ok(Output {
+                    stdout: format!(
+                        "Recorded the original request of issue #{n} from its body.\nstate {}\n",
+                        loaded.state.state
+                    ),
+                    stderr: loaded.warnings,
+                    success: true,
+                });
             }
             let text = tidy(&loaded.issue.body).to_string();
             if text.is_empty() {
@@ -462,6 +501,13 @@ pub fn submit(
 ) -> Result<Output, Failure> {
     let loaded = load(forge, config, n)?;
     require_started(&loaded)?;
+    if loaded.state.state != State::Draft {
+        return Err(fail(format!(
+            "spec #{n} is {} at this hash: only a draft can be submitted; \
+             nothing was submitted",
+            loaded.state.state
+        )));
+    }
     let (_, diagnostics) = validate_current(&loaded, config);
     block_on_errors(n, &diagnostics, "nothing was submitted")?;
     let changes: Vec<ChangeOutcome> = match changes {
@@ -736,6 +782,15 @@ pub fn handoff(forge: &dyn Forge, config: &Config, n: u64) -> Result<Output, Fai
         return Err(Failure::Rendered(format!("error: {}", message.trim_end())));
     }
 
+    if state.state == State::Approved {
+        return Err(fail(format!("spec #{n} is already approved at this hash")));
+    }
+    if state.state == State::AwaitingApproval {
+        return Err(fail(format!(
+            "spec #{n} is already awaiting approval at this hash"
+        )));
+    }
+
     let required = ai_review_required(config, Some(&spec));
     let pass_here = state.ai_pass.as_ref().filter(|p| p.hash == loaded.hash);
     if required && !state.ai_passed {
@@ -751,14 +806,6 @@ pub fn handoff(forge: &dyn Forge, config: &Config, n: u64) -> Result<Output, Fai
                 state.state
             ),
         }));
-    }
-    if state.state == State::Approved {
-        return Err(fail(format!("spec #{n} is already approved at this hash")));
-    }
-    if state.state == State::AwaitingApproval {
-        return Err(fail(format!(
-            "spec #{n} is already awaiting approval at this hash"
-        )));
     }
 
     let mut body = Vec::new();
@@ -888,8 +935,15 @@ pub fn approve(
     for &number in &issues {
         let loaded = load(forge, config, number)?;
         require_started(&loaded)?;
-        let (_, diagnostics) = validate_current(&loaded, config);
+        let (spec, diagnostics) = validate_current(&loaded, config);
         block_on_errors(number, &diagnostics, "nothing was approved")?;
+        let parent = spec.and_then(|s| s.parent);
+        if number != n && parent != Some(n) {
+            let has = parent.map_or("no parent".to_string(), |p| format!("parent #{p}"));
+            return Err(fail(format!(
+                "#{number} is not a child of #{n} (its header has {has}); nothing was approved"
+            )));
+        }
         if loaded.state.state != State::AwaitingApproval {
             return Err(fail(format!(
                 "spec #{number} is {}, not awaiting_approval: hand it off first; \
@@ -928,4 +982,32 @@ pub fn approve(
         stderr,
         success: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forbidden_permission_lookup_says_the_agent_needs_admin() {
+        let err = ForgeError::Forbidden {
+            message: "user should be an owner or a collaborator with admin write".into(),
+        };
+        let warning = permission_warning("david", &err);
+        assert!(
+            warning.starts_with("warning: could not look up `david`'s permission"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("make the agent identity an admin of the repository"),
+            "{warning}"
+        );
+        assert!(warning.contains("devlore spec approve"), "{warning}");
+
+        let err = ForgeError::Server {
+            status: 502,
+            message: "bad gateway".into(),
+        };
+        assert!(!permission_warning("david", &err).contains("admin"));
+    }
 }

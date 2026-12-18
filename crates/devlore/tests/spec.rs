@@ -754,7 +754,9 @@ fn approve_with_children_writes_nothing_when_one_is_not_ready() {
     let w = world();
     let parent = w.awaiting_approval("Campaigns", "Campaign tools.", &export_campaign());
     let child = w.start("Export campaign", "Export a campaign.");
-    w.write(child, &export_campaign());
+    let mut spec = export_campaign();
+    spec["parent"] = json!(parent);
+    w.write(child, &spec);
     let before = (w.comment_count(parent), w.comment_count(child));
     let r = run(spec_cmd::approve(
         &w.agent,
@@ -1032,4 +1034,145 @@ fn read_validate_render_template_and_hash() {
 
     let r = ok(spec_cmd::hash(&w.agent, n));
     assert_eq!(r.stdout, format!("{}\n", w.hash(n)));
+}
+
+#[test]
+fn submit_refuses_unless_draft_and_keeps_the_approval() {
+    let w = world();
+    let n = w.awaiting_approval(
+        "Export campaign",
+        &fixture("export-campaign.request.md"),
+        &export_campaign(),
+    );
+    let before = w.comment_count(n);
+    let r = run(spec_cmd::submit(&w.agent, &w.config, n, None));
+    assert_eq!(r.code, 1);
+    assert_eq!(
+        r.stderr,
+        format!(
+            "error: spec #{n} is awaiting_approval at this hash: only a draft can be \
+             submitted; nothing was submitted\n"
+        )
+    );
+    assert_eq!(w.comment_count(n), before);
+
+    ok(spec_cmd::approve(&w.agent, &w.config, n, "david", &[]));
+    let before = w.comment_count(n);
+    let r = run(spec_cmd::submit(&w.agent, &w.config, n, None));
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr.contains("is approved at this hash"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(w.comment_count(n), before);
+    let state = w.state(n);
+    assert_eq!(state.state, State::Approved);
+    assert_eq!(state.approval.unwrap().hash, w.hash(n));
+    assert_eq!(w.labels(n), ["devlore/spec:approved"]);
+
+    // Once the body changes, the approval is stale and the draft submits.
+    w.write(n, &export_campaign_v2());
+    assert_eq!(w.state(n).state, State::Draft);
+    w.submit(n, None);
+    assert_eq!(w.state(n).state, State::AiReview);
+}
+
+#[test]
+fn handoff_again_says_it_is_already_awaiting_approval() {
+    let w = world();
+    let n = w.awaiting_approval(
+        "Export campaign",
+        &fixture("export-campaign.request.md"),
+        &export_campaign(),
+    );
+    let r = w.handoff(n);
+    assert_eq!(r.code, 1);
+    assert_eq!(
+        r.stderr,
+        format!("error: spec #{n} is already awaiting approval at this hash\n")
+    );
+}
+
+#[test]
+fn approve_refuses_children_that_are_not_the_parents() {
+    let w = world();
+    let parent = w.awaiting_approval("Campaigns", "Campaign tools.", &export_campaign());
+    // Awaiting approval itself, but with no `parent` in its header.
+    let stray = w.awaiting_approval("Export campaign", "Export a campaign.", &export_campaign());
+    let before = (w.comment_count(parent), w.comment_count(stray));
+    let r = run(spec_cmd::approve(
+        &w.agent,
+        &w.config,
+        parent,
+        "david",
+        &[stray],
+    ));
+    assert_eq!(r.code, 1);
+    assert_eq!(
+        r.stderr,
+        format!(
+            "error: #{stray} is not a child of #{parent} (its header has no parent); \
+             nothing was approved\n"
+        )
+    );
+    assert_eq!((w.comment_count(parent), w.comment_count(stray)), before);
+    assert_eq!(w.state(parent).state, State::AwaitingApproval);
+    assert_eq!(w.state(stray).state, State::AwaitingApproval);
+}
+
+#[test]
+fn start_recovers_a_spec_whose_start_event_is_missing() {
+    let w = world();
+    let request = fixture("export-campaign.request.md");
+    // A devlore body (header and request block) with no spec_start event.
+    let skeleton = Spec {
+        spec_type: "feature".into(),
+        ..Spec::default()
+    };
+    let ty = spec_type(&w.config, "feature").unwrap();
+    let body = render(&skeleton, ty, Some(&request));
+    let n = w
+        .agent
+        .issue_create(&NewIssue {
+            title: "Export campaign".into(),
+            body: body.clone(),
+            ..NewIssue::default()
+        })
+        .unwrap()
+        .number;
+    assert!(!w.state(n).started);
+
+    let r = ok(spec_cmd::start(
+        &w.agent,
+        &w.config,
+        Some(n),
+        None,
+        "feature",
+        None,
+    ));
+    assert_eq!(
+        r.stdout,
+        format!("Recorded the original request of issue #{n} from its body.\nstate draft\n")
+    );
+    assert_eq!(w.body(n), body, "the body is left alone");
+    let state = w.state(n);
+    assert!(state.started);
+    assert_eq!(state.request_hash, Some(request_hash(&request)));
+    assert_eq!(w.labels(n), ["devlore/spec:draft"]);
+    // The spec can carry on: write validates against the recorded request.
+    w.write(n, &export_campaign());
+
+    let again = run(spec_cmd::start(
+        &w.agent,
+        &w.config,
+        Some(n),
+        None,
+        "feature",
+        None,
+    ));
+    assert_eq!(
+        again.stderr,
+        format!("error: issue #{n} is already a devlore spec\n")
+    );
 }

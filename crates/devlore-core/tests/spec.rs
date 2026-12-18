@@ -439,6 +439,11 @@ fn each_failing_row_of_the_validation_table_gives_exactly_its_diagnostic() {
         &with(&|s| s.acs[0].given = String::new()),
         diag(Level::Error, "AC1", "missing GIVEN"),
     );
+    check_spec(
+        "AC id",
+        &with(&|s| s.acs[4].id = None),
+        diag(Level::Error, "AC?", "missing id"),
+    );
 
     // AC ids unique, never reused or renumbered.
     let mut dup = base.clone();
@@ -580,4 +585,41 @@ fn body_without_original_request_block_reports_it_missing() {
             "original request block is missing"
         )]
     );
+}
+
+/// A blank line inside GIVEN, WHEN or THEN would end the bullet in the
+/// rendered body, so the body wouldn't read back as the same spec.
+/// Validation refuses it and points at `extra`.
+#[test]
+fn a_blank_line_inside_an_ac_field_is_an_error() {
+    let config = config();
+    let request = EXPORT_CAMPAIGN_REQUEST;
+    let history = started(request);
+    for (field, word) in [("given", "given"), ("when", "when"), ("then", "then")] {
+        let mut spec = export_campaign();
+        let ac = &mut spec.acs[2];
+        let value = match field {
+            "given" => &mut ac.given,
+            "when" => &mut ac.when,
+            _ => &mut ac.then,
+        };
+        value.push_str("\n\nand a second paragraph");
+        assert_eq!(
+            validate(&spec, Some(request), &config, &history),
+            [diag(
+                Level::Error,
+                "AC3",
+                &format!("{word}: a blank line ends the field; put more text in extra"),
+            )],
+            "{field}"
+        );
+    }
+    // A single line break is fine, and survives render and read.
+    let mut spec = export_campaign();
+    spec.acs[2]
+        .then
+        .push_str("\nand the same paragraph goes on");
+    assert_eq!(validate(&spec, Some(request), &config, &history), []);
+    let body = render_spec(&spec, request);
+    assert_eq!(read(&body, &config).unwrap().spec, spec);
 }

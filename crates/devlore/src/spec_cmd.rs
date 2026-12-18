@@ -298,12 +298,13 @@ pub fn start(
             // A spec_start that is there but doesn't count (edited, wrong
             // author, malformed) is never replaced: the request it held may
             // have been tampered with.
-            if let Some(bad) = loaded
-                .state
-                .ignored
-                .iter()
-                .find(|i| i.kind.as_deref() == Some("spec_start"))
-            {
+            // One from a non-identity account never counted and can't
+            // block adoption (it stays in `ignored` for the report).
+            let identities = Trust::from_config(config).identities;
+            if let Some(bad) = loaded.state.ignored.iter().find(|i| {
+                i.kind.as_deref() == Some("spec_start")
+                    && identities.contains(&i.author.to_lowercase())
+            }) {
                 return Err(fail(format!(
                     "issue #{n} has a spec_start event that devlore ignores (comment {} by \
                      `{}`: {}); its original request can't be trusted, so it is not \

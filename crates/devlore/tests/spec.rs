@@ -1211,3 +1211,42 @@ fn start_refuses_to_recover_when_the_start_event_was_edited() {
         "nothing written"
     );
 }
+
+#[test]
+fn a_spec_start_marker_from_a_non_identity_does_not_block_adoption() {
+    let w = world();
+    let request = fixture("login-bug.request.md");
+    let david = w.hub.login("david");
+    let n = david
+        .issue_create(&NewIssue {
+            title: "Lost input after session timeout".into(),
+            body: request.clone(),
+            ..NewIssue::default()
+        })
+        .unwrap()
+        .number;
+    let fake = devlore_core::spec::events::SpecStart {
+        request_hash: request_hash("something else"),
+    };
+    use devlore_core::spec::events::Payload;
+    david
+        .comment_create(
+            n,
+            &NewComment::plain(fake.to_event("ev_fake", "something else").to_comment()),
+        )
+        .unwrap();
+    assert_eq!(w.state(n).ignored.len(), 1);
+
+    ok(spec_cmd::start(
+        &w.agent,
+        &w.config,
+        Some(n),
+        None,
+        "bug",
+        None,
+    ));
+    let state = w.state(n);
+    assert!(state.started);
+    assert_eq!(state.request_hash, Some(request_hash(&request)));
+    assert_eq!(state.ignored[0].author, "david", "still reported");
+}

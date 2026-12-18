@@ -11,7 +11,17 @@ devlore milestone status <milestone>
 devlore spec read <issue> --json
 ```
 
-The milestone PR's body lists each issue, its approved spec hash, its PR and its QA. Read each issue's spec, and the parent's Decisions if there is a parent. Read the whole change as the diff between the default branch and the head, in your worktree (`git fetch`, then `git diff origin/<default branch>...<head>`). Run the project's checks: `devlore config get commands.verify` prints the verify command.
+The milestone PR's body lists each issue, its approved spec hash, its PR and its QA. Read each issue's spec, and the parent's Decisions if there is a parent. Review the head devlore names, never whatever your worktree happens to be at. In your worktree, first:
+
+```
+git fetch
+git checkout --detach <head>
+git rev-parse HEAD        # must print <head>
+```
+
+If you can't check `<head>` out, or `git rev-parse HEAD` prints anything else, stop: submit nothing (never `passed`), and say in your final message that the head couldn't be checked out.
+
+Read the whole change as the diff between the default branch and the head (`git diff origin/<default branch>...<head>`). Run the project's checks at that head: `devlore config get commands.verify` prints the verify command.
 
 ## What to check
 

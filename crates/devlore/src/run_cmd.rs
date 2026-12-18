@@ -435,6 +435,7 @@ pub fn start(
             branch,
             base,
             action,
+            checkout: None,
         },
         &std::sync::Mutex::new(()),
     )?;
@@ -467,6 +468,10 @@ pub struct Launch {
     pub branch: String,
     pub base: String,
     pub action: RunRole,
+    /// A commit the worktree must be at before the run starts (detached):
+    /// the milestone PR's head for its integration review. The run doesn't
+    /// start when it can't be checked out.
+    pub checkout: Option<String>,
 }
 
 /// A run that started.
@@ -561,14 +566,23 @@ pub fn launch(
     }
     let worktree = {
         let _git = git.lock().unwrap_or_else(|e| e.into_inner());
-        launcher
+        let prepared = launcher
             .prepare(&WorktreeRequest {
                 repo: env.cwd.clone(),
                 path,
                 branch: run.branch.clone(),
                 base: run.base.clone(),
             })
-            .map_err(|e| launch_failure(env, issue, e))?
+            .map_err(|e| launch_failure(env, issue, e))?;
+        if let Some(sha) = &run.checkout {
+            checkout_detached(&prepared.path, sha).map_err(|why| {
+                fail(format!(
+                    "refused: can't check {} out at {sha} ({why}); nothing was started",
+                    env.tilde(&prepared.path)
+                ))
+            })?;
+        }
+        prepared
     };
 
     let role_text = text_cmd::role_show(&env.content, &project_root(&env.cwd), role)?.stdout;
@@ -1000,4 +1014,39 @@ pub fn runner_lock_path(
         })?;
     }
     Ok(places.worktrees.join(format!(".milestone-{slug}.lock")))
+}
+
+/// Checks `worktree` out at commit `sha`, detached: `git fetch origin`
+/// (when there is an `origin`; best effort), `git checkout --detach`, then
+/// `git rev-parse HEAD` must be `sha`.
+fn checkout_detached(worktree: &Path, sha: &str) -> Result<(), String> {
+    if sha.len() < 7 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("`{sha}` is not a commit SHA"));
+    }
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("could not run git: {e}"))
+    };
+    let remotes = git(&["remote"])?;
+    if String::from_utf8_lossy(&remotes.stdout)
+        .lines()
+        .any(|l| l == "origin")
+    {
+        let _ = git(&["fetch", "--quiet", "origin"]);
+    }
+    let out = git(&["checkout", "--quiet", "--detach", sha])?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let head = git(&["rev-parse", "HEAD"])?;
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    if head != sha {
+        return Err(format!("HEAD is {head} after the checkout"));
+    }
+    Ok(())
 }

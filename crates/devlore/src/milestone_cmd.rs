@@ -1292,6 +1292,12 @@ fn launch(ctx: &Ctx<'_>, s: &Start, git: &Mutex<()>) -> Result<run_cmd::Launched
             branch: s.branch.clone(),
             base: s.base.clone(),
             action: s.action.clone(),
+            // The integration review checks the milestone PR's head itself,
+            // never whatever an older run left in its worktree.
+            checkout: match s.action.role {
+                Role::IntegrationReviewer => s.action.head.clone(),
+                _ => None,
+            },
         },
         git,
     )

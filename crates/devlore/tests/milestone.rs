@@ -401,6 +401,21 @@ impl Setup {
         ));
     }
 
+    /// A real commit on the local milestone branch, made the milestone
+    /// branch's head on the fake forge too, so a worktree can check the
+    /// forge's head out (the fake's own SHAs are no git commits).
+    fn real_head(&self, message: &str) -> String {
+        let repo = self.repo();
+        let tree = git(&repo, &["rev-parse", &format!("{BRANCH}^{{tree}}")]);
+        let sha = git(&repo, &["commit-tree", &tree, "-p", BRANCH, "-m", message]);
+        git(
+            &repo,
+            &["update-ref", &format!("refs/heads/{BRANCH}"), &sha],
+        );
+        self.hub().set_head(BRANCH, &sha).unwrap();
+        sha
+    }
+
     fn release(&self) {
         fs::write(self.dir.path().join("release"), "").unwrap();
     }
@@ -970,6 +985,7 @@ fn finished(s: &Setup) -> (u64, u64, u64, u64) {
     for n in [a, b] {
         assert_eq!(s.agent().issue_get(n).unwrap().state, IssueState::Closed);
     }
+    s.real_head("the milestone's merged work");
     (a, b, pa, pb)
 }
 
@@ -1005,16 +1021,14 @@ fn every_issue_closed_opens_one_milestone_pr_with_its_table_and_an_integration_r
         "{}",
         pr.body
     );
-    // The integration reviewer runs on it, in its own worktree.
+    // The integration reviewer runs on it, in its own worktree, checked
+    // out (detached) at the PR's head.
     assert!(s.live(pr.number), "{lines}");
     let record = s.record(pr.number);
     assert_eq!(record.role, "integration-reviewer");
     assert_eq!(
-        git(
-            &s.worktree(pr.number),
-            &["rev-parse", "--abbrev-ref", "HEAD"]
-        ),
-        BRANCH
+        git(&s.worktree(pr.number), &["rev-parse", "HEAD"]),
+        pr.head_sha
     );
     // A second tick opens no second PR, and doesn't start another review.
     let report = s.tick();
@@ -1640,4 +1654,46 @@ fn the_milestone_pr_flags_a_policy_change_on_the_milestone_branch() {
     );
     s.release();
     s.wait_stopped(&[prs[0].number]);
+}
+
+/// The integration reviewer's worktree is checked out at the milestone
+/// PR's head before every review, also when it is left at an older commit;
+/// a head that can't be checked out starts nothing, and says why.
+#[test]
+fn the_integration_review_runs_at_the_milestone_prs_head() {
+    let s = Setup::new(2, "human");
+    finished(&s);
+    s.tick();
+    let pr = s.milestone_prs()[0].clone();
+    let wt = s.worktree(pr.number);
+    assert!(s.live(pr.number));
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), pr.head_sha);
+    s.release();
+    s.wait_stopped(&[pr.number]);
+    fs::remove_file(s.dir.path().join("release")).unwrap();
+
+    // The PR moves on; the worktree is still at the old head.
+    let newer = s.real_head("a fix on the milestone branch");
+    assert_eq!(s.agent().pr_get(pr.number).unwrap().head_sha, newer);
+    assert_ne!(git(&wt, &["rev-parse", "HEAD"]), newer);
+    let report = s.tick();
+    assert!(s.live(pr.number), "{:#?}", report.lines);
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), newer);
+    s.release();
+    s.wait_stopped(&[pr.number]);
+
+    // A head the checkout doesn't have: nothing starts, and it says why.
+    let fake = s.hub().push_commit(BRANCH).unwrap();
+    let report = s.tick();
+    assert!(!s.live(pr.number));
+    let lines = report.lines.join("\n");
+    assert!(
+        lines.contains(&format!(
+            "milestone PR #{}: integration-reviewer → not started: refused: can't check",
+            pr.number
+        )),
+        "{lines}"
+    );
+    assert!(lines.contains(&fake), "{lines}");
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), newer);
 }

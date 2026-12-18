@@ -697,6 +697,29 @@ impl FakeHub {
         Ok(sha)
     }
 
+    /// Moves `branch` to a commit named `sha` on top of its head, with the
+    /// same files: a push whose SHA a test chose (a real git commit's, so a
+    /// local checkout can check the forge's head out). Any PR on the branch
+    /// moves with it.
+    pub fn set_head(&self, branch: &str, sha: &str) -> Result<()> {
+        let mut w = self.lock();
+        let b = w
+            .branches
+            .get(branch)
+            .cloned()
+            .ok_or_else(|| ForgeError::not_found(format!("branch `{branch}`")))?;
+        w.commits.insert(
+            sha.to_string(),
+            FakeCommit {
+                parents: vec![b.sha.clone()],
+                changed: BTreeSet::new(),
+                files: b.files.clone(),
+            },
+        );
+        w.branches.get_mut(branch).expect("read above").sha = sha.to_string();
+        Ok(())
+    }
+
     /// Every branch merge the hub performed ([`Forge::branch_merge`]),
     /// oldest first.
     pub fn branch_merges(&self) -> Vec<FakeBranchMerge> {

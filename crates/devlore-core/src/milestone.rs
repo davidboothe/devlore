@@ -1203,7 +1203,16 @@ pub fn tick(input: &TickInput) -> TickPlan {
             start(1, action, &input.upstream_head, &mut status);
         } else {
             match &i.next {
-                Action::RunRole(r) => start(2, r.clone(), "", &mut status),
+                // Before a PR (no head), attempts count per approved spec
+                // hash: a newly approved spec gets a fresh budget.
+                Action::RunRole(r) => {
+                    let extra = if r.head.is_none() {
+                        format!("spec@{}", i.spec_hash)
+                    } else {
+                        String::new()
+                    };
+                    start(2, r.clone(), &extra, &mut status)
+                }
                 // The runner merges only into the milestone branch; a PR
                 // that targets another branch follows that branch's rule,
                 // by hand.

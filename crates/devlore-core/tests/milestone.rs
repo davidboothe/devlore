@@ -305,7 +305,7 @@ fn a_role_that_ran_twice_for_the_same_situation_waits_on_the_human() {
     let Action::RunRole(r) = &a.next else {
         unreachable!()
     };
-    let key = run_key(r, "");
+    let key = run_key(r, &format!("spec@{}", a.spec_hash));
     a.requests = vec![key.clone()];
     // One retry...
     assert_eq!(starts(&tick(&input(vec![a.clone()], 2)).actions).len(), 1);
@@ -922,4 +922,32 @@ fn the_milestone_pr_body_flags_changes_to_devlores_own_files() {
         &unknown,
     );
     assert!(body.contains("**Policy change unknown:**"), "{body}");
+}
+
+#[test]
+fn a_newly_approved_spec_resets_the_build_retry_budget() {
+    let mut a = ready(42, "Export", &[]);
+    let Action::RunRole(r) = a.next.clone() else {
+        unreachable!()
+    };
+    let under_a = run_key(&r, &format!("spec@{}", a.spec_hash));
+    a.requests = vec![under_a.clone(), under_a];
+    let plan = tick(&input(vec![a.clone()], 2));
+    assert!(
+        starts(&plan.actions).is_empty(),
+        "two attempts under hash A"
+    );
+    // The spec is revised and approved at hash B: the build starts again.
+    a.spec_hash = "bbbbbbbbbbbbbbbb".into();
+    let plan = tick(&input(vec![a.clone()], 2));
+    assert_eq!(
+        starts(&plan.actions),
+        [(42, Role::Developer, Some(Mode::Build))]
+    );
+    // Attempts under B count together again.
+    let TickAction::Start(s) = &plan.actions[0] else {
+        unreachable!()
+    };
+    a.requests.extend([s.key.clone(), s.key.clone()]);
+    assert!(starts(&tick(&input(vec![a], 2)).actions).is_empty());
 }

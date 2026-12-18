@@ -210,6 +210,20 @@ pub fn resolve(flags: Vec<String>) -> Result<Resolved, Failure> {
     Ok(config::resolve(&inputs, &presets)?)
 }
 
+/// The config with the shared file of target branch `branch` (`text`, its
+/// `.devlore/config.yaml`, or `None` when it has none) as the project layer
+/// in place of the worktree's (ADR 0020). The personal layers stay: they
+/// can't set shared keys.
+pub fn resolve_for_branch(branch: &str, text: Option<&str>) -> Result<Resolved, Failure> {
+    let (mut inputs, presets) = gather(Vec::new())?;
+    inputs.project = text.map(|text| FileInput {
+        path: format!(".devlore/config.yaml on {branch}"),
+        id: format!("branch:{branch}:.devlore/config.yaml"),
+        text: text.to_string(),
+    });
+    Ok(config::resolve(&inputs, &presets)?)
+}
+
 /// Resolves `inputs`, loading bundled presets from `content` and local ones
 /// relative to `root`. For callers (and tests) that gather inputs
 /// themselves.

@@ -36,12 +36,14 @@ Rule on each finding on its own. Give a reason a person can check in one or two 
 Your result goes to devlore only through one command, never through your chat or your final message. Write one ruling per disputed finding as JSON:
 
 ```json
-[
-  { "id": "R1.2", "ruling": "fix", "reason": "AC4 requires a valid zip for an empty campaign; the current output has no central directory." },
-  { "id": "R1.4", "ruling": "drop", "reason": "The auth middleware covers this route (ADR 0012); a second check adds nothing." }
-]
+{
+  "rulings": [
+    { "id": "R1.2", "ruling": "fix", "reason": "AC4 requires a valid zip for an empty campaign; the current output has no central directory." },
+    { "id": "R1.4", "ruling": "drop", "reason": "The auth middleware covers this route (ADR 0012); a second check adds nothing." }
+  ]
+}
 ```
 
-`ruling` is `fix` or `drop`, and `reason` is required.
+`ruling` is `fix` or `drop` (`FIX` and `DROP` are accepted too), and `reason` is required. No other keys are allowed. devlore refuses the whole file, and records nothing, if a finding isn't `disputed` or is ruled on twice.
 
 When you are done, run `devlore ruling submit <pr> --file rulings.json`, and stop.

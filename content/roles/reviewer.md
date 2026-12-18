@@ -42,7 +42,7 @@ An empty list means you approve the PR at that head. Submit it only when every A
 `devlore findings <pr>` lists the findings in state `fixed`. For each one, look at the code at the new head and decide:
 
 - **`verified`**: the fix holds and nothing it touched broke.
-- **`not_done`**: the problem is still there, or the fix broke something the finding covers. Say in `notes` exactly what is still wrong.
+- **`not_done`**: the problem is still there, or the fix broke something the finding covers. Say in `note` exactly what is still wrong.
 
 A fix check doesn't raise new findings and doesn't re-review the rest of the PR. Judge only the findings listed. A finding that fails its fix check too many times is escalated to the human by devlore; you don't decide that.
 
@@ -60,28 +60,32 @@ Your result goes to devlore only through one command, never through your chat or
 **`full` mode.** Write the findings as JSON:
 
 ```json
-[
-  { "id": "R1.1", "severity": "blocking", "file": "app/export.ts", "line": 42,
-    "summary": "Zip entries use the title, not the slug",
-    "body": "AC3 says entries are named by slug. Two campaigns with the same title overwrite each other." },
-  { "id": "R1.2", "severity": "nit", "file": "app/zip.ts", "line": 10,
-    "summary": "Rename helper", "body": "`mk` could be `makeEntry`." }
-]
+{
+  "findings": [
+    { "id": "R1.1", "severity": "blocking", "file": "app/export.ts", "line": 42,
+      "summary": "Zip entries use the title, not the slug",
+      "body": "AC3 says entries are named by slug. Two campaigns with the same title overwrite each other." },
+    { "id": "R1.2", "severity": "nit", "file": "app/zip.ts", "line": 10,
+      "summary": "Rename helper", "body": "`mk` could be `makeEntry`." }
+  ]
+}
 ```
 
-`severity` is `blocking` or `nit`; `file` is relative to the repo root and `line` is a line in the new version of the file. `[]` approves the PR.
+Ids are `R1.1`, `R1.2`, … in order. `severity` is `blocking` or `nit`; `file` is relative to the repo root and `line` is a line, from 1, in the new version of the file that the PR changes; `summary` is one line; `body` is optional and becomes the finding's inline comment. No other keys are allowed. `{"findings": []}` approves the PR at its head.
 
 **`fix-check` mode.** Write the fix check as JSON:
 
 ```json
 {
-  "items": [
-    { "id": "R1.1", "verdict": "verified", "notes": "Entries use the slug; the new test covers duplicates." },
-    { "id": "R1.2", "verdict": "not_done", "notes": "Empty campaigns still produce a zip with no central directory." }
+  "results": [
+    { "id": "R1.1", "result": "verified", "note": "Entries use the slug; the new test covers duplicates." },
+    { "id": "R1.2", "result": "not_done", "note": "Empty campaigns still produce a zip with no central directory." }
   ]
 }
 ```
 
-`verdict` is `verified` or `not_done`; `notes` is required for `not_done`.
+Give a result for every finding in state `fixed`. `result` is `verified` or `not_done`; `note` is optional for `verified` and required for `not_done`. The file may also carry a `findings` list in the format above; leave it out, since a fix check doesn't raise new findings. After a push with nothing `fixed`, `{"results": []}` checks the new head.
+
+devlore refuses the whole file, and records nothing, if it breaks these rules or names a finding that doesn't exist.
 
 When you are done, run `devlore review submit <pr> --findings f.json` in `full` mode, or `devlore fixcheck submit <pr> --file fc.json` in `fix-check` mode, and stop.

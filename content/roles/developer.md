@@ -60,25 +60,28 @@ A push moves the PR head. devlore then asks for a fix check at the new head, so 
 
 Your result goes to devlore only through one command, never through your chat or your final message.
 
-**`build` mode.** When the branch is pushed and the checks pass, open the PR:
+**`build` mode.** When the branch is pushed and the checks pass, open the PR from your task branch:
 
 ```
-devlore pr open <issue>
+devlore pr open <issue> --body pr.md
 ```
 
-**`respond`, `fix` and `ci` modes.** When your fixes are pushed, write your response as JSON and submit it:
+`--body` is optional: a markdown file added to the PR body, for what you assumed where the spec was silent. devlore opens the PR into the target branch and records it on the issue.
+
+**`respond` and `fix` modes.** When your fixes are pushed, write your response as JSON and submit it:
 
 ```json
 {
-  "round": 1,
-  "items": [
-    { "id": "R1.1", "action": "fixed", "reason": "Entries now use the slug; test added." },
-    { "id": "R1.2", "action": "disputed", "reason": "AC4 says empty campaigns export an empty zip, which is what the code does." },
-    { "id": "R1.3", "action": "declined", "reason": "Matches the existing helper naming in app/zip.ts." }
+  "responses": [
+    { "id": "R1.1", "action": "fixed", "note": "Entries now use the slug; test added." },
+    { "id": "R1.2", "action": "disputed", "note": "AC4 says empty campaigns export an empty zip, which is what the code does." },
+    { "id": "R1.3", "action": "declined", "note": "Matches the existing helper naming in app/zip.ts." }
   ]
 }
 ```
 
-`round` is the review round you answer. `action` is `fixed`, `declined` or `disputed`; `reason` is required for `declined` and `disputed`. In `fix` mode list the findings you fixed. After a QA or CI fix that no finding covers, `items` is empty (`[]`): the push is the fix.
+`responses` lists at least one finding, each once. `action` is `fixed`, `declined` or `disputed`; `note` says what you did, and is required for `declined` (the reason) and `disputed` (the argument). No other keys are allowed. devlore records the response at the PR head, so push first. In `fix` mode list the findings you fixed. After a QA or CI fix that no finding covers there is nothing to submit: the push is the fix, and devlore asks for a fix check at the new head.
 
-When you are done, run `devlore pr open <issue>` in `build` mode, or `devlore review respond <pr> --file r.json` in every other mode, and stop.
+devlore refuses the whole file, and records nothing, if a finding doesn't exist, a blocking finding is declined, a nit is disputed, or a finding isn't in a state that allows the action.
+
+When you are done, run `devlore pr open <issue>` in `build` mode, or `devlore review respond <pr> --file r.json` after answering findings, and stop.

@@ -58,11 +58,11 @@ fn short(hash: &str, n: usize) -> &str {
     &hash[..hash.len().min(n)]
 }
 
-fn forge_err(err: ForgeError) -> Failure {
+pub(crate) fn forge_err(err: ForgeError) -> Failure {
     Failure::Message(err.to_string())
 }
 
-fn fail(message: impl Into<String>) -> Failure {
+pub(crate) fn fail(message: impl Into<String>) -> Failure {
     Failure::Message(message.into())
 }
 
@@ -78,7 +78,7 @@ pub struct Loaded {
 }
 
 /// Maps the forge's permission onto the reducer's.
-fn trust_permission(p: Permission) -> TrustPermission {
+pub(crate) fn trust_permission(p: Permission) -> TrustPermission {
     match p {
         Permission::Admin => TrustPermission::Admin,
         Permission::Write => TrustPermission::Write,
@@ -110,7 +110,7 @@ fn trust_for(forge: &dyn Forge, config: &Config, comments: &[reduce::Comment]) -
 /// trusted there, so it points at approving in chat. (It never suggests
 /// making the agent an admin: that would let agents change branch
 /// protection and merge rules.)
-fn permission_warning(login: &str, err: &ForgeError) -> String {
+pub(crate) fn permission_warning(login: &str, err: &ForgeError) -> String {
     let hint = if matches!(err, ForgeError::Forbidden { .. }) {
         " On Gitea, a forge approval line isn't trusted unless this lookup \
          succeeds: approve in chat instead with `devlore spec approve <n> --by <login>`. \
@@ -124,7 +124,7 @@ fn permission_warning(login: &str, err: &ForgeError) -> String {
     )
 }
 
-fn to_reducer(comments: &[Comment]) -> Vec<reduce::Comment> {
+pub(crate) fn to_reducer(comments: &[Comment]) -> Vec<reduce::Comment> {
     comments
         .iter()
         .map(|c| reduce::Comment {
@@ -198,7 +198,7 @@ fn settle(forge: &dyn Forge, config: &Config, n: u64) -> Result<Loaded, Failure>
 }
 
 /// The agent playing `role`, from `roles.<role>.agent`.
-fn role_agent<'a>(config: &'a Config, role: &str) -> Option<&'a str> {
+pub(crate) fn role_agent<'a>(config: &'a Config, role: &str) -> Option<&'a str> {
     config
         .roles
         .as_ref()?
@@ -209,7 +209,7 @@ fn role_agent<'a>(config: &'a Config, role: &str) -> Option<&'a str> {
 }
 
 /// A comment carrying `payload`, with the actor header and `body`.
-fn event_comment<P: Payload>(
+pub(crate) fn event_comment<P: Payload>(
     payload: &P,
     actor: &str,
     agent: Option<&str>,

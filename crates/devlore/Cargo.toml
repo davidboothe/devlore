@@ -31,6 +31,11 @@ serde.workspace = true
 serde_json.workspace = true
 rpassword.workspace = true
 shell-words.workspace = true
+# The milestone runner's lock (one runner per milestone).
+fs4.workspace = true
+# Ctrl-C ends the milestone runner after its current tick: a flag set by a
+# signal handler, without `unsafe` code of our own.
+signal-hook = "0.3"
 
 [dev-dependencies]
 # Builds the binary the tests run with `test-fake-forge`. Dev-dependency

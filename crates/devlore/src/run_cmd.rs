@@ -935,3 +935,56 @@ pub fn record_path(config: &Config, env: &RunEnv, issue: u64) -> Result<PathBuf,
         .map(|d| d.join(local::RECORD))
         .map_err(fail)
 }
+
+// ---------------------------------------------------------------------------
+// For the milestone runner (issue #14)
+
+/// The run live in `<paths.worktrees>/<repo>/<n>`, as `milestone status`
+/// shows it; `None` when no run is live there.
+pub fn live_run(
+    config: &Config,
+    env: &RunEnv,
+    n: u64,
+) -> Result<Option<devlore_core::milestone::LiveRun>, Failure> {
+    let places = places(config, env)?;
+    let liveness = env.launcher().liveness(&places.worktree(env, n));
+    if !liveness.is_live() {
+        return Ok(None);
+    }
+    let unknown = match &liveness {
+        Liveness::Live { unknown, .. } => unknown.clone(),
+        _ => None,
+    };
+    Ok(Some(match liveness.record() {
+        Some(r) => devlore_core::milestone::LiveRun {
+            role: r.role.clone(),
+            mode: r.mode.clone(),
+            agent: r.agent.clone(),
+            seconds: seconds_since(&r.started),
+            log: short_log(env, &r.log),
+            unknown,
+        },
+        None => devlore_core::milestone::LiveRun {
+            role: "unknown".into(),
+            mode: None,
+            agent: "unknown".into(),
+            seconds: None,
+            log: String::new(),
+            unknown,
+        },
+    }))
+}
+
+/// The milestone runner's lock file for milestone `slug`, next to the run
+/// records: `<paths.worktrees>/<repo>/.milestone-<slug>.lock`. Its
+/// directory is created.
+pub fn runner_lock_path(config: &Config, env: &RunEnv, slug: &str) -> Result<PathBuf, Failure> {
+    let places = worktree_places(config, env)?;
+    std::fs::create_dir_all(&places.worktrees).map_err(|e| {
+        fail(format!(
+            "could not create {}: {e}",
+            env.tilde(&places.worktrees)
+        ))
+    })?;
+    Ok(places.worktrees.join(format!(".milestone-{slug}.lock")))
+}

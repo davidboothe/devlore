@@ -26,6 +26,7 @@ Commands:
   findings    List a PR's review findings and where each stands
   stage       Move an issue to a stage, if the stage's guards pass
   run         Start, watch and stop an agent's run in an issue's worktree
+  milestone   Build a milestone on its own branch: start it, sequence it, run it
   help        Print this message or the help of the given subcommand(s)
 
 Options:

@@ -33,8 +33,8 @@ use crate::comment::{ActorHeader, NewComment, new_event_id};
 use crate::error::{ForgeError, Result};
 use crate::forge::Forge;
 use crate::types::{
-    Allow, BranchProtection, BranchStart, CheckState, IssueState, LabelSpec, MergeMethod,
-    NewInlineComment, NewIssue, NewPr, NewReview, PrState, ReviewState,
+    Allow, BranchMerge, BranchProtection, BranchStart, CheckState, IssueState, LabelSpec,
+    MergeMethod, NewInlineComment, NewIssue, NewPr, NewReview, PrQuery, PrState, ReviewState,
 };
 
 /// Which identity a fixture hook acts as.
@@ -702,6 +702,132 @@ pub fn protection_round_trips<X: ContractFixture>(fx: &X) {
     assert_eq!(
         ok("protection_get", admin.protection_get(&pattern)).as_ref(),
         Some(&rule)
+    );
+}
+
+/// Issue #14: `pr_list` finds a PR by head and base, `pr_files` lists
+/// what it changes, and `milestone_list` includes the fixture's milestone.
+pub fn pr_list_files_and_milestones<X: ContractFixture>(fx: &X) {
+    let agent = fx.agent();
+    let (n, branch, _) = new_pr(fx);
+    let query = PrQuery {
+        head: Some(branch.branch.clone()),
+        base: Some(fx.base_branch()),
+        open_only: true,
+    };
+    let found = ok("pr_list", agent.pr_list(&query));
+    assert_eq!(
+        found.iter().map(|p| p.number).collect::<Vec<_>>(),
+        [n],
+        "{found:?}"
+    );
+    let other = PrQuery {
+        head: Some(fx.unique("contract/none")),
+        ..query
+    };
+    assert!(ok("pr_list", agent.pr_list(&other)).is_empty());
+    assert_eq!(
+        ok("pr_files", agent.pr_files(n)),
+        std::slice::from_ref(&branch.path)
+    );
+    let milestone = ok("milestone", fx.milestone());
+    let all = ok("milestone_list", agent.milestone_list());
+    assert!(
+        all.iter().any(|m| m.number == milestone),
+        "{milestone} not in {all:?}"
+    );
+}
+
+/// Issue #14 (ADR 0030): `compare` says what the base branch gained, and
+/// `branch_merge` merges it into another branch at the expected head:
+/// a moved head merges nothing, a second merge is up to date, and a
+/// conflict leaves the branch as it was.
+pub fn branch_merge_keeps_a_branch_up_to_date<X: ContractFixture>(fx: &X) {
+    let agent = fx.agent();
+    // An upstream of its own, not the base branch: other tests merge into
+    // the base branch in parallel on a live forge.
+    let upstream = fx.unique("contract/upstream");
+    ok(
+        "branch_create",
+        agent.branch_create(&upstream, &BranchStart::From(fx.base_branch())),
+    );
+    let target = fx.unique("contract/milestone");
+    ok(
+        "branch_create",
+        agent.branch_create(&target, &BranchStart::From(upstream.clone())),
+    );
+    let before = ok("branch_get", agent.branch_get(&upstream)).expect("base exists");
+    let path = format!("contract/{}.md", fx.unique("upstream"));
+    ok(
+        "file_put",
+        agent.file_put(&upstream, &path, b"from upstream\n", "contract: upstream"),
+    );
+    let head = ok("branch_get", agent.branch_get(&upstream))
+        .expect("base exists")
+        .sha;
+    let cmp = ok("compare", agent.compare(&target, &upstream));
+    assert!(cmp.ahead_by >= 1, "{cmp:?}");
+    assert!(cmp.files.contains(&path), "{cmp:?}");
+    assert_eq!(ok("compare", agent.compare(&upstream, &target)).ahead_by, 0);
+
+    // A head that moved since it was read merges nothing.
+    let moved = agent.branch_merge(&target, &upstream, &before.sha, "contract: stale");
+    assert!(
+        matches!(moved, Err(ForgeError::HeadMoved { .. })),
+        "{moved:?}"
+    );
+    assert_eq!(ok("file_get", agent.file_get(&target, &path)), None);
+
+    let merged = ok(
+        "branch_merge",
+        agent.branch_merge(&target, &upstream, &head, "contract: merge upstream"),
+    );
+    assert!(matches!(merged, BranchMerge::Merged { .. }), "{merged:?}");
+    assert_eq!(
+        ok("file_get", agent.file_get(&target, &path)).as_deref(),
+        Some("from upstream\n")
+    );
+    assert_eq!(ok("compare", agent.compare(&target, &upstream)).ahead_by, 0);
+    assert_eq!(
+        ok(
+            "branch_merge again",
+            agent.branch_merge(&target, &upstream, &head, "contract: again"),
+        ),
+        BranchMerge::UpToDate
+    );
+
+    // Both sides change one file: a conflict, and the target is unchanged.
+    let clash = format!("contract/{}.md", fx.unique("clash"));
+    ok(
+        "file_put",
+        agent.file_put(&target, &clash, b"ours\n", "contract: ours"),
+    );
+    let ours = ok("branch_get", agent.branch_get(&target))
+        .expect("target exists")
+        .sha;
+    ok(
+        "file_put",
+        agent.file_put(&upstream, &clash, b"theirs\n", "contract: theirs"),
+    );
+    let head = ok("branch_get", agent.branch_get(&upstream))
+        .expect("base exists")
+        .sha;
+    assert_eq!(
+        ok(
+            "branch_merge",
+            agent.branch_merge(&target, &upstream, &head, "contract: clash"),
+        ),
+        BranchMerge::Conflict
+    );
+    assert_eq!(
+        ok("branch_get", agent.branch_get(&target))
+            .expect("target exists")
+            .sha,
+        ours
+    );
+    assert_eq!(
+        ok("file_get", agent.file_get(&target, &clash)).as_deref(),
+        Some("ours\n")
     );
 }
 

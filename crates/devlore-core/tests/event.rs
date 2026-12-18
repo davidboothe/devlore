@@ -252,6 +252,10 @@ fn kind_names_match_the_documented_list() {
             "spec_submit",
             "spec_review",
             "pr_open",
+            "issue_closed",
+            "sequence",
+            "run_request",
+            "integration_review",
         ]
     );
     // The old name is no longer a kind.

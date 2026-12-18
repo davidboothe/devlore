@@ -264,6 +264,45 @@ pub struct NewPr {
     pub base: String,
 }
 
+/// Filters for [`Forge::pr_list`](crate::Forge::pr_list). Every set filter
+/// must match.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrQuery {
+    /// The head branch name (in this repository).
+    pub head: Option<String>,
+    /// The base (target) branch name.
+    pub base: Option<String>,
+    /// Only open PRs; otherwise open, closed and merged ones.
+    pub open_only: bool,
+}
+
+/// What [`Forge::compare`](crate::Forge::compare) reports: what `head` has
+/// that `base` doesn't.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Compare {
+    /// The commits reachable from `head` and not from `base` (`0`: `base`
+    /// already has everything `head` has).
+    pub ahead_by: u64,
+    /// The files those commits change (sorted, each once): what `head`
+    /// changed since the merge base.
+    pub files: Vec<String>,
+    /// The forge cut `files` short (GitHub lists at most 300): callers
+    /// must assume any file may have changed.
+    pub truncated: bool,
+}
+
+/// What [`Forge::branch_merge`](crate::Forge::branch_merge) did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchMerge {
+    /// `head` was merged into `base`, which is now at `sha`.
+    Merged { sha: String },
+    /// `base` already had everything `head` has: nothing was written.
+    UpToDate,
+    /// The forge can't merge `head` into `base` without a conflict:
+    /// `base` is unchanged.
+    Conflict,
+}
+
 /// What a merge did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeResult {

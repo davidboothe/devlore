@@ -156,6 +156,26 @@ impl Places {
 }
 
 fn places(config: &Config, env: &RunEnv) -> Result<Places, Failure> {
+    let mut places = worktree_places(config, env)?;
+    let cache = match config
+        .paths
+        .as_ref()
+        .and_then(|p| p.cache.as_deref())
+        .filter(|c| !c.is_empty())
+    {
+        Some(c) => env.expand(c),
+        None => env
+            .default_cache
+            .clone()
+            .ok_or_else(|| fail("paths.cache is not set and there is no home directory"))?,
+    };
+    places.logs = cache.join("runs").join(&places.repo);
+    Ok(places)
+}
+
+/// [`places`] without the logs (`logs` is empty): where the worktrees are,
+/// for what only scans them.
+fn worktree_places(config: &Config, env: &RunEnv) -> Result<Places, Failure> {
     let worktrees = config
         .paths
         .as_ref()
@@ -175,22 +195,10 @@ fn places(config: &Config, env: &RunEnv) -> Result<Places, Failure> {
             .and_then(|m| m.file_name().map(|n| n.to_string_lossy().into_owned()))
             .ok_or_else(|| fail("can't tell the repository's name: set forge.repo"))?,
     };
-    let cache = match config
-        .paths
-        .as_ref()
-        .and_then(|p| p.cache.as_deref())
-        .filter(|c| !c.is_empty())
-    {
-        Some(c) => env.expand(c),
-        None => env
-            .default_cache
-            .clone()
-            .ok_or_else(|| fail("paths.cache is not set and there is no home directory"))?,
-    };
     Ok(Places {
         worktrees_setting: worktrees.to_string(),
         worktrees: env.expand(&core_run::repo_worktrees(worktrees, &repo)),
-        logs: cache.join("runs").join(&repo),
+        logs: PathBuf::new(),
         repo,
     })
 }
@@ -205,20 +213,23 @@ fn check_launcher(config: &Config) -> Result<(), Failure> {
     }
 }
 
-const ROLES: [Role; 5] = [
+const ROLES: [Role; 7] = [
     Role::Developer,
     Role::Reviewer,
     Role::TieBreaker,
     Role::Qa,
     Role::DriftCheck,
+    Role::Sequencer,
+    Role::IntegrationReviewer,
 ];
-const MODES: [Mode; 6] = [
+const MODES: [Mode; 7] = [
     Mode::Build,
     Mode::Respond,
     Mode::Fix,
     Mode::Ci,
     Mode::Full,
     Mode::FixCheck,
+    Mode::Update,
 ];
 
 fn parse_role(name: &str) -> Result<Role, Failure> {
@@ -360,6 +371,8 @@ fn pick_action(
             last_reviewed_head: None,
             findings: Vec::new(),
             checks: Vec::new(),
+            upstream: None,
+            milestone: None,
         },
         (None, Err(other)) => {
             return Err(fail(format!(
@@ -387,11 +400,102 @@ pub fn start(
     mode: Option<&str>,
 ) -> Result<Output, Failure> {
     check_launcher(config)?;
-    let places = places(config, env)?;
+    places(config, env)?;
     let g = build_cmd::gather(forge, config, policy, issue)?;
     let next = devlore_core::build::next(&g.ctx(config));
     let pr_head = g.pr.as_ref().map(|p| (p.number, p.head.clone()));
     let mut action = pick_action(next, role, mode, issue, pr_head)?;
+    if let Some(m) = &g.target.milestone {
+        action
+            .milestone
+            .get_or_insert_with(|| devlore_core::milestone::slug(&m.title));
+    }
+    // The worktree's branch: the PR's head branch once there is a PR, made
+    // from its target; before that the task branch, made from the branch
+    // the PR will target (the milestone's branch for an issue in a started
+    // milestone, else the default branch).
+    let (branch, base) = match &g.pr {
+        Some(pr) => (
+            forge
+                .pr_get(pr.number)
+                .map_err(crate::spec_cmd::forge_err)?
+                .head_ref,
+            pr.base.clone(),
+        ),
+        None => (
+            task_branch(task_prefix(config), issue, &g.issue.title),
+            g.target.branch.clone(),
+        ),
+    };
+    let launched = launch(
+        config,
+        env,
+        &Launch {
+            worktree: issue,
+            branch,
+            base,
+            action,
+            checkout: None,
+        },
+        &std::sync::Mutex::new(()),
+    )?;
+    let origin = match &launched.worktree.origin {
+        WorktreeOrigin::Reused => "reused".to_string(),
+        WorktreeOrigin::ExistingBranch => "existing branch".to_string(),
+        WorktreeOrigin::FromBase(base) => format!("from {base}"),
+    };
+    let record = &launched.record;
+    let pid = record
+        .pid
+        .map(|p| format!("  (pid {p})"))
+        .unwrap_or_default();
+    Ok(Output::ok(format!(
+        "Worktree  {}  ({}, {origin})\nRun       {}{pid}\nLog       {}\n",
+        env.tilde(&launched.worktree.path),
+        launched.worktree.branch,
+        who(record),
+        env.tilde(Path::new(&record.log)),
+    )))
+}
+
+/// A run to start in worktree `<paths.worktrees>/<repo>/<worktree>`, on
+/// `branch` (made from `base` when it doesn't exist), with `action` as the
+/// agent's last line of input. `run start` builds one from `next`; the
+/// milestone runner from its tick.
+#[derive(Debug, Clone)]
+pub struct Launch {
+    pub worktree: u64,
+    pub branch: String,
+    pub base: String,
+    pub action: RunRole,
+    /// A commit the worktree must be at before the run starts (detached):
+    /// the milestone PR's head for its integration review. The run doesn't
+    /// start when it can't be checked out.
+    pub checkout: Option<String>,
+}
+
+/// A run that started.
+#[derive(Debug, Clone)]
+pub struct Launched {
+    pub worktree: devlore_launch::Worktree,
+    pub record: RunRecord,
+}
+
+/// Starts `run` through the local launcher: checks how the role runs
+/// (`roles.<role>.via` must be `launcher`, with an agent and its command),
+/// refuses when a run is live in the worktree, prepares the worktree (under
+/// `git`, so concurrent starts never run git in one repository at once),
+/// and starts the run. Returns once the run is live.
+pub fn launch(
+    config: &Config,
+    env: &RunEnv,
+    run: &Launch,
+    git: &std::sync::Mutex<()>,
+) -> Result<Launched, Failure> {
+    check_launcher(config)?;
+    let places = places(config, env)?;
+    let issue = run.worktree;
+    let mut action = run.action.clone();
     let role = action.role.as_str();
     let role_config = config.roles.as_ref().and_then(|r| r.get(role));
 
@@ -460,32 +564,26 @@ pub fn start(
             return Err(live_refusal(env, &path, issue, &liveness));
         }
     }
-    let default_branch = config
-        .forge
-        .as_ref()
-        .and_then(|f| f.default_branch.clone())
-        .unwrap_or_else(|| "main".into());
-    let (branch, base) = match &g.pr {
-        Some(pr) => (
-            forge
-                .pr_get(pr.number)
-                .map_err(crate::spec_cmd::forge_err)?
-                .head_ref,
-            pr.base.clone(),
-        ),
-        None => (
-            task_branch(task_prefix(config), issue, &g.issue.title),
-            default_branch,
-        ),
+    let worktree = {
+        let _git = git.lock().unwrap_or_else(|e| e.into_inner());
+        let prepared = launcher
+            .prepare(&WorktreeRequest {
+                repo: env.cwd.clone(),
+                path,
+                branch: run.branch.clone(),
+                base: run.base.clone(),
+            })
+            .map_err(|e| launch_failure(env, issue, e))?;
+        if let Some(sha) = &run.checkout {
+            checkout_detached(&prepared.path, sha).map_err(|why| {
+                fail(format!(
+                    "refused: can't check {} out at {sha} ({why}); nothing was started",
+                    env.tilde(&prepared.path)
+                ))
+            })?;
+        }
+        prepared
     };
-    let worktree = launcher
-        .prepare(&WorktreeRequest {
-            repo: env.cwd.clone(),
-            path,
-            branch,
-            base,
-        })
-        .map_err(|e| launch_failure(env, issue, e))?;
 
     let role_text = text_cmd::role_show(&env.content, &project_root(&env.cwd), role)?.stdout;
     let prompt = core_run::prompt(
@@ -511,23 +609,7 @@ pub fn start(
             },
         )
         .map_err(|e| launch_failure(env, issue, e))?;
-
-    let origin = match &worktree.origin {
-        WorktreeOrigin::Reused => "reused".to_string(),
-        WorktreeOrigin::ExistingBranch => "existing branch".to_string(),
-        WorktreeOrigin::FromBase(base) => format!("from {base}"),
-    };
-    let pid = record
-        .pid
-        .map(|p| format!("  (pid {p})"))
-        .unwrap_or_default();
-    Ok(Output::ok(format!(
-        "Worktree  {}  ({}, {origin})\nRun       {}{pid}\nLog       {}\n",
-        env.tilde(&worktree.path),
-        worktree.branch,
-        who(&record),
-        env.tilde(Path::new(&record.log)),
-    )))
+    Ok(Launched { worktree, record })
 }
 
 /// The names of the environment variables set now.
@@ -816,17 +898,28 @@ pub fn refuse_in_launched_run(config: &Config) -> Result<(), Failure> {
 
 /// The supervisor pids of the live runs (or runs that count as live) under
 /// `<paths.worktrees>/<repo>/`; none when there's nothing to scan (no
-/// `paths.worktrees`, no repository name). `Err` when it can't tell: the
-/// directory can't be read, or a run counts as live without a record
-/// that names its supervisor.
+/// `paths.worktrees`). `Err` when it can't tell: the repository's name
+/// can't be worked out, the directory can't be read, or a run
+/// counts as live without a record that names its supervisor.
 fn live_supervisors(config: &Config) -> Result<Vec<u32>, String> {
     let env = RunEnv::from_process().map_err(|e| match e {
         Failure::Message(m) | Failure::Rendered(m) => m,
         Failure::Silent => "the run environment can't be read".into(),
     })?;
-    let Ok(places) = places(config, &env) else {
+    // Nothing to scan without `paths.worktrees`; any other reason the
+    // places can't be worked out means devlore can't tell: refuse.
+    let configured = config
+        .paths
+        .as_ref()
+        .and_then(|p| p.worktrees.as_deref())
+        .is_some_and(|w| !w.is_empty());
+    if !configured {
         return Ok(Vec::new());
-    };
+    }
+    let places = worktree_places(config, &env).map_err(|e| match e {
+        Failure::Message(m) | Failure::Rendered(m) => m,
+        Failure::Silent => "the worktrees can't be found".into(),
+    })?;
     let launcher = env.launcher();
     let issues = places
         .issues()
@@ -860,4 +953,100 @@ pub fn record_path(config: &Config, env: &RunEnv, issue: u64) -> Result<PathBuf,
     local::run_dir(&places.worktree(env, issue))
         .map(|d| d.join(local::RECORD))
         .map_err(fail)
+}
+
+// ---------------------------------------------------------------------------
+// For the milestone runner (issue #14)
+
+/// The run live in `<paths.worktrees>/<repo>/<n>`, as `milestone status`
+/// shows it; `None` when no run is live there.
+pub fn live_run(
+    config: &Config,
+    env: &RunEnv,
+    n: u64,
+) -> Result<Option<devlore_core::milestone::LiveRun>, Failure> {
+    let places = places(config, env)?;
+    let liveness = env.launcher().liveness(&places.worktree(env, n));
+    if !liveness.is_live() {
+        return Ok(None);
+    }
+    let unknown = match &liveness {
+        Liveness::Live { unknown, .. } => unknown.clone(),
+        _ => None,
+    };
+    Ok(Some(match liveness.record() {
+        Some(r) => devlore_core::milestone::LiveRun {
+            role: r.role.clone(),
+            mode: r.mode.clone(),
+            agent: r.agent.clone(),
+            seconds: seconds_since(&r.started),
+            log: short_log(env, &r.log),
+            unknown,
+        },
+        None => devlore_core::milestone::LiveRun {
+            role: "unknown".into(),
+            mode: None,
+            agent: "unknown".into(),
+            seconds: None,
+            log: String::new(),
+            unknown,
+        },
+    }))
+}
+
+/// The milestone runner's lock file for milestone `slug`, next to the run
+/// records: `<paths.worktrees>/<repo>/.milestone-<slug>.lock`. With
+/// `create`, its directory is created (the runner); without, nothing is
+/// written (`status`).
+pub fn runner_lock_path(
+    config: &Config,
+    env: &RunEnv,
+    slug: &str,
+    create: bool,
+) -> Result<PathBuf, Failure> {
+    let places = worktree_places(config, env)?;
+    if create {
+        std::fs::create_dir_all(&places.worktrees).map_err(|e| {
+            fail(format!(
+                "could not create {}: {e}",
+                env.tilde(&places.worktrees)
+            ))
+        })?;
+    }
+    Ok(places.worktrees.join(format!(".milestone-{slug}.lock")))
+}
+
+/// Checks `worktree` out at commit `sha`, detached: `git fetch origin`
+/// (when there is an `origin`; best effort), `git checkout --detach`, then
+/// `git rev-parse HEAD` must be `sha`.
+fn checkout_detached(worktree: &Path, sha: &str) -> Result<(), String> {
+    if sha.len() < 7 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("`{sha}` is not a commit SHA"));
+    }
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("could not run git: {e}"))
+    };
+    let remotes = git(&["remote"])?;
+    if String::from_utf8_lossy(&remotes.stdout)
+        .lines()
+        .any(|l| l == "origin")
+    {
+        let _ = git(&["fetch", "--quiet", "origin"]);
+    }
+    let out = git(&["checkout", "--quiet", "--detach", sha])?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let head = git(&["rev-parse", "HEAD"])?;
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    if head != sha {
+        return Err(format!("HEAD is {head} after the checkout"));
+    }
+    Ok(())
 }

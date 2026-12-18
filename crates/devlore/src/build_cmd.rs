@@ -82,7 +82,8 @@ use crate::{Failure, InputFile, Output};
 /// branch and the text of its `.devlore/config.yaml` (`None` when it has
 /// none). The binary resolves it as the project layer in place of the
 /// worktree's file; tests resolve it from the text alone.
-pub type PolicyFn<'a> = &'a dyn Fn(&dyn Forge, &str, Option<&str>) -> Result<Config, Failure>;
+pub type PolicyFn<'a> =
+    &'a (dyn Fn(&dyn Forge, &str, Option<&str>) -> Result<Config, Failure> + Sync);
 
 /// The roles, as `roles.<id>` names them.
 const DEVELOPER: &str = "developer";
@@ -125,6 +126,109 @@ pub struct Gathered {
     pub links: BTreeMap<String, String>,
     /// Warnings for stderr: permission lookups that failed.
     pub warnings: String,
+    /// The branch the issue's PR targets, or would target: its milestone's
+    /// branch once the milestone is started, else the default branch.
+    pub target: Target,
+    /// The issue's conversation comments, oldest first.
+    pub issue_comments: Vec<Comment>,
+}
+
+/// Where an issue's PR goes (issue #14): the default branch, or, for an
+/// issue in a started milestone, the milestone's branch. The branch comes
+/// from the milestone's description on the forge, never from an agent: it
+/// is trusted only when it is `<merge.milestone_branches.prefix><slug of the
+/// milestone's title>` (the prefix read from the default branch's config),
+/// not the default branch, and exists on the forge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// The forge's default branch.
+    pub default_branch: String,
+    /// The branch the issue's PR targets.
+    pub branch: String,
+    /// The milestone whose branch it is.
+    pub milestone: Option<MilestoneTarget>,
+}
+
+/// The started milestone an issue's PR targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MilestoneTarget {
+    pub number: u64,
+    pub title: String,
+}
+
+/// The forge's default branch (`repo_info`), not `forge.default_branch`
+/// from config: the forge is where PRs go.
+pub fn default_branch(forge: &dyn Forge) -> Result<String, Failure> {
+    Ok(forge.repo_info().map_err(forge_err)?.default_branch)
+}
+
+/// The branch issue `issue`'s PR targets, given the default branch and its
+/// shared config (see [`Target`]). A milestone block devlore can't read,
+/// or a recorded branch that fails its checks, is an error: nothing
+/// targets a branch an edit to the description could have pointed
+/// anywhere.
+pub fn target_for(
+    forge: &dyn Forge,
+    issue: &Issue,
+    default_branch: &str,
+    default_policy: &Config,
+) -> Result<Target, Failure> {
+    let default = Target {
+        default_branch: default_branch.to_string(),
+        branch: default_branch.to_string(),
+        milestone: None,
+    };
+    let Some(m) = &issue.milestone else {
+        return Ok(default);
+    };
+    if !devlore_core::milestone::branches_enabled(default_policy) {
+        return Ok(default);
+    }
+    let ms = forge
+        .milestone_get(&MilestoneRef::Number(m.number))
+        .map_err(forge_err)?;
+    let branch = match devlore_core::milestone::read_block(&ms.description) {
+        devlore_core::milestone::BlockRead::Absent => return Ok(default),
+        devlore_core::milestone::BlockRead::Malformed(why) => {
+            return Err(fail(format!(
+                "#{}'s milestone `{}` has a devlore block devlore can't read ({why}): its \
+                 branch can't be trusted, so nothing targets it until the human fixes the \
+                 milestone's description",
+                issue.number, ms.title
+            )));
+        }
+        devlore_core::milestone::BlockRead::Valid(b) => match b.branch {
+            Some(branch) => branch,
+            None => return Ok(default),
+        },
+    };
+    let prefix = devlore_core::milestone::prefix(default_policy);
+    devlore_core::milestone::check_branch(&branch, prefix, default_branch, &ms.title).map_err(
+        |why| {
+            fail(format!(
+                "#{}'s milestone `{}`: {why}; nothing targets it until the human fixes the \
+                 milestone's description",
+                issue.number, ms.title
+            ))
+        },
+    )?;
+    if forge.branch_get(&branch).map_err(forge_err)?.is_none() {
+        return Err(fail(format!(
+            "#{}'s milestone `{}` records branch `{branch}`, which isn't on the forge: run \
+             `devlore milestone start {}`",
+            issue.number,
+            ms.title,
+            devlore_core::milestone::slug(&ms.title)
+        )));
+    }
+    Ok(Target {
+        default_branch: default_branch.to_string(),
+        branch,
+        milestone: Some(MilestoneTarget {
+            number: ms.number,
+            title: ms.title,
+        }),
+    })
 }
 
 impl Gathered {
@@ -248,14 +352,12 @@ pub fn gather(
 
     // Events are judged by the shared config on the target branch (ADR
     // 0020), never the worktree's: a PR can't add an identity to make an
-    // outsider's markers count. Before a PR exists that is the default
-    // branch. Only when the branch has no `.devlore/config.yaml` at all
-    // are the identities the worktree's (see `policy_warning`).
-    let default_branch = config
-        .forge
-        .as_ref()
-        .and_then(|f| f.default_branch.clone())
-        .unwrap_or_else(|| "main".into());
+    // outsider's markers count. Before a PR exists that is the branch the
+    // PR would target: the milestone's branch for an issue in a started
+    // milestone, else the default branch. Only when the branch has no
+    // `.devlore/config.yaml` at all are the identities the worktree's (see
+    // `policy_warning`).
+    let default_branch = default_branch(forge)?;
     let load_policy = |branch: &str| -> Result<(Config, bool), Failure> {
         let text = forge.file_get(branch, CONFIG_PATH).map_err(forge_err)?;
         let resolved = policy(forge, branch, text.as_deref())?;
@@ -265,6 +367,10 @@ pub fn gather(
         Trust::from_config(if has_file { policy } else { config })
     };
     let (mut policy_config, mut has_file) = load_policy(&default_branch)?;
+    let target = target_for(forge, &issue, &default_branch, &policy_config)?;
+    if target.branch != default_branch {
+        (policy_config, has_file) = load_policy(&target.branch)?;
+    }
     let mut base_trust = judge_trust(&policy_config, has_file);
     // `pr_open` lives on the issue: it names the PR whose comments to read.
     let pr_number = build_reduce::reduce(&issue_events, &base_trust)
@@ -273,7 +379,7 @@ pub fn gather(
     let pr = pr_number
         .map(|p| forge.pr_get(p).map_err(forge_err))
         .transpose()?;
-    let mut policy_branch = default_branch;
+    let mut policy_branch = target.branch.clone();
     if let Some(p) = &pr
         && p.base != policy_branch
     {
@@ -378,6 +484,8 @@ pub fn gather(
     };
     let policy = policy_config;
 
+    // The milestone's merge setting: a block devlore can't read reads as
+    // `human` (it only ever tightens the merger).
     let milestone = match &issue.milestone {
         Some(m) => {
             let ms = forge
@@ -424,6 +532,8 @@ pub fn gather(
         trust,
         policy_warning,
         bootstrap,
+        target,
+        issue_comments,
     })
 }
 
@@ -596,11 +706,10 @@ fn pinned_head(g: &Gathered, arg: &str) -> Result<String, Failure> {
     Ok(pr.head.clone())
 }
 
-/// Refuses inside a launched agent run
-/// ([`crate::run_cmd::refuse_in_launched_run`]), and a `--by` that is empty
-/// or names a devlore identity.
+/// Refuses a `--by` that is empty or names a devlore identity. (The
+/// binary refuses these commands inside a launched agent run before it
+/// calls them: [`crate::run_cmd::refuse_in_launched_run`], from `main`.)
 fn check_by(config: &Config, by: &str) -> Result<String, Failure> {
-    crate::run_cmd::refuse_in_launched_run(config)?;
     let by = by.trim();
     if by.is_empty() {
         return Err(fail("--by needs the human's forge login"));
@@ -737,19 +846,35 @@ pub fn pr_open(
     if branch.is_empty() {
         return Err(fail("no branch to open the PR from: pass --branch"));
     }
-    let default_base = config
-        .forge
-        .as_ref()
-        .and_then(|f| f.default_branch.clone())
-        .unwrap_or_else(|| "main".into());
+    // An issue PR never comes from the default branch or a milestone
+    // branch: it would pose as the sync PR or the milestone PR. The prefix
+    // is the default branch's, as for targets.
+    let default = &g.target.default_branch;
+    let text = agent.file_get(default, CONFIG_PATH).map_err(forge_err)?;
+    let default_policy = policy(agent, default, text.as_deref())?;
+    let prefix = devlore_core::milestone::prefix(&default_policy);
+    if branch == default || (!prefix.is_empty() && branch.starts_with(prefix)) {
+        return Err(fail(format!(
+            "the PR's branch is `{branch}`: an issue PR comes from the issue's task branch, \
+             never the default branch or a milestone branch (`{prefix}…`); nothing was opened"
+        )));
+    }
+    // The target is derived from forge state (the issue's milestone and
+    // its recorded, checked branch), never chosen by the caller: `--base`
+    // may only name it.
+    let target = g.target.branch.clone();
     let base = match base.map(str::trim) {
-        None => default_base,
-        Some(b) if b == default_base => default_base,
+        None => target,
+        Some(b) if b == target => target,
         Some(b) => {
-            return Err(fail(format!(
-                "--base `{b}`: PRs target the default branch `{default_base}` for now \
-                 (milestone branches come later); nothing was opened"
-            )));
+            let why = match &g.target.milestone {
+                Some(m) => format!(
+                    "#{n} is in milestone `{}`, whose PRs target its branch `{target}`",
+                    m.title
+                ),
+                None => format!("#{n}'s PR targets the default branch `{target}`"),
+            };
+            return Err(fail(format!("--base `{b}`: {why}; nothing was opened")));
         }
     };
     if branch == base {
@@ -1519,8 +1644,9 @@ fn plural_names(names: &[&str], one: &str, many: &str) -> String {
 }
 
 /// `devlore stage set <issue> <stage>`: checks the guards on entering the
-/// stage and sets its label; refuses naming each guard that failed. Refused
-/// inside a launched agent run, like the human's decisions.
+/// stage and sets its label; refuses naming each guard that failed. The
+/// binary refuses it inside a launched agent run, like the human's
+/// decisions, before calling it.
 pub fn stage_set(
     agent: &dyn Forge,
     config: &Config,
@@ -1528,7 +1654,6 @@ pub fn stage_set(
     n: u64,
     name: &str,
 ) -> Result<Output, Failure> {
-    crate::run_cmd::refuse_in_launched_run(config)?;
     let target = Stage::from_name(name).ok_or_else(|| {
         let names: Vec<&str> = Stage::ALL.iter().map(|s| s.as_str()).collect();
         fail(format!(
@@ -1653,17 +1778,82 @@ pub fn pr_merge(
         }
         Err(e) => return Err(forge_err(e)),
     }
-    let tail = settle(agent, config, policy, g.issue.number, &mut stderr)?;
     stdout.push_str(&format!(
-        "Merged PR #{pr} at {} ({}).\n{tail}",
+        "Merged PR #{pr} at {} ({}).\n",
         short(&expected, HEAD),
         decision.method.as_str()
     ));
+    // `Closes #n` only closes issues on merges into the default branch:
+    // devlore closes the issue itself after a merge into a milestone
+    // branch, with an event linking the PR.
+    if info.base != g.target.default_branch {
+        match close_issue(
+            agent,
+            config,
+            &g.trust,
+            g.issue.number,
+            pr,
+            &info.base,
+            &expected,
+        ) {
+            Ok(line) => stdout.push_str(&line),
+            Err(e) => stderr.push_str(&format!(
+                "warning: merged PR #{pr} but could not close #{} ({}); the milestone runner \
+                 closes it on its next tick\n",
+                g.issue.number,
+                failure_text(&e)
+            )),
+        }
+    }
+    let tail = settle(agent, config, policy, g.issue.number, &mut stderr)?;
+    stdout.push_str(&tail);
     Ok(Output {
         stdout,
         stderr,
         success: true,
     })
+}
+
+/// Closes issue `n` after its PR `pr` merged into `base` at `head`: posts
+/// `issue_closed` linking the PR (unless a trusted one is there) and
+/// closes the issue. Safe to run again: the milestone runner does, for an
+/// issue whose PR merged but that is still open.
+pub fn close_issue(
+    agent: &dyn Forge,
+    config: &Config,
+    trust: &Trust,
+    n: u64,
+    pr: u64,
+    base: &str,
+    head: &str,
+) -> Result<String, Failure> {
+    let comments = agent.comments(n).map_err(forge_err)?;
+    let marks = devlore_core::milestone::marks(&to_reducer(&comments), trust);
+    if marks.closed.as_ref().is_none_or(|c| c.pr != pr) {
+        let payload = devlore_core::milestone::IssueClosed {
+            pr,
+            base: base.to_string(),
+            head: head.to_string(),
+        };
+        let comment = event_comment(
+            &payload,
+            AGENT,
+            None,
+            format!("Closed: PR #{pr} merged into {base}"),
+            format!(
+                "PR #{pr} ({}) merged into `{base}` at {}. devlore closes the issue itself: \
+                 `Closes #{n}` only closes issues on merges into the default branch.",
+                // `forge.url` may carry a user name or token: never post it.
+                crate::forge_cmd::redact(&pr_url(config, pr)),
+                short(head, HEAD)
+            ),
+        );
+        post(agent, n, &comment)?;
+    }
+    agent
+        .issue_set_state(n, IssueState::Closed)
+        .map_err(forge_err)?;
+    Ok(format!("Closed #{n}: PR #{pr} merged into {base}.\n"))
 }
 
 #[cfg(test)]
@@ -1708,6 +1898,36 @@ mod tests {
             hint.contains("natively at https://gitea.test/o/r/pulls/57 "),
             "{hint}"
         );
+    }
+
+    #[test]
+    fn the_issue_closed_event_never_posts_credentials_from_the_forge_url() {
+        use devlore_forge::fake::FakeHub;
+        let config = Config {
+            forge: Some(devlore_core::config::model::Forge {
+                kind: Some(ForgeKind::Gitea),
+                url: Some("https://david:t0kenS3cret@gitea.test".into()),
+                repo: Some("o/r".into()),
+                ..Default::default()
+            }),
+            identities: None,
+            ..Default::default()
+        };
+        let hub = FakeHub::new();
+        let agent = hub.login("agent");
+        let n = agent
+            .issue_create(&devlore_forge::NewIssue::default())
+            .unwrap()
+            .number;
+        let trust = Trust::new(["agent"], Some("agent"));
+        close_issue(&agent, &config, &trust, n, 7, "milestone/v1", "abc1234def").unwrap();
+        let body = &agent.comments(n).unwrap()[0].body;
+        assert!(
+            !body.contains("t0kenS3cret") && !body.contains("david:"),
+            "{body}"
+        );
+        assert!(body.contains("https://gitea.test/o/r/pulls/7"), "{body}");
+        assert_eq!(agent.issue_get(n).unwrap().state, IssueState::Closed);
     }
 
     #[test]

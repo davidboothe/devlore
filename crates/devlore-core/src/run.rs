@@ -236,10 +236,11 @@ pub const TOKEN_VAR_PREFIX: &str = "DEVLORE_TOKEN_";
 /// The identities a launched role's `devlore` commands act as, as the
 /// `devlore` binary picks them: every build command acts as `agent`, and
 /// `review submit`, `fixcheck submit` and `ruling submit` (the reviewer's
-/// and the tie-breaker's) also as `reviewer`.
+/// and the tie-breaker's), and `milestone review submit` (the integration
+/// reviewer's), also as `reviewer`.
 pub fn role_identities(role: &str) -> &'static [&'static str] {
     match role {
-        "reviewer" | "tie-breaker" => &["agent", "reviewer"],
+        "reviewer" | "tie-breaker" | "integration-reviewer" => &["agent", "reviewer"],
         _ => &["agent"],
     }
 }

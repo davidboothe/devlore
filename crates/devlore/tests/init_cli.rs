@@ -218,7 +218,7 @@ fn init_on_a_fresh_nuxt_repo_writes_exactly_the_visuals_files_and_validates() {
         "{stub}"
     );
     assert!(stub.ends_with(
-        "---\n<!-- devlore:stub v1 -->\nRun `devlore skill load spec` and follow the instructions \
+        "---\n<!-- devlore:stub v2 -->\nRun `devlore skill load spec` and follow the instructions \
          it prints exactly.\n"
     ));
     // The config came from the remote and the flags, and holds no secret.
@@ -389,7 +389,7 @@ fn init_yes_prints_the_forge_setup_command_and_does_not_run_it() {
 fn an_older_stub_set_gets_a_one_line_notice_and_refresh_updates_stubs_and_wrappers_only() {
     let repo = repo_with_existing_claude();
     ok(&repo.run(&["init", "--yes"]));
-    let v2 = repo.content_with_stub_set(2);
+    let v3 = repo.content_with_stub_set(3);
     let before: Vec<(String, String)> = [
         ".devlore/config.yaml",
         ".claude/settings.json",
@@ -408,13 +408,13 @@ fn an_older_stub_set_gets_a_one_line_notice_and_refresh_updates_stubs_and_wrappe
         let out = repo
             .devlore()
             .args(args)
-            .env("DEVLORE_CONTENT_DIR", &v2)
+            .env("DEVLORE_CONTENT_DIR", &v3)
             .output()
             .unwrap();
         let err = stderr(&out);
         assert_eq!(
             err,
-            "notice: devlore has skill stub set v2, this project has v1: run \
+            "notice: devlore has skill stub set v3, this project has v2: run \
              `devlore init --refresh`\n",
             "{args:?}"
         );
@@ -424,7 +424,7 @@ fn an_older_stub_set_gets_a_one_line_notice_and_refresh_updates_stubs_and_wrappe
     let out = repo
         .devlore()
         .args(["config", "get", "forge.repo"])
-        .env("DEVLORE_CONTENT_DIR", &v2)
+        .env("DEVLORE_CONTENT_DIR", &v3)
         .output()
         .unwrap();
     assert_eq!(stdout(&out), "Fynix/example\n");
@@ -433,7 +433,7 @@ fn an_older_stub_set_gets_a_one_line_notice_and_refresh_updates_stubs_and_wrappe
     let out = repo
         .devlore()
         .args(["init", "--refresh"])
-        .env("DEVLORE_CONTENT_DIR", &v2)
+        .env("DEVLORE_CONTENT_DIR", &v3)
         .output()
         .unwrap();
     let text = ok(&out);
@@ -451,13 +451,13 @@ fn an_older_stub_set_gets_a_one_line_notice_and_refresh_updates_stubs_and_wrappe
     }
     assert!(
         repo.read(".agents/skills/devlore-spec/SKILL.md")
-            .contains("<!-- devlore:stub v2 -->")
+            .contains("<!-- devlore:stub v3 -->")
     );
     // The notice is gone.
     let out = repo
         .devlore()
         .args(["config", "validate"])
-        .env("DEVLORE_CONTENT_DIR", &v2)
+        .env("DEVLORE_CONTENT_DIR", &v3)
         .output()
         .unwrap();
     assert_eq!(stderr(&out), "");
@@ -575,14 +575,14 @@ fn init_never_downgrades_a_stub_from_a_newer_stub_set() {
     ok(&repo.run(&["init", "--yes"]));
     let newer = repo
         .read(".agents/skills/devlore-spec/SKILL.md")
-        .replace("devlore:stub v1", "devlore:stub v3");
+        .replace("devlore:stub v2", "devlore:stub v3");
     repo.write(".agents/skills/devlore-spec/SKILL.md", &newer);
     for args in [&["init", "--yes"][..], &["init", "--refresh"][..]] {
         let text = ok(&repo.run(args));
         assert!(
             text.contains(
                 "  ! .agents/skills/devlore-spec/SKILL.md is from stub set v3, newer than this \
-                 devlore's v1: left as it is (update devlore)\n"
+                 devlore's v2: left as it is (update devlore)\n"
             ),
             "{args:?}: {text}"
         );

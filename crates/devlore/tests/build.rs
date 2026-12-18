@@ -1134,6 +1134,27 @@ impl Forge for PushBeforeMerge {
     ) -> devlore_forge::Result<devlore_forge::FileUrl> {
         self.inner.file_put(branch, path, bytes, message)
     }
+    fn milestone_list(&self) -> devlore_forge::Result<Vec<Milestone>> {
+        self.inner.milestone_list()
+    }
+    fn pr_list(&self, q: &devlore_forge::PrQuery) -> devlore_forge::Result<Vec<Pr>> {
+        self.inner.pr_list(q)
+    }
+    fn pr_files(&self, n: u64) -> devlore_forge::Result<Vec<String>> {
+        self.inner.pr_files(n)
+    }
+    fn compare(&self, base: &str, head: &str) -> devlore_forge::Result<devlore_forge::Compare> {
+        self.inner.compare(base, head)
+    }
+    fn branch_merge(
+        &self,
+        base: &str,
+        head: &str,
+        expected_head: &str,
+        message: &str,
+    ) -> devlore_forge::Result<devlore_forge::BranchMerge> {
+        self.inner.branch_merge(base, head, expected_head, message)
+    }
     fn repo_info(&self) -> devlore_forge::Result<devlore_forge::RepoInfo> {
         self.inner.repo_info()
     }
@@ -1815,7 +1836,8 @@ fn a_push_after_next_refuses_review_fixcheck_qa_and_approve() {
     assert!(w.hub.merges().is_empty());
 }
 
-/// PRs target the default branch until milestone branches exist.
+/// An issue in no milestone targets the default branch: `--base` may only
+/// name it.
 #[test]
 fn pr_open_refuses_a_base_other_than_the_default_branch() {
     let w = world(QA_OFF, &main_yaml("human", ""));
@@ -1838,7 +1860,7 @@ fn pr_open_refuses_a_base_other_than_the_default_branch() {
     ));
     assert_eq!(r.code, 1);
     assert!(
-        r.stderr.contains("target the default branch `main`"),
+        r.stderr.contains("targets the default branch `main`"),
         "{}",
         r.stderr
     );

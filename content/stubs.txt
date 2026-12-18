@@ -4,7 +4,7 @@
 # wrapper's text would change (a skill or role added, removed or renamed, a
 # description changed): every command then tells projects with older stubs
 # to run `devlore init --refresh`.
-version: 1
+version: 2
 # Skills that get `.agents/skills/devlore-<skill>/SKILL.md`, from
 # `content/skills/<skill>/SKILL.md`'s name and description.
 skills: spec, build, milestone

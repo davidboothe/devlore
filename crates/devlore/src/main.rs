@@ -15,7 +15,9 @@ use devlore::config_cmd::{self, Failure};
 use devlore::content::{self, ContentError, Source};
 use devlore::init_cmd::{self, InitOptions, Prompt};
 use devlore::run_cmd::{self, RunEnv};
-use devlore::{InputFile, Output, build_cmd, doctor_cmd, forge_cmd, spec_cmd, text_cmd};
+use devlore::{
+    InputFile, Output, build_cmd, doctor_cmd, forge_cmd, milestone_cmd, spec_cmd, text_cmd,
+};
 use devlore_core::build::events::{DriftVerdict, QaVerdict};
 use devlore_core::config::Config;
 use devlore_core::config::model::ForgeKind;
@@ -126,6 +128,11 @@ enum Command {
         #[command(subcommand)]
         command: RunCommand,
     },
+    /// Build a milestone on its own branch: start it, sequence it, run it
+    Milestone {
+        #[command(subcommand)]
+        command: MilestoneCommand,
+    },
     /// Test-only (debug builds with feature `test-fake-forge`): act on the
     /// fake forge
     #[cfg(all(feature = "test-fake-forge", debug_assertions))]
@@ -234,6 +241,82 @@ enum RunCommand {
         /// Internal: the supervisor's watchdog
         #[arg(long)]
         watchdog: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum MergerArg {
+    Agent,
+    Human,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum IntegrationArg {
+    Passed,
+    Changes,
+}
+
+#[derive(Debug, Subcommand)]
+enum MilestoneCommand {
+    /// Create the milestone's branch from the default branch and record it
+    /// (the human's decision)
+    Start {
+        /// The milestone: its slug (`v1-editor`), title or number
+        milestone: String,
+    },
+    /// Set who merges the milestone's issue PRs; it can only tighten the
+    /// branch rule (the human's decision)
+    Configure {
+        milestone: String,
+        #[arg(long, value_enum)]
+        merge: MergerArg,
+    },
+    /// Run the milestone: a tick every `milestone.tick_minutes` until
+    /// Ctrl-C, which stops after the current tick
+    Run {
+        milestone: String,
+        /// One tick, then stop
+        #[arg(long)]
+        once: bool,
+    },
+    /// Show the milestone's issues, stages, blockers, live runs and PR
+    Status { milestone: String },
+    /// Record the sequencer's blocker edges
+    Deps {
+        #[command(subcommand)]
+        command: DepsCommand,
+    },
+    /// Record the integration review of the milestone PR
+    Review {
+        #[command(subcommand)]
+        command: IntegrationReviewCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DepsCommand {
+    /// Add blocker edges between the milestone's issues: `{"edges":
+    /// [{"issue": 45, "blocked_by": [43, 44]}]}`; refused whole on a cycle
+    Submit {
+        milestone: String,
+        #[arg(long)]
+        file: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum IntegrationReviewCommand {
+    /// Submit the integration review of the open milestone PR at its head
+    Submit {
+        milestone: String,
+        /// The milestone PR's head you reviewed (at least 7 hex digits)
+        #[arg(long)]
+        head: String,
+        #[arg(long, value_enum)]
+        verdict: IntegrationArg,
+        /// The review's notes (markdown)
+        #[arg(long)]
+        notes: String,
     },
 }
 
@@ -605,6 +688,7 @@ fn main() -> ExitCode {
             .and_then(print),
         Command::Spec { command } => spec(command).and_then(print),
         Command::Run { command } => run(command).and_then(print),
+        Command::Milestone { command } => milestone(command).and_then(print),
         #[cfg(all(feature = "test-fake-forge", debug_assertions))]
         Command::FakeForge {
             command: FakeForgeCommand::Push { base },
@@ -804,6 +888,99 @@ fn run(command: RunCommand) -> Result<Output, Failure> {
     }
 }
 
+fn milestone(command: MilestoneCommand) -> Result<Output, Failure> {
+    let config = config_cmd::resolve(Vec::new())?.config;
+    let config = &config;
+    let policy: build_cmd::PolicyFn<'_> = &policy;
+    match command {
+        MilestoneCommand::Start { milestone } => {
+            // A human decision: before any forge read.
+            run_cmd::refuse_in_launched_run(config)?;
+            milestone_cmd::start(agent(config)?.as_ref(), policy, &milestone)
+        }
+        MilestoneCommand::Configure { milestone, merge } => {
+            run_cmd::refuse_in_launched_run(config)?;
+            let merger = match merge {
+                MergerArg::Agent => devlore_core::config::model::Merger::Agent,
+                MergerArg::Human => devlore_core::config::model::Merger::Human,
+            };
+            milestone_cmd::configure(agent(config)?.as_ref(), policy, &milestone, merger)
+        }
+        MilestoneCommand::Status { milestone } => {
+            let env = RunEnv::from_process()?;
+            let agent = agent(config)?;
+            milestone_cmd::status(&milestone_cmd::Ctx {
+                agent: agent.as_ref(),
+                config,
+                policy,
+                env: &env,
+                milestone: &milestone,
+            })
+        }
+        MilestoneCommand::Run { milestone, once } => {
+            let env = RunEnv::from_process()?;
+            let agent = agent(config)?;
+            // Ctrl-C (or SIGTERM) sets the flag: the runner stops after the
+            // current tick. A second one exits at once.
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+                signal_hook::flag::register_conditional_shutdown(signal, 130, stop.clone())
+                    .and_then(|_| signal_hook::flag::register(signal, stop.clone()))
+                    .map_err(|e| Failure::Message(format!("could not handle Ctrl-C: {e}")))?;
+            }
+            let mut log = |line: &str| {
+                let _ = write_stdout(format!("{line}\n").as_bytes());
+            };
+            milestone_cmd::run(
+                &milestone_cmd::Ctx {
+                    agent: agent.as_ref(),
+                    config,
+                    policy,
+                    env: &env,
+                    milestone: &milestone,
+                },
+                &milestone_cmd::RunOptions {
+                    once,
+                    interval: None,
+                    stop: &stop,
+                },
+                &mut log,
+            )
+        }
+        MilestoneCommand::Deps {
+            command: DepsCommand::Submit { milestone, file },
+        } => {
+            let file = InputFile::read(&file)?;
+            milestone_cmd::deps_submit(agent(config)?.as_ref(), config, &milestone, &file)
+        }
+        MilestoneCommand::Review {
+            command:
+                IntegrationReviewCommand::Submit {
+                    milestone,
+                    head,
+                    verdict,
+                    notes,
+                },
+        } => {
+            let notes = InputFile::read(&notes)?;
+            let verdict = match verdict {
+                IntegrationArg::Passed => devlore_core::milestone::IntegrationVerdict::Passed,
+                IntegrationArg::Changes => devlore_core::milestone::IntegrationVerdict::Changes,
+            };
+            milestone_cmd::review_submit(
+                agent(config)?.as_ref(),
+                reviewer(config)?.as_ref(),
+                config,
+                policy,
+                &milestone,
+                &head,
+                verdict,
+                &notes,
+            )
+        }
+    }
+}
+
 fn reviewer(config: &Config) -> Result<Box<dyn Forge>, Failure> {
     auth_cmd::identity_forge(config, spec_cmd::REVIEWER)
 }
@@ -968,7 +1145,8 @@ fn build(command: Command) -> Result<Output, Failure> {
         | Command::Skill { .. }
         | Command::Role { .. }
         | Command::Spec { .. }
-        | Command::Run { .. } => unreachable!("dispatched in main"),
+        | Command::Run { .. }
+        | Command::Milestone { .. } => unreachable!("dispatched in main"),
         #[cfg(all(feature = "test-fake-forge", debug_assertions))]
         Command::FakeForge { .. } => unreachable!("dispatched in main"),
     }

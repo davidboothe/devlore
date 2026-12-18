@@ -54,7 +54,8 @@ use crate::forge::Forge;
 use crate::http::{RetryPolicy, hex};
 use crate::idempotent;
 use crate::types::{
-    BranchInfo, BranchProtection, BranchStart, FileUrl, ProtectionSupport, RepoInfo,
+    BranchInfo, BranchMerge, BranchProtection, BranchStart, Compare, FileUrl, PrQuery,
+    ProtectionSupport, RepoInfo,
 };
 use crate::types::{
     Capabilities, CheckState, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec,
@@ -122,6 +123,31 @@ struct Branch {
     root: String,
 }
 
+/// A commit: its parents, the files it changed against its first parent,
+/// and every file on it. Branches point at commits; merges have two
+/// parents, so [`Forge::compare`] and [`Forge::branch_merge`] work on the
+/// commit graph as on a real forge.
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Default)]
+struct FakeCommit {
+    parents: Vec<String>,
+    changed: BTreeSet<String>,
+    files: BTreeMap<String, String>,
+}
+
+/// A branch merge the hub performed ([`Forge::branch_merge`]), as
+/// [`FakeHub::branch_merges`] lists it.
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeBranchMerge {
+    pub base: String,
+    pub head: String,
+    /// The head SHA that was merged.
+    pub head_sha: String,
+    /// The login whose handle merged.
+    pub by: String,
+}
+
 /// A merge the hub performed, as [`FakeHub::merges`] lists it.
 #[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +186,12 @@ struct World {
     /// "Enable issue dependencies" is off ([`FakeHub::set_issue_dependencies`]).
     #[cfg_attr(feature = "fake-state", serde(default))]
     dependencies_off: bool,
+    /// Every commit, by SHA.
+    #[cfg_attr(feature = "fake-state", serde(default))]
+    commits: BTreeMap<String, FakeCommit>,
+    /// Branch merges ([`Forge::branch_merge`]).
+    #[cfg_attr(feature = "fake-state", serde(default))]
+    branch_merges: Vec<FakeBranchMerge>,
 }
 
 impl World {
@@ -176,6 +208,100 @@ impl World {
     fn sha(&mut self) -> String {
         let n = self.id();
         hex(&Sha256::digest(format!("fake commit {n}").as_bytes()))[..40].to_string()
+    }
+
+    /// Records a commit and returns its SHA.
+    fn commit(
+        &mut self,
+        parents: Vec<String>,
+        files: BTreeMap<String, String>,
+        changed: BTreeSet<String>,
+    ) -> String {
+        let sha = self.sha();
+        self.commits.insert(
+            sha.clone(),
+            FakeCommit {
+                parents,
+                changed,
+                files,
+            },
+        );
+        sha
+    }
+
+    /// A branch's head SHA, or `rev` itself when it is a known commit.
+    fn resolve(&self, rev: &str) -> Option<String> {
+        match self.branches.get(rev) {
+            Some(b) => Some(b.sha.clone()),
+            None => self.commits.contains_key(rev).then(|| rev.to_string()),
+        }
+    }
+
+    /// `sha` and every commit it descends from.
+    fn ancestors(&self, sha: &str) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![sha.to_string()];
+        while let Some(c) = todo.pop() {
+            if !seen.insert(c.clone()) {
+                continue;
+            }
+            if let Some(commit) = self.commits.get(&c) {
+                todo.extend(commit.parents.iter().cloned());
+            }
+        }
+        seen
+    }
+
+    /// The commits reachable from `head` and not from `base`, and the files
+    /// they change.
+    fn ahead(&self, base: &str, head: &str) -> (usize, BTreeSet<String>) {
+        let theirs = self.ancestors(base);
+        let ahead: Vec<String> = self
+            .ancestors(head)
+            .into_iter()
+            .filter(|c| !theirs.contains(c))
+            .collect();
+        let files = ahead
+            .iter()
+            .filter_map(|c| self.commits.get(c))
+            .flat_map(|c| c.changed.iter().cloned())
+            .collect();
+        (ahead.len(), files)
+    }
+
+    /// The files on commit `sha`: its recorded snapshot, or a branch's at
+    /// that SHA.
+    fn files_at(&self, sha: &str) -> BTreeMap<String, String> {
+        match self.commits.get(sha) {
+            Some(c) => c.files.clone(),
+            None => self
+                .branches
+                .values()
+                .find(|b| b.sha == sha)
+                .map(|b| b.files.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Moves `branch` to a new commit on top of it with `files`, `changed`
+    /// against its head. Returns the SHA.
+    fn advance(
+        &mut self,
+        branch: &str,
+        files: BTreeMap<String, String>,
+        changed: BTreeSet<String>,
+    ) -> String {
+        let parent = self
+            .branches
+            .get(branch)
+            .map(|b| b.sha.clone())
+            .filter(|s| !s.is_empty());
+        let sha = self.commit(parent.into_iter().collect(), files.clone(), changed);
+        if let Some(b) = self.branches.get_mut(branch) {
+            b.sha = sha.clone();
+            b.files = files;
+        }
+        sha
     }
 
     fn issue(&self, n: u64) -> Result<&IssueRec> {
@@ -367,7 +493,7 @@ impl FakeHub {
         };
         {
             let mut w = hub.lock();
-            let sha = w.sha();
+            let sha = w.commit(Vec::new(), BTreeMap::new(), BTreeSet::new());
             w.branches.insert(
                 "main".into(),
                 Branch {
@@ -421,10 +547,10 @@ impl FakeHub {
         lines: u64,
     ) -> Result<String> {
         let mut w = self.lock();
-        let Some((base_files, root)) = w
+        let Some((base_files, root, base_sha)) = w
             .branches
             .get(base)
-            .map(|b| (b.files.clone(), b.root.clone()))
+            .map(|b| (b.files.clone(), b.root.clone(), b.sha.clone()))
         else {
             return Err(ForgeError::not_found(format!("branch `{base}`")));
         };
@@ -434,13 +560,17 @@ impl FakeHub {
                 message: format!("branch `{branch}` exists"),
             });
         }
-        let sha = w.sha();
         let mut changed = BTreeMap::new();
         changed.insert(path.to_string(), lines);
         let mut files = base_files;
         files.insert(
             path.to_string(),
             (1..=lines).map(|i| format!("line {i}\n")).collect(),
+        );
+        let sha = w.commit(
+            vec![base_sha],
+            files.clone(),
+            BTreeSet::from([path.to_string()]),
         );
         w.branches.insert(
             branch.to_string(),
@@ -464,11 +594,11 @@ impl FakeHub {
         if !w.branches.contains_key(branch) {
             return Err(ForgeError::not_found(format!("branch `{branch}`")));
         }
-        let sha = w.sha();
         let default = branch == self.default_branch;
+        let mut files = w.branches[branch].files.clone();
+        files.insert(path.to_string(), text.to_string());
+        let sha = w.advance(branch, files, BTreeSet::from([path.to_string()]));
         let b = w.branches.get_mut(branch).expect("checked above");
-        b.sha = sha.clone();
-        b.files.insert(path.to_string(), text.to_string());
         if !default {
             b.changed
                 .insert(path.to_string(), text.lines().count().max(1) as u64);
@@ -480,17 +610,16 @@ impl FakeHub {
     /// Deleting a missing file is `NotFound`.
     pub fn delete_file(&self, branch: &str, path: &str) -> Result<String> {
         let mut w = self.lock();
-        let sha = w.sha();
         let b = w
             .branches
             .get_mut(branch)
             .ok_or_else(|| ForgeError::not_found(format!("branch `{branch}`")))?;
-        if b.files.remove(path).is_none() {
+        let mut files = b.files.clone();
+        if files.remove(path).is_none() {
             return Err(ForgeError::not_found(format!("`{path}` on `{branch}`")));
         }
         b.changed.remove(path);
-        b.sha = sha.clone();
-        Ok(sha)
+        Ok(w.advance(branch, files, BTreeSet::from([path.to_string()])))
     }
 
     /// Sets what `pr_get` reports as PR `n`'s `mergeable` while it is open:
@@ -515,13 +644,86 @@ impl FakeHub {
     /// Adds a commit to `branch` (a push), returning the new head SHA.
     pub fn push_commit(&self, branch: &str) -> Result<String> {
         let mut w = self.lock();
-        let sha = w.sha();
+        let files = w
+            .branches
+            .get(branch)
+            .ok_or_else(|| ForgeError::not_found(format!("branch `{branch}`")))?
+            .files
+            .clone();
+        Ok(w.advance(branch, files, BTreeSet::new()))
+    }
+
+    /// A `git merge` of `from` into `branch` pushed to the forge, as a
+    /// developer does in `update` mode: one merge commit whose parents are
+    /// both heads, with `files` (path, text) as the merge left them on top
+    /// of `branch`'s files. Returns the new head SHA.
+    pub fn push_merge(
+        &self,
+        branch: &str,
+        from: &str,
+        files: &[(String, String)],
+    ) -> Result<String> {
+        let mut w = self.lock();
+        let ours = w
+            .branches
+            .get(branch)
+            .ok_or_else(|| ForgeError::not_found(format!("branch `{branch}`")))?
+            .clone();
+        let theirs = w
+            .resolve(from)
+            .ok_or_else(|| ForgeError::not_found(format!("`{from}`")))?;
+        let (_, theirs_changed) = w.ahead(&ours.sha, &theirs);
+        let their_files = w.files_at(&theirs);
+        let mut merged = ours.files.clone();
+        for path in &theirs_changed {
+            match their_files.get(path) {
+                Some(text) => merged.insert(path.clone(), text.clone()),
+                None => merged.remove(path),
+            };
+        }
+        let mut changed = theirs_changed;
+        for (path, text) in files {
+            merged.insert(path.clone(), text.clone());
+            changed.insert(path.clone());
+        }
+        let sha = w.commit(vec![ours.sha, theirs], merged.clone(), changed.clone());
+        let b = w.branches.get_mut(branch).expect("read above");
+        b.sha = sha.clone();
+        b.files = merged;
+        for path in changed {
+            let lines = b.files.get(&path).map_or(1, |t| t.lines().count().max(1)) as u64;
+            b.changed.insert(path, lines);
+        }
+        Ok(sha)
+    }
+
+    /// Moves `branch` to a commit named `sha` on top of its head, with the
+    /// same files: a push whose SHA a test chose (a real git commit's, so a
+    /// local checkout can check the forge's head out). Any PR on the branch
+    /// moves with it.
+    pub fn set_head(&self, branch: &str, sha: &str) -> Result<()> {
+        let mut w = self.lock();
         let b = w
             .branches
-            .get_mut(branch)
+            .get(branch)
+            .cloned()
             .ok_or_else(|| ForgeError::not_found(format!("branch `{branch}`")))?;
-        b.sha = sha.clone();
-        Ok(sha)
+        w.commits.insert(
+            sha.to_string(),
+            FakeCommit {
+                parents: vec![b.sha.clone()],
+                changed: BTreeSet::new(),
+                files: b.files.clone(),
+            },
+        );
+        w.branches.get_mut(branch).expect("read above").sha = sha.to_string();
+        Ok(())
+    }
+
+    /// Every branch merge the hub performed ([`Forge::branch_merge`]),
+    /// oldest first.
+    pub fn branch_merges(&self) -> Vec<FakeBranchMerge> {
+        self.lock().branch_merges.clone()
     }
 
     /// A `git push` of `branch` whose commits leave `files` (path, text) as
@@ -538,28 +740,32 @@ impl FakeHub {
             });
         }
         if !w.branches.contains_key(branch) {
-            let Some((base_files, root)) = w
+            let Some((base_files, root, base_sha)) = w
                 .branches
                 .get(base)
-                .map(|b| (b.files.clone(), b.root.clone()))
+                .map(|b| (b.files.clone(), b.root.clone(), b.sha.clone()))
             else {
                 return Err(ForgeError::not_found(format!("branch `{base}`")));
             };
             w.branches.insert(
                 branch.to_string(),
                 Branch {
-                    sha: String::new(),
+                    sha: base_sha,
                     changed: BTreeMap::new(),
                     files: base_files,
                     root,
                 },
             );
         }
-        let sha = w.sha();
-        let b = w.branches.get_mut(branch).expect("present above");
-        b.sha = sha.clone();
+        let mut all = w.branches[branch].files.clone();
+        let mut changed = BTreeSet::new();
         for (path, text) in files {
-            b.files.insert(path.clone(), text.clone());
+            all.insert(path.clone(), text.clone());
+            changed.insert(path.clone());
+        }
+        let sha = w.advance(branch, all, changed);
+        let b = w.branches.get_mut(branch).expect("present above");
+        for (path, text) in files {
             b.changed
                 .insert(path.clone(), text.lines().count().max(1) as u64);
         }
@@ -1073,10 +1279,33 @@ impl Forge for FakeForge {
         Ok(())
     }
 
+    fn milestone_list(&self) -> Result<Vec<Milestone>> {
+        Ok(self.lock().milestones.values().cloned().collect())
+    }
+
     fn pr_get(&self, n: u64) -> Result<Pr> {
         let w = self.lock();
         let (rec, pr) = w.pr(n)?;
         Ok(w.to_pr(n, rec, pr))
+    }
+
+    fn pr_list(&self, q: &PrQuery) -> Result<Vec<Pr>> {
+        let w = self.lock();
+        Ok(w.issues
+            .iter()
+            .filter_map(|(n, rec)| rec.pr.as_ref().map(|pr| w.to_pr(*n, rec, pr)))
+            .filter(|p| q.head.as_ref().is_none_or(|h| *h == p.head_ref))
+            .filter(|p| q.base.as_ref().is_none_or(|b| *b == p.base))
+            .filter(|p| !q.open_only || p.state == PrState::Open)
+            .collect())
+    }
+
+    fn pr_files(&self, n: u64) -> Result<Vec<String>> {
+        let w = self.lock();
+        let (_, pr) = w.pr(n)?;
+        let head = w.head_sha(pr);
+        let base = w.resolve(&pr.base).unwrap_or_default();
+        Ok(w.ahead(&base, &head).1.into_iter().collect())
     }
 
     fn pr_create(&self, new: &NewPr) -> Result<Pr> {
@@ -1249,16 +1478,33 @@ impl Forge for FakeForge {
             });
         }
         let base = pr.base.clone();
-        let head_files = w
-            .branches
-            .get(&pr.head_ref)
-            .map(|b| b.files.clone())
+        let head_files = w.files_at(&actual);
+        let base_sha = w.branches.get(&base).map(|b| b.sha.clone());
+        // What the head changed since the merge base lands on the base.
+        let (_, changed) = base_sha
+            .as_deref()
+            .map(|b| w.ahead(b, &actual))
             .unwrap_or_default();
         w.tick();
-        let sha = w.sha();
+        let mut files = w
+            .branches
+            .get(&base)
+            .map(|b| b.files.clone())
+            .unwrap_or_default();
+        for path in &changed {
+            match head_files.get(path) {
+                Some(text) => files.insert(path.clone(), text.clone()),
+                None => files.remove(path),
+            };
+        }
+        let mut parents: Vec<String> = base_sha.into_iter().collect();
+        if method == MergeMethod::Merge {
+            parents.push(actual.clone());
+        }
+        let sha = w.commit(parents, files.clone(), changed);
         if let Some(b) = w.branches.get_mut(&base) {
             b.sha = sha.clone();
-            b.files.extend(head_files);
+            b.files = files;
         }
         w.merges.push(FakeMerge {
             pr: n,
@@ -1305,6 +1551,86 @@ impl Forge for FakeForge {
             url: format!("fake://raw/{branch}/{path}"),
             commit,
         })
+    }
+
+    fn compare(&self, base: &str, head: &str) -> Result<Compare> {
+        let w = self.lock();
+        let b = w
+            .resolve(base)
+            .ok_or_else(|| ForgeError::not_found(format!("`{base}`")))?;
+        let h = w
+            .resolve(head)
+            .ok_or_else(|| ForgeError::not_found(format!("`{head}`")))?;
+        let (ahead_by, files) = w.ahead(&b, &h);
+        Ok(Compare {
+            ahead_by: ahead_by as u64,
+            files: files.into_iter().collect(),
+            truncated: false,
+        })
+    }
+
+    fn branch_merge(
+        &self,
+        base: &str,
+        head: &str,
+        expected_head: &str,
+        message: &str,
+    ) -> Result<BranchMerge> {
+        let _ = message;
+        let mut w = self.lock();
+        let base_branch = w
+            .branches
+            .get(base)
+            .cloned()
+            .ok_or_else(|| ForgeError::not_found(format!("branch `{base}`")))?;
+        let actual = w
+            .branches
+            .get(head)
+            .map(|b| b.sha.clone())
+            .ok_or_else(|| ForgeError::not_found(format!("branch `{head}`")))?;
+        if actual != expected_head {
+            return Err(ForgeError::HeadMoved {
+                expected: expected_head.to_string(),
+                actual,
+            });
+        }
+        let (ahead, theirs) = w.ahead(&base_branch.sha, &actual);
+        if ahead == 0 {
+            return Ok(BranchMerge::UpToDate);
+        }
+        let (_, ours) = w.ahead(&actual, &base_branch.sha);
+        let their_files = w.files_at(&actual);
+        // A file both sides changed since the merge base, to different
+        // texts, is a conflict.
+        let conflict = theirs
+            .intersection(&ours)
+            .any(|path| their_files.get(path) != base_branch.files.get(path));
+        if conflict {
+            return Ok(BranchMerge::Conflict);
+        }
+        let mut files = base_branch.files.clone();
+        for path in &theirs {
+            match their_files.get(path) {
+                Some(text) => files.insert(path.clone(), text.clone()),
+                None => files.remove(path),
+            };
+        }
+        w.tick();
+        let sha = w.commit(
+            vec![base_branch.sha.clone(), actual.clone()],
+            files.clone(),
+            theirs,
+        );
+        let b = w.branches.get_mut(base).expect("read above");
+        b.sha = sha.clone();
+        b.files = files;
+        w.branch_merges.push(FakeBranchMerge {
+            base: base.to_string(),
+            head: head.to_string(),
+            head_sha: actual,
+            by: self.login.clone(),
+        });
+        Ok(BranchMerge::Merged { sha })
     }
 
     fn repo_info(&self) -> Result<RepoInfo> {
@@ -1357,7 +1683,8 @@ impl Forge for FakeForge {
                     })?;
                     texts.insert(path.clone(), text);
                 }
-                let sha = w.sha();
+                let changed = texts.keys().cloned().collect();
+                let sha = w.commit(Vec::new(), texts.clone(), changed);
                 Branch {
                     root: sha.clone(),
                     sha,

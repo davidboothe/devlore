@@ -36,12 +36,15 @@ trait Forge {
 
     // Milestones
     fn milestone_get(&self, m: MilestoneRef) -> Result<Milestone>; // description holds devlore settings
+    fn milestone_list(&self) -> Result<Vec<Milestone>>;         // `milestone` commands find one by slug
     fn milestone_edit(&self, m: MilestoneRef, desc: &str) -> Result<()>;
 
     // Pull requests
     fn pr_get(&self, n: u64) -> Result<Pr>;                    // head sha, base, mergeable, body
     fn pr_create(&self, new: NewPr) -> Result<Pr>;
     fn pr_edit_body(&self, n: u64, body: &str) -> Result<()>;
+    fn pr_list(&self, q: PrQuery) -> Result<Vec<Pr>>;          // by head, base, open; own-repo heads only (never a fork's)
+    fn pr_files(&self, n: u64) -> Result<Vec<String>>;         // what a PR changes since its merge base
     fn reviews(&self, n: u64) -> Result<Vec<Review>>;          // with inline comments
     fn review_submit(&self, n: u64, as_: Identity, r: NewReview) -> Result<Review>;
     fn review_reply(&self, n: u64, comment_id: u64, as_: Identity, body: &str) -> Result<()>;
@@ -50,6 +53,9 @@ trait Forge {
 
     // Repository, branches and files
     fn repo_info(&self) -> Result<RepoInfo>;                   // default branch, issue dependencies on?
+    fn compare(&self, base: &str, head: &str) -> Result<Compare>; // commits and files head has that base lacks
+    fn branch_merge(&self, base: &str, head: &str, expected_head: &str, msg: &str)
+        -> Result<BranchMerge>;                                 // Merged, UpToDate or Conflict (ADR 0030)
     fn branch_get(&self, name: &str) -> Result<Option<BranchInfo>>;
     fn branch_create(&self, name: &str, start: &BranchStart) -> Result<BranchInfo>; // From(base) or Orphan
     fn file_get(&self, branch: &str, path: &str) -> Result<Option<String>>;
@@ -151,6 +157,10 @@ Every comment devlore writes starts with one machine-readable line, followed by 
   - `spec_submit`: a spec is submitted for AI review at a body hash, with the author's `done` / `declined` outcome for each change request.
   - `spec_review`: the AI spec review's result at a body hash: `passed`, or `gaps` sorted as answered, author's call and human's.
   - `pr_open`: the developer opened the issue's PR; records the PR number, its branch, target branch and head, so `next` finds the PR from the issue.
+  - `issue_closed`: devlore closed the issue after its PR merged into a branch other than the default one; records the PR, the branch and the head, and links the PR (issue #14).
+  - `sequence`: `milestone deps submit` recorded the sequencer's edges; posted on each open issue of the milestone, so the runner starts the sequencer once per new issue (issue #14).
+  - `run_request`: the milestone runner started a role for a situation (`key`: role, mode, head, findings, and what an `update` merges); a role that ends twice without a result for one key goes to the human (issue #14).
+  - `integration_review`: the integration reviewer's verdict (`passed` or `changes`) on the milestone PR at a head, from the reviewer identity (issue #14).
 - **Where events live:** issue comments (spec lifecycle: review requests, change requests, approvals, drift, escalations) and PR comments and reviews (findings, responses, rulings, fix checks, QA, merge approval). The spec itself is the issue body, with its own header block (see spec.md, coming next).
 - **Who may write which event (trust rules).** The reducer only accepts an event from an allowed author:
   - Agent events must be authored by a devlore identity account. `review`, `fix_check` and `ruling` events count only from the reviewer identity (`identities.reviewer`; the agent identity when no reviewer is configured), judged by the target branch's config. Others are ignored and reported.
@@ -250,9 +260,13 @@ flowchart LR
 ```
 
 - `devlore milestone start <m>` creates `milestone/<slug>` from `main` and records it in the milestone description. Issue worktrees in that milestone branch from it, and their PRs target it.
+- **The target comes from forge state, never from an agent.** An issue's target is its milestone's recorded branch once the milestone is started, else the default branch (read from the forge, `repo_info`). `pr open --base` may only name that target. The description is editable on the forge, so the recorded branch counts only when it is exactly `<merge.milestone_branches.prefix><slug of the milestone's title>` (the prefix read from the default branch's config), isn't the default branch, and exists. Otherwise, and when the devlore block can't be read at all, nothing targets it: `next`, `run start` and `pr open` refuse until the human fixes the description.
+- **The block fails closed.** `<!-- devlore:milestone v1 {...} -->` with bad JSON, an unknown `merge` value, another version or a second block reads as `merge: human` (the strictest), and its branch is never trusted. A readable `merge` setting only ever tightens the branch rule (above).
 - **An issue is done when its PR merges into the milestone branch.** devlore closes it then.
 - When every issue is merged, devlore opens one **milestone PR** into `main`, with a body listing each issue, its approved spec hash, its PR and its QA demo. That PR **always gets an AI integration review** (do the merged changes fit together: conflicting assumptions, duplicated helpers, broken flows across issues) and then follows the `main` rule (a human merges).
-- The milestone runner keeps the milestone branch up to date with `main`. A conflict sends the affected issue's developer role to `update` mode.
+- The milestone runner keeps the milestone branch up to date with `main` through the forge (`branch_merge`: GitHub's `POST /merges`, a sync PR on Gitea; ADR [0030](../decisions/0030-milestone-branch-sync-through-the-forge.md)), at the head it read, and only while the milestone branch's merger resolves to `agent` (its rule on the milestone branch, then the milestone's setting): otherwise `milestone status` says a human merges it. An open issue PR that changes a file `main` changed since the merge base (`compare` and `pr_files`, file level) holds the sync: the milestone branch is left as it is, and that PR's developer runs in `update` mode to merge `main` into its task branch first. A PR the forge says can't merge into the milestone branch sends its developer to `update` too, with the milestone branch as upstream.
+- An issue PR never comes from the default branch or a branch under the milestone prefix (`pr open` refuses), and `pr_list` only returns PRs whose head is in this repository: a fork's `milestone/<slug>` or `main` is never taken for the milestone PR or the sync PR. GitHub's compare lists at most 300 files; a list that long counts as touching every open PR (the sync is held).
+- **The milestone PR** is found on the forge (`pr_list` by head and base) before one is opened, so there is never a second. Its body is a table of each issue, its approved spec hash, its PR and its QA, then `Integration review: integration-reviewer · <agent> · pending`, which `devlore milestone review submit` updates. When the milestone branch changes anything under `.devlore/` against `main` (`compare`), the body opens with a **Policy change** line naming the files (or says it can't tell, when the forge's file list was cut short), and the integration reviewer must call each such change out. The runner merges and closes only issue PRs into the milestone branch, and merges none in a tick whose sync of `main` didn't go through. `milestone start` refuses a branch another milestone already records. The runner always starts an integration review on it and **never merges it**, whatever the rules say: a human does, on the forge. A `changes` verdict proposes fix issues in its notes; the human files them into the milestone, the runner builds them, and the review runs again once every issue is closed.
 - **Gotcha:** both forges close issues from `Closes #n` only when the PR merges into the **default** branch. For PRs into a milestone branch, devlore closes the issue itself after the merge, with an event linking the PR.
 
 ### Native protection as a backstop

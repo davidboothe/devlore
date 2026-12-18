@@ -1890,3 +1890,209 @@ fn a_ruleset_update_keeps_parameters_rules_and_refs_devlore_does_not_model() {
     assert_eq!(params["allowed_merge_methods"], json!(["squash"]));
     script.assert_done();
 }
+
+// Milestones, PR lists, comparisons and branch merges (issue #14)
+
+#[test]
+fn milestone_list_reads_every_state_in_number_order() {
+    let script = scripted();
+    script.expect(
+        Method::Get,
+        &format!("{REPO}/milestones?state=all&per_page=100"),
+        Reply::json(
+            200,
+            json!([
+                {"number": 3, "title": "v2", "description": null, "state": "open"},
+                {"number": 1, "title": "v1 editor", "description": "d", "state": "closed"}
+            ]),
+        ),
+    );
+    let (gh, _) = forge(&script);
+    let all = gh.milestone_list().unwrap();
+    assert_eq!(
+        all.iter()
+            .map(|m| (m.number, m.title.as_str()))
+            .collect::<Vec<_>>(),
+        [(1, "v1 editor"), (3, "v2")]
+    );
+    assert_eq!(all[0].state, IssueState::Closed);
+    script.assert_done();
+}
+
+#[test]
+fn pr_list_filters_by_owner_head_and_base() {
+    let script = scripted();
+    let mut other = pull_json("abc", json!(true));
+    other["number"] = json!(9);
+    other["head"]["ref"] = json!("elsewhere");
+    other["head"]["repo"] = json!({"id": 1, "full_name": "octo/devlore-scratch"});
+    other["base"]["repo"] = json!({"id": 1, "full_name": "octo/devlore-scratch"});
+    // A fork's branch of the same name is never the milestone PR.
+    let mut fork = pull_json("evil", json!(true));
+    fork["number"] = json!(11);
+    fork["head"]["ref"] = json!("milestone/v1");
+    fork["head"]["repo"] = json!({"id": 2, "full_name": "mallory/devlore-scratch"});
+    fork["base"]["repo"] = json!({"id": 1, "full_name": "octo/devlore-scratch"});
+    script.expect(
+        Method::Get,
+        &format!("{REPO}/pulls?state=open&head=octo%3Amilestone%2Fv1&base=main&per_page=100"),
+        Reply::json(200, {
+            let mut mine = pull_json("abc", json!(true));
+            mine["head"]["ref"] = json!("milestone/v1");
+            // Renamed on the forge since: the ids still match.
+            mine["head"]["repo"] = json!({"id": 1, "full_name": "octo/renamed"});
+            mine["base"]["repo"] = json!({"id": 1, "full_name": "octo/renamed"});
+            json!([mine, other, fork])
+        }),
+    );
+    let (gh, _) = forge(&script);
+    let found = gh
+        .pr_list(&PrQuery {
+            head: Some("milestone/v1".into()),
+            base: Some("main".into()),
+            open_only: true,
+        })
+        .unwrap();
+    // A PR the forge returned for another head is dropped.
+    assert_eq!(found.iter().map(|p| p.number).collect::<Vec<_>>(), [5]);
+    script.assert_done();
+}
+
+#[test]
+fn pr_files_lists_each_file_once_sorted() {
+    let script = scripted();
+    script.expect(
+        Method::Get,
+        &format!("{REPO}/pulls/5/files?per_page=100"),
+        Reply::json(
+            200,
+            json!([{"filename": "app/zip.ts"}, {"filename": "app/export.ts"}]),
+        ),
+    );
+    let (gh, _) = forge(&script);
+    assert_eq!(gh.pr_files(5).unwrap(), ["app/export.ts", "app/zip.ts"]);
+    script.assert_done();
+}
+
+#[test]
+fn compare_reads_ahead_by_and_the_files() {
+    let script = scripted();
+    script.expect(
+        Method::Get,
+        &format!("{REPO}/compare/milestone/v1...main"),
+        Reply::json(
+            200,
+            json!({
+                "status": "diverged", "ahead_by": 2, "behind_by": 5,
+                "files": [{"filename": "README.md"}, {"filename": "app/export.ts"}]
+            }),
+        ),
+    );
+    let (gh, _) = forge(&script);
+    let cmp = gh.compare("milestone/v1", "main").unwrap();
+    assert_eq!(cmp.ahead_by, 2);
+    assert_eq!(cmp.files, ["README.md", "app/export.ts"]);
+    assert!(!cmp.truncated);
+    script.assert_done();
+}
+
+fn branch_json(sha: &str) -> Value {
+    json!({"name": "main", "commit": {"sha": sha}})
+}
+
+#[test]
+fn branch_merge_posts_the_expected_head_sha_to_merges() {
+    let head = "abc0000000000000000000000000000000000000";
+    let script = scripted();
+    script
+        .expect(
+            Method::Get,
+            &format!("{REPO}/branches/main"),
+            Reply::json(200, branch_json(head)),
+        )
+        .expect(
+            Method::Post,
+            &format!("{REPO}/merges"),
+            Reply::json(
+                201,
+                json!({"sha": "merge00000000000000000000000000000000000"}),
+            ),
+        )
+        .expect(
+            Method::Get,
+            &format!("{REPO}/branches/main"),
+            Reply::json(200, branch_json(head)),
+        )
+        .expect(Method::Post, &format!("{REPO}/merges"), Reply::status(204))
+        .expect(
+            Method::Get,
+            &format!("{REPO}/branches/main"),
+            Reply::json(200, branch_json(head)),
+        )
+        .expect(
+            Method::Post,
+            &format!("{REPO}/merges"),
+            Reply::json(409, json!({"message": "Merge conflict"})),
+        );
+    let (gh, _) = forge(&script);
+    assert_eq!(
+        gh.branch_merge("milestone/v1", "main", head, "Merge main")
+            .unwrap(),
+        BranchMerge::Merged {
+            sha: "merge00000000000000000000000000000000000".into()
+        }
+    );
+    assert_eq!(
+        body_json(&script.requests()[1]),
+        json!({"base": "milestone/v1", "head": head, "commit_message": "Merge main"})
+    );
+    assert_eq!(
+        gh.branch_merge("milestone/v1", "main", head, "Merge main")
+            .unwrap(),
+        BranchMerge::UpToDate
+    );
+    assert_eq!(
+        gh.branch_merge("milestone/v1", "main", head, "Merge main")
+            .unwrap(),
+        BranchMerge::Conflict
+    );
+    script.assert_done();
+}
+
+#[test]
+fn branch_merge_with_a_moved_head_merges_nothing() {
+    let script = scripted();
+    script.expect(
+        Method::Get,
+        &format!("{REPO}/branches/main"),
+        Reply::json(200, branch_json("fed")),
+    );
+    let (gh, _) = forge(&script);
+    assert_eq!(
+        gh.branch_merge("milestone/v1", "main", "abc", "Merge main")
+            .unwrap_err(),
+        ForgeError::HeadMoved {
+            expected: "abc".into(),
+            actual: "fed".into()
+        }
+    );
+    assert!(script.requests().iter().all(|r| r.method != Method::Post));
+    script.assert_done();
+}
+
+#[test]
+fn a_compare_at_githubs_300_file_cap_is_truncated() {
+    let script = scripted();
+    let files: Vec<Value> = (0..300)
+        .map(|i| json!({"filename": format!("f{i:03}.ts")}))
+        .collect();
+    script.expect(
+        Method::Get,
+        &format!("{REPO}/compare/milestone/v1...main"),
+        Reply::json(200, json!({"ahead_by": 900, "files": files})),
+    );
+    let (gh, _) = forge(&script);
+    let cmp = gh.compare("milestone/v1", "main").unwrap();
+    assert!(cmp.truncated);
+    assert_eq!(cmp.files.len(), 300);
+}

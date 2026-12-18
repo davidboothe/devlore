@@ -131,8 +131,8 @@ Top-level keys:
 | `identities` | shared | Logical actors and their accounts ([forge.md](forge.md#identities)) |
 | `workflow` | shared | Toggles: `brainstorm`, `drift_check`, `qa`; `review.fix_check_limit` (escalate after this many failed fix checks) |
 | `spec` | shared | `ai_review`, AC levels, lint, spec types ([spec.md](spec.md)) |
-| `merge` | shared | `method`, `rules`, `required_checks`, `milestone_branches` ([forge.md](forge.md#merge-policy)) |
-| `milestone` | shared | `max_parallel_issues`, `tick_minutes` |
+| `merge` | shared | `method`, `rules`, `required_checks`, `milestone_branches` (`enabled`, `prefix`: read from the default branch, it decides which branch a milestone's issue PRs may target) ([forge.md](forge.md#merge-policy)) |
+| `milestone` | shared | `max_parallel_issues` (default 2: runs live at once in a milestone), `tick_minutes` (default 5: the runner's tick), read from the milestone branch ([forge.md](forge.md#milestone-branches)) |
 | `branches` | shared | `task_prefix`, `spec_prefix` |
 | `labels` | shared | Label colors and descriptions (names are fixed under `devlore/`, decision [0014](../decisions/0014-namespaced-labels.md)) |
 | `assets` | shared | `branch` |

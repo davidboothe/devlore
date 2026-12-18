@@ -157,6 +157,33 @@ pub(crate) struct GhRef {
     #[serde(rename = "ref")]
     pub name: String,
     pub sha: String,
+    /// The repository the branch is in: a fork's, for a PR from a fork.
+    #[serde(default)]
+    pub repo: Option<GhRepoName>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GhRepoName {
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub full_name: String,
+}
+
+impl GhRepoName {
+    /// Whether `head` and `base` name one repository: by id, else by full
+    /// name, both from the same response (a renamed or transferred
+    /// repository still matches itself). No head repository (a deleted
+    /// fork) never does.
+    pub fn same(head: Option<&GhRepoName>, base: Option<&GhRepoName>) -> bool {
+        match (head, base) {
+            (Some(h), Some(b)) => match (h.id, b.id) {
+                (Some(h), Some(b)) => h == b,
+                _ => !h.full_name.is_empty() && h.full_name.eq_ignore_ascii_case(&b.full_name),
+            },
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

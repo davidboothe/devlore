@@ -112,7 +112,7 @@ stateDiagram-v2
 
 **Today:** `dl-build-milestone` is an LLM that sleeps, runs `milestone-tick.sh`, reads the report and repeats, spending context on every tick.
 
-**devlore:** `devlore milestone run <m>` is a long-running process (in any terminal, or an Orca pane) that ticks on a timer: it starts ready issues in their own worktrees through the [launcher](#launchers-and-presence), starts an agent again when a human answers, cleans up merged work and merges what the merge policy allows. An LLM gets involved only for judgment, namely the sequencer that proposes dependencies, and only for issues it starts.
+**devlore:** `devlore milestone run <m>` is a long-running process (in any terminal, or an Orca pane) that ticks on a timer: it starts ready issues in their own worktrees through the [launcher](#launchers-and-presence), starts an agent again when a human answers, cleans up merged work and merges what the merge policy allows. An LLM gets involved only for judgment, namely the sequencer that proposes dependencies, and only for issues it starts. Each tick is a pure function of the milestone's state (`devlore_core::milestone::tick`), so killing the runner loses nothing; `devlore milestone status <m>` shows where every issue stands (issue #14, [launcher.md](launcher.md#the-milestone-runner)).
 
 ### 7. Merging is policy, not a fixed rule
 

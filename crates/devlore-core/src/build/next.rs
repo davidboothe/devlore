@@ -4,7 +4,10 @@
 //!
 //! Checked top to bottom, the first match wins:
 //!
-//! 1. Issue closed, or PR merged: [`Action::Done`].
+//! 1. PR merged, or the issue closed with no open PR: [`Action::Done`].
+//!    The issue closed while its PR is still open: `blocked`,
+//!    `issue_closed_pr_open` (devlore closes issues itself once their PR
+//!    merges, so an open PR on a closed issue is work that never landed).
 //! 2. An open escalation: `ask-human`, reason `escalation`.
 //! 3. Spec not approved at the current hash: `blocked`, `spec_not_approved`.
 //! 4. `workflow.drift_check` and no drift check at this hash: `run-role
@@ -45,6 +48,12 @@ pub enum Role {
     TieBreaker,
     Qa,
     DriftCheck,
+    /// Proposes blocker edges between a milestone's issues (issue #14). The
+    /// milestone runner starts it; `next` never asks for it.
+    Sequencer,
+    /// Reviews a milestone PR as a whole (issue #14). The milestone runner
+    /// starts it; `next` never asks for it.
+    IntegrationReviewer,
 }
 
 impl Role {
@@ -56,6 +65,8 @@ impl Role {
             Role::TieBreaker => "tie-breaker",
             Role::Qa => "qa",
             Role::DriftCheck => "drift-check",
+            Role::Sequencer => "sequencer",
+            Role::IntegrationReviewer => "integration-reviewer",
         }
     }
 }
@@ -77,6 +88,11 @@ pub enum Mode {
     Full,
     /// Reviewer: check fixes at the head.
     FixCheck,
+    /// Developer: merge `upstream` into the task branch and resolve the
+    /// conflicts (issue #14). The milestone runner asks for it when the PR
+    /// can't merge into its target, or when the default branch moved on in
+    /// a way that touches the PR's files.
+    Update,
 }
 
 impl Mode {
@@ -88,6 +104,7 @@ impl Mode {
             Mode::Ci => "ci",
             Mode::Full => "full",
             Mode::FixCheck => "fix-check",
+            Mode::Update => "update",
         }
     }
 }
@@ -119,6 +136,13 @@ pub struct RunRole {
     /// Developer `ci`: the failing required checks.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
+    /// Developer `update`: the branch to merge into the task branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    /// The milestone a sequencer or integration-reviewer run works on, as
+    /// `devlore milestone` commands name it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
 }
 
 /// Why `next` asks the human.
@@ -179,6 +203,8 @@ pub enum BlockReason {
     PrClosed,
     /// The forge says the PR can't merge (conflicts).
     NotMergeable,
+    /// The issue was closed while its PR is still open.
+    IssueClosedPrOpen,
 }
 
 /// `blocked`.
@@ -262,6 +288,14 @@ impl Action {
                     (Role::TieBreaker, _) => format!("rules on {ids}"),
                     (Role::Qa, _) => format!("runs QA at {head}"),
                     (Role::DriftCheck, _) => "checks for drift from the approved spec".into(),
+                    (Role::Developer, Some(Mode::Update)) => format!(
+                        "merges {} into the task branch",
+                        r.upstream.as_deref().unwrap_or("the target branch")
+                    ),
+                    (Role::Sequencer, _) => "proposes the milestone's blocker edges".into(),
+                    (Role::IntegrationReviewer, _) => {
+                        format!("reviews the milestone PR at {head}")
+                    }
                     (role, mode) => format!(
                         "runs {} {}",
                         role.as_str(),
@@ -289,6 +323,11 @@ impl Action {
                 }
                 BlockReason::PrClosed => "blocked: the PR was closed without merging".into(),
                 BlockReason::NotMergeable => "blocked: the PR has conflicts".into(),
+                BlockReason::IssueClosedPrOpen => format!(
+                    "blocked: the issue is closed but PR #{} is still open: reopen the issue, \
+                     or close the PR",
+                    b.pr.unwrap_or_default()
+                ),
             },
         }
     }
@@ -305,9 +344,22 @@ pub(crate) fn route(ctx: &Context<'_>, escalations: bool) -> Action {
     let issue = ctx.issue;
     let build = ctx.build;
 
-    // 1. Done.
-    if ctx.issue_closed || ctx.pr.is_some_and(|p| p.state == PrState::Merged) {
+    // 1. Done: the PR merged, or the issue closed with no open PR. A
+    // closed issue whose PR is still open is work that never landed.
+    if ctx.pr.is_some_and(|p| p.state == PrState::Merged) {
         return Action::Done(Done { issue });
+    }
+    if ctx.issue_closed {
+        return match ctx.pr.filter(|p| p.state == PrState::Open) {
+            Some(pr) => Action::Blocked(Blocked {
+                issue,
+                reason: BlockReason::IssueClosedPrOpen,
+                current: None,
+                approved: None,
+                pr: Some(pr.number),
+            }),
+            None => Action::Done(Done { issue }),
+        };
     }
 
     // 2. Escalation.
@@ -349,6 +401,8 @@ pub(crate) fn route(ctx: &Context<'_>, escalations: bool) -> Action {
             findings: Vec::new(),
             checks: Vec::new(),
             last_reviewed_head: None,
+            upstream: None,
+            milestone: None,
         }
     };
     let ids = |list: Vec<&super::reduce::FindingState>| -> Vec<String> {

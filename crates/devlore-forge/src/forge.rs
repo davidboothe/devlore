@@ -4,10 +4,10 @@
 use crate::comment::NewComment;
 use crate::error::Result;
 use crate::types::{
-    BranchInfo, BranchProtection, BranchStart, Capabilities, CheckStatus, Comment, FileUrl, Issue,
-    IssueQuery, IssueState, LabelSpec, LabelsEnsured, MergeMethod, MergeResult, Milestone,
-    MilestoneRef, NewIssue, NewPr, NewReview, Permission, Pr, ProtectionSupport, RepoInfo, Review,
-    ReviewComment, User,
+    BranchInfo, BranchMerge, BranchProtection, BranchStart, Capabilities, CheckStatus, Comment,
+    Compare, FileUrl, Issue, IssueQuery, IssueState, LabelSpec, LabelsEnsured, MergeMethod,
+    MergeResult, Milestone, MilestoneRef, NewIssue, NewPr, NewReview, Permission, Pr, PrQuery,
+    ProtectionSupport, RepoInfo, Review, ReviewComment, User,
 };
 
 /// One forge account acting on one repository.
@@ -23,7 +23,10 @@ use crate::types::{
 ///
 /// Writes that carry an event id are idempotent: see
 /// [`Forge::comment_create`].
-pub trait Forge {
+///
+/// A handle is `Send + Sync`: the milestone runner reads a milestone's
+/// issues from several threads through one handle.
+pub trait Forge: Send + Sync {
     /// What this backend does natively.
     fn capabilities(&self) -> Capabilities;
 
@@ -100,6 +103,8 @@ pub trait Forge {
     // Milestones
 
     fn milestone_get(&self, m: &MilestoneRef) -> Result<Milestone>;
+    /// Every milestone, open and closed, oldest first.
+    fn milestone_list(&self) -> Result<Vec<Milestone>>;
     /// Replaces a milestone's description.
     fn milestone_edit(&self, m: &MilestoneRef, description: &str) -> Result<()>;
 
@@ -110,6 +115,11 @@ pub trait Forge {
     fn pr_create(&self, new: &NewPr) -> Result<Pr>;
     /// Replaces a PR's body.
     fn pr_edit_body(&self, n: u64, body: &str) -> Result<()>;
+    /// PRs matching `q`, every page, lowest number first.
+    fn pr_list(&self, q: &PrQuery) -> Result<Vec<Pr>>;
+    /// The files a PR changes (sorted, each once): what its head changed
+    /// since the merge base with its target branch.
+    fn pr_files(&self, n: u64) -> Result<Vec<String>>;
     /// A PR's submitted reviews, oldest first, each with its inline
     /// comments.
     fn reviews(&self, n: u64) -> Result<Vec<Review>>;
@@ -155,6 +165,27 @@ pub trait Forge {
     fn file_put(&self, branch: &str, path: &str, bytes: &[u8], message: &str) -> Result<FileUrl>;
 
     // Repository and branches
+
+    /// What `head` has that `base` doesn't: the commits reachable from
+    /// `head` and not from `base`, and the files they change. Each is a
+    /// branch name or a commit SHA. An unknown one is `NotFound`.
+    fn compare(&self, base: &str, head: &str) -> Result<Compare>;
+    /// Merges branch `head` into branch `base` (a merge commit with
+    /// `message`), but only at `expected_head`: if `head` has moved on it
+    /// fails with [`ForgeError::HeadMoved`](crate::ForgeError::HeadMoved)
+    /// and nothing is merged. A conflict leaves `base` unchanged and is
+    /// [`BranchMerge::Conflict`], not an error. devlore uses it to keep a
+    /// milestone branch up to date with the default branch (ADR 0030):
+    /// GitHub merges through `POST /merges`; Gitea, which has no such
+    /// endpoint, through a sync PR from `head` into `base` merged with the
+    /// expected head.
+    fn branch_merge(
+        &self,
+        base: &str,
+        head: &str,
+        expected_head: &str,
+        message: &str,
+    ) -> Result<BranchMerge>;
 
     /// The default branch, and whether issue dependencies are enabled.
     fn repo_info(&self) -> Result<RepoInfo>;

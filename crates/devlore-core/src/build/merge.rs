@@ -49,20 +49,13 @@ pub fn parse_merger(text: &str) -> Option<Merger> {
     }
 }
 
-/// The marker a milestone description carries its settings in.
-const MILESTONE_MARKER: &str = "<!-- devlore:milestone v1 ";
-
 /// The `merge` setting in a milestone description's
-/// `<!-- devlore:milestone v1 {"merge":"agent",…} -->` marker, if any.
+/// `<!-- devlore:milestone v1 {"merge":"agent",…} -->` block, if any. A
+/// block devlore can't read (an edit that broke it, an unknown value, two
+/// blocks) fails closed: it reads as `human`, so it can only tighten the
+/// merger ([`crate::milestone::read_block`]).
 pub fn milestone_merge_setting(description: &str) -> Option<Merger> {
-    description.lines().find_map(|line| {
-        let json = line
-            .trim()
-            .strip_prefix(MILESTONE_MARKER)?
-            .strip_suffix("-->")?;
-        let value: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
-        parse_merger(value.get("merge")?.as_str()?)
-    })
+    crate::milestone::read_block(description).merge_setting()
 }
 
 /// The branch rule that matched.
@@ -585,5 +578,10 @@ mod tests {
         let desc = "Editor work.\n<!-- devlore:milestone v1 {\"merge\":\"agent\",\"branch\":\"milestone/v1-editor\"} -->\n";
         assert_eq!(milestone_merge_setting(desc), Some(Merger::Agent));
         assert_eq!(milestone_merge_setting("no marker"), None);
+        // Fails closed.
+        assert_eq!(
+            milestone_merge_setting("<!-- devlore:milestone v1 {\"merge\":\"agnt\"} -->"),
+            Some(Merger::Human)
+        );
     }
 }

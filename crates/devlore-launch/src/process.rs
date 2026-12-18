@@ -220,6 +220,16 @@ pub fn now() -> Now {
     }
 }
 
+/// RFC 3339 in UTC, to the second, `seconds` from now (the milestone
+/// runner's next tick).
+pub fn rfc3339_in(seconds: i64) -> String {
+    let t = OffsetDateTime::now_utc()
+        .replace_nanosecond(0)
+        .unwrap_or(OffsetDateTime::now_utc())
+        + time::Duration::seconds(seconds);
+    t.format(&Rfc3339).unwrap_or_default()
+}
+
 /// Seconds from an RFC 3339 time until now; `None` when it doesn't parse.
 pub fn seconds_since(rfc3339: &str) -> Option<i64> {
     let t = OffsetDateTime::parse(rfc3339, &Rfc3339).ok()?;

@@ -309,7 +309,21 @@ pub fn identity_forge(config: &Config, identity: &str) -> Result<Box<dyn Forge>,
             TokenError::hint(identity)
         ))
     })?;
-    connect::connect(config, found.token, None).map_err(forge_error)
+    let forge = connect::connect(config, found.token, None).map_err(forge_error)?;
+    // The token must sign in as the identity's own account, as `auth set`
+    // and `auth check` require: never the human's, never another one.
+    let user = forge.whoami().map_err(|err| {
+        Failure::Message(format!(
+            "identity `{identity}`'s token: {}",
+            status_of(&err)
+        ))
+    })?;
+    if let Some(problem) = wrong_account(config, &request.who, &user.login) {
+        return Err(Failure::Message(format!(
+            "identity `{identity}`'s token: {problem}"
+        )));
+    }
+    Ok(forge)
 }
 
 /// One `auth check` row.

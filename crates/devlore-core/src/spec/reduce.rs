@@ -20,6 +20,9 @@
 //!   line's 12-digit prefix of it, an event's full hash); any other time it
 //!   is ignored ("not awaiting approval", "stale: not the handed-off
 //!   hash") and the state is unchanged.
+//! - A `spec_review` counts only while the spec is in `ai_review` and only
+//!   for the submitted hash; otherwise it is ignored ("stale: not the
+//!   submitted hash"), though its round number is still used up.
 //! - A `spec_submit` counts only from a draft: one made while the spec was
 //!   in `ai_review`, `awaiting_approval` or `approved` at the submitted hash
 //!   is ignored, so it can't clear a pinned approval.
@@ -336,6 +339,9 @@ impl SpecState {
     }
 }
 
+/// Why a review result was ignored: it isn't for the body under review.
+const STALE_SUBMIT: &str = "stale: not the submitted hash";
+
 /// Why an approval was ignored: it names another hash than the one handed
 /// off, so the human approved something else than what they were shown.
 const STALE_HANDOFF: &str = "stale: not the handed-off hash";
@@ -538,7 +544,14 @@ pub fn reduce(comments: &[Comment], trust: &Trust, current_hash: &str) -> SpecSt
                     gaps: review.gaps,
                     agent: review.agent,
                 };
+                // Rounds stay unique even for results that don't count.
                 s.next_review_round = s.next_review_round.max(record.round + 1);
+                if s.state != State::AiReview
+                    || s.submitted.as_deref() != Some(record.hash.as_str())
+                {
+                    ignore(&mut s, Some(kind), STALE_SUBMIT.into());
+                    return;
+                }
                 match record.verdict {
                     Verdict::Passed => s.ai_pass = Some(record.clone()),
                     Verdict::Gaps => {

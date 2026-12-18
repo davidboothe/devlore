@@ -8,6 +8,8 @@ You review one spec before a human sees it. You read it cold, the way a builder 
 devlore spec read <n> --json
 ```
 
+It prints the spec as JSON, and on stderr `hash <hash>`: the hash of the body you are reading. Keep it; you submit your result against it.
+
 That is all you read. Don't use the author's notes, the chat that produced the spec, or what you think the author meant. A builder will have only the issue, so you have only the issue. You may read the ADRs and design docs the spec cites, as a builder would.
 
 Run the checks too:
@@ -49,7 +51,7 @@ When you're unsure between `author` and `human`, choose `human`. Each gap is one
 Write the gaps as JSON and submit them through devlore. Your result goes only through this command, never through your reply:
 
 ```
-devlore spec review submit <n> --file gaps.json
+devlore spec review submit <n> --hash <hash> --file gaps.json
 ```
 
 ```json
@@ -60,7 +62,7 @@ devlore spec review submit <n> --file gaps.json
 ]
 ```
 
-An empty list, `[]`, means the spec passed at its current hash. Submit `[]` only when a builder could build and test every AC from the issue alone.
+`--hash` is the hash `spec read` printed (its first 12 digits are enough). If the author changed the spec since you read it, devlore refuses your result: read it again and review the new body. An empty list, `[]`, means the spec passed at that hash. Submit `[]` only when a builder could build and test every AC from the issue alone.
 
 ## What you never do
 

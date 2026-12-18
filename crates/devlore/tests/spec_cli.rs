@@ -228,6 +228,14 @@ fn stub(routes: Vec<(String, String)>) -> String {
     url
 }
 
+/// The stub's `GET /api/v1/user` route: the token signs in as `login`.
+fn signed_in_as(login: &str) -> (String, String) {
+    (
+        "/api/v1/user".into(),
+        serde_json::json!({ "id": 1, "login": login }).to_string(),
+    )
+}
+
 fn gitea_project(url: &str) -> Project {
     Project::new(&format!(
         "version: 1\nextends: base\n\
@@ -247,10 +255,13 @@ fn spec_hash_prints_stage_ones_hash_of_the_current_body() {
         "labels": [],
         "user": { "login": "agent" },
     });
-    let url = stub(vec![(
-        "/api/v1/repos/Fynix/content-planner/issues/42".into(),
-        issue.to_string(),
-    )]);
+    let url = stub(vec![
+        signed_in_as("agent"),
+        (
+            "/api/v1/repos/Fynix/content-planner/issues/42".into(),
+            issue.to_string(),
+        ),
+    ]);
     let project = gitea_project(&url);
     let out = project
         .devlore()
@@ -265,7 +276,7 @@ fn spec_hash_prints_stage_ones_hash_of_the_current_body() {
 
 #[test]
 fn spec_hash_of_a_missing_issue_exits_1() {
-    let url = stub(Vec::new());
+    let url = stub(vec![signed_in_as("agent")]);
     let project = gitea_project(&url);
     let out = project
         .devlore()
@@ -279,5 +290,26 @@ fn spec_hash_of_a_missing_issue_exits_1() {
         stderr_of(&out).starts_with("error: "),
         "{}",
         stderr_of(&out)
+    );
+}
+
+/// A command that acts as the agent checks the token's account first, as
+/// `auth check` does.
+#[test]
+fn a_spec_command_refuses_a_token_for_another_account() {
+    let url = stub(vec![signed_in_as("someone-else")]);
+    let project = gitea_project(&url);
+    let out = project
+        .devlore()
+        .env("DEVLORE_TOKEN_AGENT", "Zq8Xw3Vk7Jp2Rt5Y")
+        .args(["spec", "hash", "42"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout_of(&out), "");
+    assert_eq!(
+        stderr_of(&out),
+        "error: identity `agent`'s token: signed in as `someone-else`, but \
+         identities.agent.user is `agent`\n"
     );
 }

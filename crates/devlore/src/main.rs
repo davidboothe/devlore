@@ -140,6 +140,10 @@ enum SpecCommand {
         /// Children the approval covers, e.g. `13,14`
         #[arg(long, value_delimiter = ',')]
         children: Vec<u64>,
+        /// The hash the human approved (from the hand-off comment; at
+        /// least 12 hex digits). With --children: `12=<hash>,13=<hash>`
+        #[arg(long)]
+        hash: Option<String>,
     },
     /// Print the current body's hash
     Hash { n: u64 },
@@ -147,9 +151,13 @@ enum SpecCommand {
 
 #[derive(Debug, Subcommand)]
 enum ReviewCommand {
-    /// Submit the AI review's gaps (`[]` passes at the current hash)
+    /// Submit the AI review's gaps (`[]` passes at the reviewed hash)
     Submit {
         n: u64,
+        /// The hash of the body you reviewed (`spec read` prints it), or
+        /// at least its first 12 hex digits
+        #[arg(long)]
+        hash: String,
         #[arg(long)]
         file: String,
     },
@@ -370,11 +378,11 @@ fn spec(command: SpecCommand) -> Result<Output, Failure> {
             spec_cmd::submit(agent(config)?.as_ref(), config, n, changes.as_ref())
         }
         SpecCommand::Review {
-            command: ReviewCommand::Submit { n, file },
+            command: ReviewCommand::Submit { n, hash, file },
         } => {
             let file = InputFile::read(&file)?;
             let reviewer = auth_cmd::identity_forge(config, spec_cmd::REVIEWER)?;
-            spec_cmd::review_submit(reviewer.as_ref(), config, n, &file)
+            spec_cmd::review_submit(reviewer.as_ref(), config, n, &hash, &file)
         }
         SpecCommand::Changes {
             command: ChangesCommand::Add { n, file },
@@ -383,8 +391,17 @@ fn spec(command: SpecCommand) -> Result<Output, Failure> {
             spec_cmd::changes_add(agent(config)?.as_ref(), config, n, &file)
         }
         SpecCommand::Handoff { n } => spec_cmd::handoff(agent(config)?.as_ref(), config, n),
-        SpecCommand::Approve { n, by, children } => {
-            spec_cmd::approve(agent(config)?.as_ref(), config, n, &by, &children)
+        SpecCommand::Approve {
+            n,
+            by,
+            children,
+            hash,
+        } => {
+            let hashes = match hash {
+                Some(arg) => spec_cmd::parse_approve_hashes(&arg, n, &children)?,
+                None => Default::default(),
+            };
+            spec_cmd::approve_pinned(agent(config)?.as_ref(), config, n, &by, &children, &hashes)
         }
         SpecCommand::Hash { n } => spec_cmd::hash(agent(config)?.as_ref(), n),
     }

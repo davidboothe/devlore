@@ -102,10 +102,10 @@ A `done` note says in one line what changed. A `declined` note gives a reason th
 
 ### 7. The AI review
 
-The `spec-reviewer` role reviews the spec in a clean context, with nothing but the issue. Launch it as config assigns it (by default, a fresh sub-agent with no context). Don't pass it your notes, and don't review your own spec in the same context. It reads the spec with `devlore spec read 42 --json` and submits its result:
+The `spec-reviewer` role reviews the spec in a clean context, with nothing but the issue. Launch it as config assigns it (by default, a fresh sub-agent with no context). Don't pass it your notes, and don't review your own spec in the same context. It reads the spec with `devlore spec read 42 --json`, which also prints the body hash on stderr, and submits its result against that hash:
 
 ```
-devlore spec review submit 42 --file gaps.json
+devlore spec review submit 42 --hash <hash from spec read> --file gaps.json
 ```
 
 ```json
@@ -116,7 +116,7 @@ devlore spec review submit 42 --file gaps.json
 ]
 ```
 
-An empty list `[]` means the review passed at the current hash. Any gap sends the spec back to `draft`.
+An empty list `[]` means the review passed at that hash. A result for a body you have changed since is refused, so don't edit the spec while it is in review. Any gap sends the spec back to `draft`.
 
 ### 8. Resolve the gaps
 
@@ -164,16 +164,18 @@ Approval is the human's alone, and it is pinned to the body hash. There are two 
 - **In chat.** Only after the human has explicitly approved in their own words ("approved", "ship it", "yes, approve #42"), run:
 
   ```
-  devlore spec approve 42 --by <their forge login>
+  devlore spec approve 42 --by <their forge login> --hash <hash from the hand-off comment>
   ```
 
   For a parent spec whose approval covers its children:
 
   ```
-  devlore spec approve 12 --by <login> --children 13,14
+  devlore spec approve 12 --by <login> --children 13,14 --hash 12=<hash>,13=<hash>,14=<hash>
   ```
 
   Each child is pinned to its own hash.
+
+  Pass `--hash` with the hash from each hand-off comment (its first 12 digits are enough). The human approves what they saw, and `--hash` makes devlore refuse, and write nothing, if a body changed since then.
 
 - **On the forge.** The human posts this line as a comment, from their own account:
 

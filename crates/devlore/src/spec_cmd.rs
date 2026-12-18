@@ -14,7 +14,7 @@
 //!   with the recomputed state ([`sync_labels`]). They are a projection
 //!   only: nothing reads them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use devlore_core::config::Config;
 use devlore_core::config::model::AiReview;
@@ -228,6 +228,22 @@ fn parse_json<T: for<'de> Deserialize<'de>>(file: &InputFile) -> Result<T, Failu
     serde_json::from_str(&file.text).map_err(|e| fail(format!("{}: {e}", file.name)))
 }
 
+/// A `--hash` argument: a body hash, or a prefix of at least 12 of its
+/// lowercase hex digits.
+fn check_hash_arg(hash: &str) -> Result<&str, Failure> {
+    let hash = hash.trim();
+    let hex = hash
+        .chars()
+        .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
+    if hash.len() < MEDIUM || !hex {
+        return Err(fail(format!(
+            "--hash `{hash}`: give the body hash, or at least its first {MEDIUM} lowercase \
+             hex digits"
+        )));
+    }
+    Ok(hash)
+}
+
 /// Refuses when the issue has no recorded original request.
 fn require_started(loaded: &Loaded) -> Result<(), Failure> {
     if loaded.state.started {
@@ -421,7 +437,12 @@ pub fn read_json(forge: &dyn Forge, config: &Config, n: u64) -> Result<Output, F
     let issue = forge.issue_get(n).map_err(forge_err)?;
     let read = read(&issue.body, config).map_err(|e| fail(format!("issue #{n}: {e}")))?;
     let json = serde_json::to_string_pretty(&read.spec).expect("a spec serializes");
-    Ok(Output::ok(format!("{json}\n")))
+    // The hash of the body just read, for `spec review submit --hash`.
+    Ok(Output {
+        stdout: format!("{json}\n"),
+        stderr: format!("hash {}\n", body_hash(&issue.body)),
+        success: true,
+    })
 }
 
 fn report_output(diagnostics: &[Diagnostic], warnings: String) -> Output {
@@ -559,6 +580,18 @@ pub fn submit(
             )));
         }
     }
+    let unclosed: Vec<&str> = open
+        .iter()
+        .copied()
+        .filter(|id| !seen.contains(id))
+        .collect();
+    if !unclosed.is_empty() {
+        return Err(fail(format!(
+            "change requests without an outcome: {}; give each one `done` or `declined` \
+             in --changes; nothing was submitted",
+            unclosed.join(", ")
+        )));
+    }
     let payload = SpecSubmit {
         hash: loaded.hash.clone(),
         changes,
@@ -609,8 +642,10 @@ pub fn review_submit(
     reviewer: &dyn Forge,
     config: &Config,
     n: u64,
+    reviewed: &str,
     file: &InputFile,
 ) -> Result<Output, Failure> {
+    let reviewed = check_hash_arg(reviewed)?;
     let gaps: Vec<Gap> = parse_json(file)?;
     if let Some(blank) = gaps.iter().position(|g| g.text.trim().is_empty()) {
         return Err(fail(format!(
@@ -624,6 +659,15 @@ pub fn review_submit(
         return Err(fail(format!(
             "spec #{n} is {}, not ai_review: the author submits it first",
             loaded.state.state
+        )));
+    }
+    let submitted = loaded.state.submitted.as_deref().unwrap_or("");
+    if !loaded.hash.starts_with(reviewed) || !submitted.starts_with(reviewed) {
+        return Err(fail(format!(
+            "you reviewed {reviewed}, but spec #{n} is now {} (submitted at {}): read it \
+             again with `devlore spec read {n} --json`; nothing was recorded",
+            short(&loaded.hash, MEDIUM),
+            short(submitted, MEDIUM)
         )));
     }
     let round = loaded.state.next_review_round;
@@ -932,6 +976,62 @@ pub fn approve(
     by: &str,
     children: &[u64],
 ) -> Result<Output, Failure> {
+    approve_pinned(forge, config, n, by, children, &BTreeMap::new())
+}
+
+/// Parses `spec approve --hash`: for one issue a bare hash prefix; with
+/// children, `12=<prefix>,13=<prefix>` (every key `n` or a child). Each
+/// prefix has at least 12 lowercase hex digits.
+pub fn parse_approve_hashes(
+    arg: &str,
+    n: u64,
+    children: &[u64],
+) -> Result<BTreeMap<u64, String>, Failure> {
+    let mut out = BTreeMap::new();
+    if !arg.contains('=') {
+        if !children.is_empty() {
+            return Err(fail(
+                "with --children, --hash names each issue: `--hash 12=<hash>,13=<hash>`",
+            ));
+        }
+        out.insert(n, check_hash_arg(arg)?.to_string());
+        return Ok(out);
+    }
+    for part in arg.split(',') {
+        let (issue, hash) = part
+            .split_once('=')
+            .ok_or_else(|| fail(format!("--hash `{part}` is not `<issue>=<hash>`")))?;
+        let issue: u64 = issue
+            .trim()
+            .trim_start_matches('#')
+            .parse()
+            .map_err(|_| fail(format!("--hash `{part}`: `{issue}` is not an issue number")))?;
+        if issue != n && !children.contains(&issue) {
+            return Err(fail(format!(
+                "--hash names #{issue}, which is neither #{n} nor one of --children"
+            )));
+        }
+        if out
+            .insert(issue, check_hash_arg(hash)?.to_string())
+            .is_some()
+        {
+            return Err(fail(format!("--hash names #{issue} twice")));
+        }
+    }
+    Ok(out)
+}
+
+/// `spec approve` with `--hash`: each issue in `hashes` is approved only if
+/// the hash the human saw is a prefix of both its current and its hand-off
+/// hash. Every issue is checked before any is written.
+pub fn approve_pinned(
+    forge: &dyn Forge,
+    config: &Config,
+    n: u64,
+    by: &str,
+    children: &[u64],
+    hashes: &BTreeMap<u64, String>,
+) -> Result<Output, Failure> {
     let by = by.trim();
     if by.is_empty() {
         return Err(fail("--by needs the human's forge login"));
@@ -980,6 +1080,17 @@ pub fn approve(
                  nothing was approved",
                 loaded.state.state
             )));
+        }
+        if let Some(seen) = hashes.get(&number) {
+            let handed_off = loaded.state.handoffs.last().map_or("", |h| h.hash.as_str());
+            if !loaded.hash.starts_with(seen.as_str()) || !handed_off.starts_with(seen.as_str()) {
+                return Err(fail(format!(
+                    "spec #{number}: the human approved {seen}, but the body is {} (handed \
+                     off at {}); nothing was approved",
+                    short(&loaded.hash, MEDIUM),
+                    short(handed_off, MEDIUM)
+                )));
+            }
         }
         stderr.push_str(&loaded.warnings);
         checked.push(loaded);

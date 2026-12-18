@@ -539,3 +539,50 @@ fn a_submit_at_the_approved_hash_does_not_clear_the_approval() {
     assert_eq!(state.approval, None);
     assert!(state.ignored.is_empty());
 }
+
+fn review_event(hash: &str, round: u32, gaps: bool) -> Event {
+    use devlore_core::spec::events::{Gap, GapCategory, SpecReview, Verdict};
+    SpecReview {
+        hash: hash.to_string(),
+        round,
+        verdict: if gaps { Verdict::Gaps } else { Verdict::Passed },
+        gaps: if gaps {
+            vec![Gap {
+                category: GapCategory::Human,
+                text: "Late question.".into(),
+            }]
+        } else {
+            Vec::new()
+        },
+        agent: None,
+    }
+    .to_event(format!("ev_r{round}"), "")
+}
+
+#[test]
+fn gaps_after_the_handoff_are_ignored() {
+    let s = scenario();
+    let t = trust(&s);
+    let h3 = &s.hashes["H3"];
+    let mut comments = awaiting_approval(&s);
+    comments.push(event_comment(960, "reviewer", review_event(h3, 4, true)));
+    let state = reduce(&comments, &t, h3);
+    assert_eq!(state.state, State::AwaitingApproval);
+    assert_eq!(state.ignored[0].reason, "stale: not the submitted hash");
+    assert_eq!(state.next_review_round, 5, "the round is used up");
+}
+
+#[test]
+fn a_late_pass_at_an_older_hash_does_not_replace_the_newer_one() {
+    let s = scenario();
+    let t = trust(&s);
+    let (h1, h2) = (&s.hashes["H1"], &s.hashes["H2"]);
+    // Up to the pass at H2 (round 2), then a late pass for H1.
+    let mut comments = s.comments[..5].to_vec();
+    comments.push(event_comment(961, "reviewer", review_event(h1, 3, false)));
+    let state = reduce(&comments, &t, h2);
+    assert_eq!(state.ai_pass.as_ref().unwrap().hash, *h2);
+    assert!(state.ai_passed);
+    assert_eq!(state.ignored[0].reason, "stale: not the submitted hash");
+    assert_eq!(state.next_review_round, 4);
+}

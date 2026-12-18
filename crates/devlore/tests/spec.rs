@@ -227,6 +227,7 @@ impl World {
             &self.reviewer,
             &self.config,
             n,
+            &self.hash(n),
             &file("gaps.json", &gaps),
         ));
     }
@@ -459,6 +460,7 @@ fn review_gaps_are_listed_under_three_headings_and_a_pass_records_the_hash() {
         &w.reviewer,
         &w.config,
         n,
+        &hash,
         &file("gaps.json", &three_gaps()),
     ));
     assert_eq!(
@@ -497,6 +499,7 @@ fn review_gaps_are_listed_under_three_headings_and_a_pass_records_the_hash() {
         &w.reviewer,
         &w.config,
         n,
+        &hash,
         &file("gaps.json", &json!([])),
     ));
     assert_eq!(
@@ -1279,4 +1282,170 @@ fn approve_refuses_when_the_body_changed_since_the_handoff() {
     );
     assert_eq!(w.comment_count(n), before);
     assert_ne!(w.state(n).state, State::Approved);
+}
+
+#[test]
+fn review_submit_refuses_a_review_of_an_older_body() {
+    let w = world();
+    let n = w.start("Export campaign", &fixture("export-campaign.request.md"));
+    w.write(n, &export_campaign());
+    w.submit(n, None);
+    // The reviewer reads H1 ...
+    let read = ok(spec_cmd::read_json(&w.agent, &w.config, n));
+    let h1 = w.hash(n);
+    assert_eq!(read.stderr, format!("hash {h1}\n"));
+    // ... the author gets a gap from someone, rewrites and submits H2 ...
+    w.review(n, three_gaps());
+    let h2 = w.write(n, &export_campaign_v2());
+    w.submit(n, None);
+    // ... and the review of H1 arrives.
+    let before = w.comment_count(n);
+    let r = run(spec_cmd::review_submit(
+        &w.reviewer,
+        &w.config,
+        n,
+        &h1[..12],
+        &file("gaps.json", &json!([])),
+    ));
+    assert_eq!(r.code, 1);
+    assert_eq!(
+        r.stderr,
+        format!(
+            "error: you reviewed {}, but spec #{n} is now {} (submitted at {}): read it \
+             again with `devlore spec read {n} --json`; nothing was recorded\n",
+            &h1[..12],
+            &h2[..12],
+            &h2[..12]
+        )
+    );
+    assert_eq!(w.comment_count(n), before);
+    assert!(!w.state(n).ai_passed);
+
+    // A short or non-hex --hash is refused too.
+    let r = run(spec_cmd::review_submit(
+        &w.reviewer,
+        &w.config,
+        n,
+        "abc",
+        &file("gaps.json", &json!([])),
+    ));
+    assert!(r.stderr.contains("at least its first 12"), "{}", r.stderr);
+
+    // With H2's prefix it records H2's full hash.
+    ok(spec_cmd::review_submit(
+        &w.reviewer,
+        &w.config,
+        n,
+        &h2[..12],
+        &file("gaps.json", &json!([])),
+    ));
+    let (_, event) = w.events(n).pop().unwrap();
+    assert_eq!(event.fields["hash"], json!(h2));
+}
+
+#[test]
+fn submit_refuses_while_a_change_request_has_no_outcome() {
+    let w = world();
+    let n = w.awaiting_approval(
+        "Export campaign",
+        &fixture("export-campaign.request.md"),
+        &export_campaign(),
+    );
+    w.changes(
+        n,
+        &["Exported file names use the post slug", "Add PDF export"],
+    );
+    w.write(n, &export_campaign_v2());
+    let before = w.comment_count(n);
+    let only_c1 = json!([{ "id": "C1", "outcome": "done", "note": "Slugs" }]);
+    for changes in [None, Some(file("outcomes.json", &only_c1))] {
+        let r = run(spec_cmd::submit(&w.agent, &w.config, n, changes.as_ref()));
+        assert_eq!(r.code, 1);
+        let open = if changes.is_some() { "C2" } else { "C1, C2" };
+        assert_eq!(
+            r.stderr,
+            format!(
+                "error: change requests without an outcome: {open}; give each one `done` \
+                 or `declined` in --changes; nothing was submitted\n"
+            )
+        );
+    }
+    assert_eq!(w.comment_count(n), before);
+    assert_eq!(w.state(n).state, State::Draft);
+}
+
+#[test]
+fn approve_with_hash_refuses_a_mismatch_and_accepts_a_match() {
+    let w = world();
+    let parent = w.awaiting_approval("Campaigns", "Campaign tools.", &export_campaign());
+    let mut child_spec = export_campaign();
+    child_spec["parent"] = json!(parent);
+    let child = w.awaiting_approval("Export campaign", "Export a campaign.", &child_spec);
+    let (hp, hc) = (w.hash(parent), w.hash(child));
+    let before = (w.comment_count(parent), w.comment_count(child));
+
+    // The child's hash is wrong (the parent's): nothing is approved.
+    let hashes = spec_cmd::parse_approve_hashes(
+        &format!("{parent}={},{child}={}", &hp[..12], &hp[..12]),
+        parent,
+        &[child],
+    )
+    .unwrap();
+    let r = run(spec_cmd::approve_pinned(
+        &w.agent,
+        &w.config,
+        parent,
+        "david",
+        &[child],
+        &hashes,
+    ));
+    assert_eq!(r.code, 1);
+    assert_eq!(
+        r.stderr,
+        format!(
+            "error: spec #{child}: the human approved {}, but the body is {} (handed off at \
+             {}); nothing was approved\n",
+            &hp[..12],
+            &hc[..12],
+            &hc[..12]
+        )
+    );
+    assert_eq!((w.comment_count(parent), w.comment_count(child)), before);
+
+    // Bad arguments are refused before anything is fetched.
+    assert!(spec_cmd::parse_approve_hashes(&hp[..12], parent, &[child]).is_err());
+    assert!(spec_cmd::parse_approve_hashes("99=0123456789ab", parent, &[child]).is_err());
+    assert!(spec_cmd::parse_approve_hashes("0123", parent, &[]).is_err());
+
+    // The right hashes approve both.
+    let hashes = spec_cmd::parse_approve_hashes(
+        &format!("{parent}={},{child}={hc}", &hp[..12]),
+        parent,
+        &[child],
+    )
+    .unwrap();
+    ok(spec_cmd::approve_pinned(
+        &w.agent,
+        &w.config,
+        parent,
+        "david",
+        &[child],
+        &hashes,
+    ));
+    assert_eq!(w.state(parent).state, State::Approved);
+    assert_eq!(w.state(child).state, State::Approved);
+
+    // A single issue takes a bare prefix.
+    let one = w.awaiting_approval("Export", "Export a campaign as a zip.", &export_campaign());
+    let h = w.hash(one);
+    let hashes = spec_cmd::parse_approve_hashes(&h[..12], one, &[]).unwrap();
+    ok(spec_cmd::approve_pinned(
+        &w.agent,
+        &w.config,
+        one,
+        "david",
+        &[],
+        &hashes,
+    ));
+    assert_eq!(w.state(one).state, State::Approved);
 }

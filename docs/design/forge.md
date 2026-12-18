@@ -260,6 +260,7 @@ The backstop is optional, and `devlore doctor` reports when the forge's protecti
   1. an in-process fake forge (always; replaces content-planner's `testing.ts` stub),
   2. the local Docker Gitea (opt-in, e.g. `DEVLORE_LIVE_GITEA=1`),
   3. a scratch GitHub repo (opt-in, on release).
+- **The fake across processes (test-only).** Tests where separate processes act on one forge (the built `devlore` binary, and fake agents that are shell scripts running it) keep the fake's state in a JSON file: `FakeHub::with_state_file` / `FakeHub::open` behind the `devlore-forge` feature `fake-state`, with an exclusive file lock around each read-modify-write so concurrent processes never lose a write. A `devlore` binary built with the feature `test-fake-forge`, and run with `DEVLORE_TEST_FAKE_FORGE=<state file>`, acts on that file instead of a real backend, logged in as the account the command's identity is configured to use (`identities.<id>.user`, or `human.user`), without looking up a token; identity selection, the account checks and every guard run as they do against a real forge. Only `devlore`'s own test build enables the feature (a dev-dependency on itself); release and dist builds never contain it.
 - **Launchers:** the `local` launcher against a temporary git repo with a fake agent command; the `orca` launcher and presence against a fake `orca` on `PATH`, as content-planner's tests already do.
 
 ## Decisions

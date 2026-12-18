@@ -1,6 +1,7 @@
 //! Forge backends for devlore: the [`Forge`] trait, the HTTP layer the
 //! backends share, token lookup, the Gitea and GitHub backends, an
-//! in-process fake (feature `fake`) and the contract suite every backend
+//! in-process fake (feature `fake`; shared across processes through a state
+//! file with `fake-state`) and the contract suite every backend
 //! passes (feature `contract`).
 //!
 //! - [`forge`]: the trait. One handle acts as one identity's account.

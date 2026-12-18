@@ -2290,3 +2290,262 @@ fn protection_apply_refuses_when_another_rule_matches_the_same_branches() {
     assert!(script.requests().iter().all(|r| r.method == Method::Get));
     script.assert_done();
 }
+
+// Milestones, PR lists, comparisons and branch merges (issue #14)
+
+#[test]
+fn milestone_list_reads_every_state_in_id_order() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        "/api/v1/repos/o/r/milestones?state=all&limit=50",
+        Reply::json(
+            200,
+            json!([
+                { "id": 4, "title": "v2", "description": "", "state": "open" },
+                { "id": 2, "title": "v1 editor", "description": null, "state": "closed" }
+            ]),
+        ),
+    );
+    let all = forge(&script).milestone_list().unwrap();
+    assert_eq!(
+        all.iter()
+            .map(|m| (m.number, m.title.as_str()))
+            .collect::<Vec<_>>(),
+        [(2, "v1 editor"), (4, "v2")]
+    );
+    script.assert_done();
+}
+
+fn pr_on(n: u64, head: &str, base: &str, sha: &str, state: &str) -> Value {
+    let mut v = pr(n, sha, true);
+    v["head"]["ref"] = json!(head);
+    v["base"]["ref"] = json!(base);
+    v["state"] = json!(state);
+    v
+}
+
+#[test]
+fn pr_list_matches_head_and_base_itself() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        "/api/v1/repos/o/r/pulls?state=all&limit=50",
+        Reply::json(
+            200,
+            json!([
+                pr_on(7, "milestone/v1", "main", "abc", "open"),
+                pr_on(5, "milestone/v1", "main", "abc", "closed"),
+                pr_on(6, "task/1-x", "main", "abc", "open"),
+            ]),
+        ),
+    );
+    let got = forge(&script)
+        .pr_list(&PrQuery {
+            head: Some("milestone/v1".into()),
+            base: Some("main".into()),
+            open_only: false,
+        })
+        .unwrap();
+    assert_eq!(got.iter().map(|p| p.number).collect::<Vec<_>>(), [5, 7]);
+    script.assert_done();
+}
+
+#[test]
+fn pr_files_lists_each_file_once_sorted() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        "/api/v1/repos/o/r/pulls/3/files?limit=50",
+        Reply::json(
+            200,
+            json!([{ "filename": "b.ts", "status": "modified" }, { "filename": "a.ts" }]),
+        ),
+    );
+    assert_eq!(forge(&script).pr_files(3).unwrap(), ["a.ts", "b.ts"]);
+    script.assert_done();
+}
+
+fn compare_json(commits: Value) -> Value {
+    let total = commits.as_array().map_or(0, Vec::len);
+    json!({ "total_commits": total, "commits": commits })
+}
+
+#[test]
+fn compare_counts_commits_and_collects_their_files() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        "/api/v1/repos/o/r/compare/milestone/v1...main",
+        Reply::json(
+            200,
+            compare_json(json!([
+                { "sha": "a", "files": [{ "filename": "README.md" }] },
+                { "sha": "b", "files": [{ "filename": "app/export.ts" }, { "filename": "README.md" }] },
+                { "sha": "c", "files": null },
+            ])),
+        ),
+    );
+    let cmp = forge(&script).compare("milestone/v1", "main").unwrap();
+    assert_eq!(cmp.ahead_by, 3);
+    assert_eq!(cmp.files, ["README.md", "app/export.ts"]);
+    script.assert_done();
+}
+
+#[test]
+fn branch_merge_with_nothing_to_merge_writes_nothing() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        "/api/v1/repos/o/r/compare/milestone/v1...abc",
+        Reply::json(200, compare_json(json!([]))),
+    );
+    assert_eq!(
+        forge(&script)
+            .branch_merge("milestone/v1", "main", "abc", "Merge main")
+            .unwrap(),
+        BranchMerge::UpToDate
+    );
+    script.assert_done();
+}
+
+#[test]
+fn branch_merge_opens_a_sync_pr_and_merges_it_at_the_expected_head() {
+    let script = Arc::new(ScriptedTransport::new());
+    let mut merged = pr_on(9, "main", "milestone/v1", "abc", "closed");
+    merged["merged"] = json!(true);
+    merged["merge_commit_sha"] = json!("fff");
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/compare/milestone/v1...abc",
+            Reply::json(200, compare_json(json!([{ "sha": "abc", "files": [] }]))),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls?state=open&limit=50",
+            Reply::json(
+                200,
+                json!([pr_on(6, "task/1-x", "milestone/v1", "x", "open")]),
+            ),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls",
+            Reply::json(201, pr_on(9, "main", "milestone/v1", "abc", "open")),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/9",
+            Reply::json(200, pr_on(9, "main", "milestone/v1", "abc", "open")),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/9",
+            Reply::json(200, pr_on(9, "main", "milestone/v1", "abc", "open")),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/pulls/9/merge",
+            Reply::status(200),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/9",
+            Reply::json(200, merged),
+        );
+    let result = forge(&script)
+        .branch_merge(
+            "milestone/v1",
+            "main",
+            "abc",
+            "Merge main into milestone/v1",
+        )
+        .unwrap();
+    assert_eq!(result, BranchMerge::Merged { sha: "fff".into() });
+    assert_eq!(
+        sent_json(&script, 2),
+        json!({
+            "title": "Merge main into milestone/v1", "body": "Merge main into milestone/v1",
+            "head": "main", "base": "milestone/v1",
+        })
+    );
+    assert_eq!(
+        sent_json(&script, 5),
+        json!({ "Do": "merge", "head_commit_id": "abc", "delete_branch_after_merge": false })
+    );
+    script.assert_done();
+}
+
+#[test]
+fn branch_merge_reuses_an_open_sync_pr_and_reports_its_conflict() {
+    let script = Arc::new(ScriptedTransport::new());
+    let mut conflicted = pr_on(9, "main", "milestone/v1", "abc", "open");
+    conflicted["mergeable"] = json!(false);
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/compare/milestone/v1...abc",
+            Reply::json(200, compare_json(json!([{ "sha": "abc" }]))),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls?state=open&limit=50",
+            Reply::json(
+                200,
+                json!([pr_on(9, "main", "milestone/v1", "abc", "open")]),
+            ),
+        );
+    // `pr_get` polls a PR that reads unmergeable, then gives up.
+    for _ in 0..6 {
+        script.expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/9",
+            Reply::json(200, conflicted.clone()),
+        );
+    }
+    assert_eq!(
+        forge(&script)
+            .branch_merge("milestone/v1", "main", "abc", "Merge main")
+            .unwrap(),
+        BranchMerge::Conflict
+    );
+    // Nothing was created or merged: the sync PR stays open.
+    assert!(script.requests().iter().all(|r| r.method == Method::Get));
+    script.assert_done();
+}
+
+#[test]
+fn branch_merge_whose_head_moved_merges_nothing() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/compare/milestone/v1...abc",
+            Reply::json(200, compare_json(json!([{ "sha": "abc" }]))),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls?state=open&limit=50",
+            Reply::json(
+                200,
+                json!([pr_on(9, "main", "milestone/v1", "new", "open")]),
+            ),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/9",
+            Reply::json(200, pr_on(9, "main", "milestone/v1", "new", "open")),
+        );
+    let err = forge(&script)
+        .branch_merge("milestone/v1", "main", "abc", "Merge main")
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ForgeError::HeadMoved {
+            expected: "abc".into(),
+            actual: "new".into()
+        }
+    );
+    script.assert_done();
+}

@@ -449,3 +449,17 @@ fn gitea_labels_read_back() {
     contract::require_live(LIVE);
     contract::labels_read_back(&GiteaFixture::live());
 }
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
+fn gitea_pr_list_files_and_milestones() {
+    contract::require_live(LIVE);
+    contract::pr_list_files_and_milestones(&GiteaFixture::live());
+}
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
+fn gitea_branch_merge_keeps_a_branch_up_to_date() {
+    contract::require_live(LIVE);
+    contract::branch_merge_keeps_a_branch_up_to_date(&GiteaFixture::live());
+}

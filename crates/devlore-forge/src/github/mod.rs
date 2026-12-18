@@ -61,7 +61,8 @@ use crate::forge::Forge;
 use crate::http::{HttpClient, Method, Request, Response};
 use crate::idempotent;
 use crate::types::{
-    BranchInfo, BranchProtection, BranchStart, FileUrl, ProtectionSupport, RepoInfo,
+    BranchInfo, BranchMerge, BranchProtection, BranchStart, Compare, FileUrl, PrQuery,
+    ProtectionSupport, RepoInfo,
 };
 use crate::types::{
     Capabilities, CheckState, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec,
@@ -632,6 +633,12 @@ impl Forge for GitHubForge {
         }
     }
 
+    fn milestone_list(&self) -> Result<Vec<Milestone>> {
+        let mut list: Vec<GhMilestone> = self.get_all(&self.repo_path("/milestones?state=all"))?;
+        list.sort_by_key(|m| m.number);
+        Ok(list.into_iter().map(GhMilestone::into_milestone).collect())
+    }
+
     fn milestone_edit(&self, m: &MilestoneRef, description: &str) -> Result<()> {
         let number = match m {
             MilestoneRef::Number(n) => *n,
@@ -682,6 +689,42 @@ impl Forge for GitHubForge {
                 .request(Method::Patch, &self.repo_path(&format!("/pulls/{n}"))),
             &json!({ "body": body }),
         )
+    }
+
+    fn pr_list(&self, q: &PrQuery) -> Result<Vec<Pr>> {
+        let state = if q.open_only { "open" } else { "all" };
+        let mut path = format!("/pulls?state={state}");
+        if let Some(head) = &q.head {
+            path.push_str(&format!(
+                "&head={}",
+                segment(&format!("{}:{head}", self.owner))
+            ));
+        }
+        if let Some(base) = &q.base {
+            path.push_str(&format!("&base={}", segment(base)));
+        }
+        let pulls: Vec<GhPull> = self.get_all(&self.repo_path(&path))?;
+        let mut out: Vec<Pr> = pulls
+            .into_iter()
+            .map(GhPull::into_pr)
+            .filter(|p| q.head.as_ref().is_none_or(|h| *h == p.head_ref))
+            .filter(|p| q.base.as_ref().is_none_or(|b| *b == p.base))
+            .filter(|p| !q.open_only || p.state == PrState::Open)
+            .collect();
+        out.sort_by_key(|p| p.number);
+        Ok(out)
+    }
+
+    fn pr_files(&self, n: u64) -> Result<Vec<String>> {
+        let files: Vec<serde_json::Value> =
+            self.get_all(&self.repo_path(&format!("/pulls/{n}/files")))?;
+        let mut names: Vec<String> = files
+            .iter()
+            .filter_map(|f| f["filename"].as_str().map(str::to_string))
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
     }
 
     fn reviews(&self, n: u64) -> Result<Vec<Review>> {
@@ -919,6 +962,63 @@ impl Forge for GitHubForge {
             ),
             commit,
         })
+    }
+
+    fn compare(&self, base: &str, head: &str) -> Result<Compare> {
+        let rev = |r: &str| r.split('/').map(segment).collect::<Vec<_>>().join("/");
+        let cmp: serde_json::Value =
+            self.get_json(&self.repo_path(&format!("/compare/{}...{}", rev(base), rev(head))))?;
+        let ahead_by = cmp["ahead_by"]
+            .as_u64()
+            .ok_or_else(|| ForgeError::decode("a comparison without ahead_by"))?;
+        let mut files: Vec<String> = cmp["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f["filename"].as_str().map(str::to_string))
+            .collect();
+        files.sort();
+        files.dedup();
+        Ok(Compare { ahead_by, files })
+    }
+
+    /// `POST /merges` with the expected head's SHA as `head`, so exactly
+    /// that commit is merged: 201 merged, 204 nothing to merge, 409 a
+    /// conflict. The branch is read first, so a head that moved fails with
+    /// `HeadMoved` as for PR merges.
+    fn branch_merge(
+        &self,
+        base: &str,
+        head: &str,
+        expected_head: &str,
+        message: &str,
+    ) -> Result<BranchMerge> {
+        let actual = self
+            .branch_get(head)?
+            .ok_or_else(|| ForgeError::not_found(format!("branch `{head}`")))?
+            .sha;
+        if actual != expected_head {
+            return Err(ForgeError::HeadMoved {
+                expected: expected_head.to_string(),
+                actual,
+            });
+        }
+        let request = self.http.request(Method::Post, &self.repo_path("/merges"));
+        let body = json!({ "base": base, "head": expected_head, "commit_message": message });
+        match self.send(request.json(&body)?) {
+            Ok(response) if response.status == 204 => Ok(BranchMerge::UpToDate),
+            Ok(response) => {
+                let merged: serde_json::Value = self.http.json(&response)?;
+                let sha = merged["sha"]
+                    .as_str()
+                    .ok_or_else(|| ForgeError::decode("a merge without a sha"))?;
+                Ok(BranchMerge::Merged {
+                    sha: sha.to_string(),
+                })
+            }
+            Err(ForgeError::Rejected { status: 409, .. }) => Ok(BranchMerge::Conflict),
+            Err(e) => Err(e),
+        }
     }
 
     fn repo_info(&self) -> Result<RepoInfo> {

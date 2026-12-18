@@ -1134,6 +1134,27 @@ impl Forge for PushBeforeMerge {
     ) -> devlore_forge::Result<devlore_forge::FileUrl> {
         self.inner.file_put(branch, path, bytes, message)
     }
+    fn milestone_list(&self) -> devlore_forge::Result<Vec<Milestone>> {
+        self.inner.milestone_list()
+    }
+    fn pr_list(&self, q: &devlore_forge::PrQuery) -> devlore_forge::Result<Vec<Pr>> {
+        self.inner.pr_list(q)
+    }
+    fn pr_files(&self, n: u64) -> devlore_forge::Result<Vec<String>> {
+        self.inner.pr_files(n)
+    }
+    fn compare(&self, base: &str, head: &str) -> devlore_forge::Result<devlore_forge::Compare> {
+        self.inner.compare(base, head)
+    }
+    fn branch_merge(
+        &self,
+        base: &str,
+        head: &str,
+        expected_head: &str,
+        message: &str,
+    ) -> devlore_forge::Result<devlore_forge::BranchMerge> {
+        self.inner.branch_merge(base, head, expected_head, message)
+    }
     fn repo_info(&self) -> devlore_forge::Result<devlore_forge::RepoInfo> {
         self.inner.repo_info()
     }

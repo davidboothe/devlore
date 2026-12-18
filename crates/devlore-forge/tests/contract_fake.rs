@@ -131,3 +131,13 @@ fn fake_protection_round_trips() {
 fn fake_labels_read_back() {
     contract::labels_read_back(&fx());
 }
+
+#[test]
+fn fake_pr_list_files_and_milestones() {
+    contract::pr_list_files_and_milestones(&fx());
+}
+
+#[test]
+fn fake_branch_merge_keeps_a_branch_up_to_date() {
+    contract::branch_merge_keeps_a_branch_up_to_date(&fx());
+}

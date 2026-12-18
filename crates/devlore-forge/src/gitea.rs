@@ -97,7 +97,8 @@ use crate::forge::Forge;
 use crate::http::{HttpClient, Method};
 use crate::idempotent::{create_once, find_by_event_id};
 use crate::types::{
-    Allow, BranchInfo, BranchProtection, BranchStart, FileUrl, ProtectionSupport, RepoInfo,
+    Allow, BranchInfo, BranchMerge, BranchProtection, BranchStart, Compare, FileUrl, PrQuery,
+    ProtectionSupport, RepoInfo,
 };
 use crate::types::{
     Capabilities, CheckState, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec,
@@ -553,6 +554,13 @@ impl GiteaForge {
         };
         Err(ForgeError::Conflict { message })
     }
+}
+
+/// Percent-encodes a revision (a branch name or SHA) for a compare path,
+/// keeping its `/`s: `milestone/v1` stays one revision in
+/// `/compare/{base}...{head}`.
+fn enc_rev(rev: &str) -> String {
+    rev.split('/').map(enc).collect::<Vec<_>>().join("/")
 }
 
 /// Percent-encodes a path segment (owner, repo, label or milestone name).
@@ -1014,6 +1022,12 @@ impl Forge for GiteaForge {
         self.milestone_raw(m)?.into_milestone()
     }
 
+    fn milestone_list(&self) -> Result<Vec<Milestone>> {
+        let mut all: Vec<RawMilestone> = self.get_all("/milestones?state=all")?;
+        all.sort_by_key(|m| m.id);
+        all.into_iter().map(RawMilestone::into_milestone).collect()
+    }
+
     fn milestone_edit(&self, m: &MilestoneRef, description: &str) -> Result<()> {
         let id = match m {
             MilestoneRef::Number(id) => *id,
@@ -1059,6 +1073,31 @@ impl Forge for GiteaForge {
             &format!("/pulls/{n}"),
             &json!({ "body": body }),
         )
+    }
+
+    fn pr_list(&self, q: &PrQuery) -> Result<Vec<Pr>> {
+        // Gitea's list filters by state only: head and base are matched
+        // here, on this repository's branches.
+        let state = if q.open_only { "open" } else { "all" };
+        let raw: Vec<RawPr> = self.get_all(&format!("/pulls?state={state}"))?;
+        let mut out = Vec::new();
+        for pr in raw {
+            if q.head.as_ref().is_some_and(|h| *h != pr.head.name)
+                || q.base.as_ref().is_some_and(|b| *b != pr.base.name)
+            {
+                continue;
+            }
+            out.push(pr.into_pr()?);
+        }
+        out.retain(|p| !q.open_only || p.state == PrState::Open);
+        out.sort_by_key(|p| p.number);
+        Ok(out)
+    }
+
+    fn pr_files(&self, n: u64) -> Result<Vec<String>> {
+        let files: Vec<RawChangedFile> = self.get_all(&format!("/pulls/{n}/files"))?;
+        let set: BTreeSet<String> = files.into_iter().map(|f| f.filename).collect();
+        Ok(set.into_iter().collect())
     }
 
     fn reviews(&self, n: u64) -> Result<Vec<Review>> {
@@ -1262,6 +1301,84 @@ impl Forge for GiteaForge {
             ),
             commit: written.commit.sha,
         })
+    }
+
+    fn compare(&self, base: &str, head: &str) -> Result<Compare> {
+        let raw: RawCompare =
+            self.get(&format!("/compare/{}...{}", enc_rev(base), enc_rev(head)))?;
+        let files: BTreeSet<String> = raw
+            .commits
+            .iter()
+            .flat_map(|c| c.files.iter().flatten())
+            .map(|f| f.filename.clone())
+            .collect();
+        Ok(Compare {
+            ahead_by: raw.total_commits,
+            files: files.into_iter().collect(),
+        })
+    }
+
+    /// Gitea has no endpoint that merges one branch into another, so this
+    /// opens (or reuses) a sync PR from `head` into `base` and merges it
+    /// with `expected_head` as its head commit: Gitea refuses the merge if
+    /// `head` moved since. A sync PR that can't merge stays open, so the
+    /// conflict is visible on the forge, and the next call reuses it.
+    fn branch_merge(
+        &self,
+        base: &str,
+        head: &str,
+        expected_head: &str,
+        message: &str,
+    ) -> Result<BranchMerge> {
+        if self.compare(base, expected_head)?.ahead_by == 0 {
+            return Ok(BranchMerge::UpToDate);
+        }
+        let query = PrQuery {
+            head: Some(head.to_string()),
+            base: Some(base.to_string()),
+            open_only: true,
+        };
+        let existing = self.pr_list(&query)?.into_iter().next();
+        let n = match existing {
+            Some(pr) => pr.number,
+            None => {
+                let title = message.lines().next().unwrap_or(message).to_string();
+                let created = self.pr_create(&NewPr {
+                    title,
+                    body: message.to_string(),
+                    head: head.to_string(),
+                    base: base.to_string(),
+                });
+                match created {
+                    Ok(pr) => pr.number,
+                    // Another caller opened it meanwhile.
+                    Err(e @ (ForgeError::Rejected { .. } | ForgeError::Conflict { .. })) => {
+                        match self.pr_list(&query)?.into_iter().next() {
+                            Some(pr) => pr.number,
+                            None => return Err(e),
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        let pr = self.pr_get(n)?;
+        if pr.head_sha != expected_head {
+            return Err(ForgeError::HeadMoved {
+                expected: expected_head.to_string(),
+                actual: pr.head_sha,
+            });
+        }
+        if pr.mergeable == Some(false) {
+            return Ok(BranchMerge::Conflict);
+        }
+        match self.merge(n, MergeMethod::Merge, expected_head) {
+            Ok(merged) => Ok(BranchMerge::Merged {
+                sha: merged.sha.unwrap_or_default(),
+            }),
+            Err(ForgeError::NotMergeable { .. }) => Ok(BranchMerge::Conflict),
+            Err(e) => Err(e),
+        }
     }
 
     fn repo_info(&self) -> Result<RepoInfo> {
@@ -1756,6 +1873,24 @@ struct RawRepoRef {
     owner: String,
     #[serde(default, deserialize_with = "nullable")]
     name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawChangedFile {
+    filename: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCompareCommit {
+    #[serde(default)]
+    files: Option<Vec<RawChangedFile>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCompare {
+    total_commits: u64,
+    #[serde(default)]
+    commits: Vec<RawCompareCommit>,
 }
 
 #[derive(Debug, Deserialize)]

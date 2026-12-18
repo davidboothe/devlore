@@ -1,0 +1,8 @@
+---
+source: crates/devlore/tests/spec_cli.rs
+expression: "verify_lines.join(\"\\n\")"
+---
+This prints the JSON skeleton for a spec type: its sections, and one empty AC. The types and their sections come from config, so ask devlore rather than guessing. AC levels for this project are unit, route, story, qa.
+Limits the build must respect but that aren't behavior of this feature: platforms, performance budgets, what must not change, which layer something must live in, compatibility. Each one should be checkable. Don't list what is always true, such as "run `pnpm check` and keep it passing".
+- **A level per AC**, from unit, route, story, qa. Pick the cheapest level that really proves the behavior.
+Each AC becomes a test the builder adds, and the project's checks run it: `pnpm check`. Read each AC as the builder will, and ask what test, at the level you gave it, would fail before the change and pass after it under `pnpm check`. If you can't say, the AC is too vague.

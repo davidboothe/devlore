@@ -1,0 +1,28 @@
+---
+source: crates/devlore-core/tests/spec.rs
+expression: text
+---
+{
+  "type": "feature",
+  "ui": false,
+  "sections": {
+    "goal": "",
+    "decisions": "",
+    "constraints": "",
+    "visuals": "",
+    "diagrams": "",
+    "data": "",
+    "out_of_scope": ""
+  },
+  "acs": [
+    {
+      "id": 1,
+      "group": "",
+      "level": "unit|route|story|qa",
+      "given": "",
+      "when": "",
+      "then": "",
+      "extra": ""
+    }
+  ]
+}

@@ -58,11 +58,18 @@ pub enum EventKind {
     MergeApproval,
     /// A human's answer to a question devlore asked (`ask-human`).
     Decision,
+    /// A spec is started: records the original request's hash.
+    SpecStart,
+    /// A spec is submitted for AI review at a body hash, with the author's
+    /// change-request outcomes.
+    SpecSubmit,
+    /// The AI spec review's result at a body hash: passed, or gaps.
+    SpecReview,
 }
 
 impl EventKind {
     /// Every known kind.
-    pub const ALL: [EventKind; 12] = [
+    pub const ALL: [EventKind; 15] = [
         EventKind::ReviewRequest,
         EventKind::ChangeRequest,
         EventKind::SpecApproval,
@@ -75,6 +82,9 @@ impl EventKind {
         EventKind::Qa,
         EventKind::MergeApproval,
         EventKind::Decision,
+        EventKind::SpecStart,
+        EventKind::SpecSubmit,
+        EventKind::SpecReview,
     ];
 
     /// The `kind` value in the marker JSON.
@@ -92,6 +102,9 @@ impl EventKind {
             EventKind::Qa => "qa",
             EventKind::MergeApproval => "merge_approval",
             EventKind::Decision => "decision",
+            EventKind::SpecStart => "spec_start",
+            EventKind::SpecSubmit => "spec_submit",
+            EventKind::SpecReview => "spec_review",
         }
     }
 

@@ -1,0 +1,9 @@
+---
+source: crates/devlore/tests/spec_cli.rs
+expression: tail
+---
+
+
+## In this project
+
+Run `pnpm check` before you submit a review.

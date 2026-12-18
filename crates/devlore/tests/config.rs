@@ -393,12 +393,12 @@ fn xdg_config_home_locates_the_user_file() {
 #[test]
 fn unknown_bundled_preset_is_an_error() {
     let scene = Scene::new();
-    scene.project_file(".devlore/config.yaml", "extends: webapp-nuxt\n");
+    scene.project_file(".devlore/config.yaml", "extends: no-such-preset\n");
     let out = scene.run(&["config", "validate"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
         stderr(&out).starts_with(
-            "error: can't load preset `webapp-nuxt`: no bundled preset with that name\n"
+            "error: can't load preset `no-such-preset`: no bundled preset with that name\n"
         ),
         "{}",
         stderr(&out)

@@ -70,6 +70,12 @@
 //!   write the lookup doesn't find is not re-posted: the call fails with
 //!   the ambiguous error. After a 500 it is posted again, unless the
 //!   account now has a pending review on the PR (then `Conflict`).
+//! - **Permissions** are `GET /collaborators/{login}/permission`'s
+//!   `permission` (`none`, `read`, `write`, `admin`, `owner`; `owner` is
+//!   `Admin`). Gitea answers 404 for an account that doesn't exist (`None`),
+//!   and an existing non-collaborator with `read` on a public repo or `none`
+//!   on a private one. Only a site admin or a repo admin may ask about
+//!   another account: anyone else gets 403, which stays an error.
 //! - **Statuses** come from `/commits/{sha}/statuses`; the newest status per
 //!   context wins. Gitea's `warning` counts as `Failure` and `skipped` as
 //!   `Success`.
@@ -89,8 +95,8 @@ use crate::idempotent::{create_once, find_by_event_id};
 use crate::types::{
     Capabilities, CheckState, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec,
     LabelsEnsured, MergeMethod, MergeResult, Milestone, MilestoneInfo, MilestoneRef, NewIssue,
-    NewPr, NewReview, Pr, PrState, Review, ReviewComment, ReviewState, User, normalize_color,
-    parse_timestamp,
+    NewPr, NewReview, Permission, Pr, PrState, Review, ReviewComment, ReviewState, User,
+    normalize_color, parse_timestamp,
 };
 
 /// Page size for list calls (Gitea's default maximum is 50).
@@ -671,6 +677,17 @@ fn check_state(status: &str) -> CheckState {
     }
 }
 
+/// Gitea's access mode names (`AccessMode.ToString()`).
+fn permission_of(text: &str) -> Result<Permission> {
+    match text {
+        "none" => Ok(Permission::None),
+        "read" => Ok(Permission::Read),
+        "write" => Ok(Permission::Write),
+        "admin" | "owner" => Ok(Permission::Admin),
+        other => Err(ForgeError::decode(format!("unknown permission `{other}`"))),
+    }
+}
+
 fn issue_state(state: &str) -> Result<IssueState> {
     match state {
         "open" => Ok(IssueState::Open),
@@ -703,6 +720,16 @@ impl Forge for GiteaForge {
     fn whoami(&self) -> Result<User> {
         let user: RawUser = self.http.get_json("/user")?;
         Ok(User { login: user.login })
+    }
+
+    fn permission(&self, login: &str) -> Result<Permission> {
+        let path = format!("/collaborators/{}/permission", enc(login));
+        match self.get::<RawPermission>(&path) {
+            Ok(raw) => permission_of(&raw.permission),
+            // No such account.
+            Err(ForgeError::NotFound { .. }) => Ok(Permission::None),
+            Err(e) => Err(e),
+        }
     }
 
     fn issue_get(&self, n: u64) -> Result<Issue> {
@@ -1230,6 +1257,11 @@ fn nullable<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::E
 #[derive(Debug, Clone, Deserialize)]
 struct RawUser {
     login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPermission {
+    permission: String,
 }
 
 #[derive(Debug, Deserialize)]

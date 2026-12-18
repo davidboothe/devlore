@@ -19,4 +19,5 @@ sha2.workspace = true
 
 [dev-dependencies]
 jsonschema = { version = "0.66", default-features = false }
+insta.workspace = true
 proptest.workspace = true

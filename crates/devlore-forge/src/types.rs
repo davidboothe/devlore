@@ -24,6 +24,49 @@ pub struct User {
     pub login: String,
 }
 
+/// An account's permission on the repository, as
+/// [`Forge::permission`](crate::Forge::permission) reports it. Ordered from
+/// least to most: `None < Read < Write < Admin`.
+///
+/// Both forges' finer roles fold into these four the way GitHub's legacy
+/// `permission` field folds them: `maintain` is `Write`, `triage` is
+/// `Read`, and Gitea's `owner` is `Admin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Permission {
+    /// No access: not a collaborator on a private repository, or no such
+    /// account.
+    None,
+    /// Read (GitHub `read` and `triage`).
+    Read,
+    /// Push (GitHub `write` and `maintain`).
+    Write,
+    /// Administer (GitHub `admin`, Gitea `admin` and `owner`).
+    Admin,
+}
+
+impl Permission {
+    /// `none`, `read`, `write` or `admin`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Permission::None => "none",
+            Permission::Read => "read",
+            Permission::Write => "write",
+            Permission::Admin => "admin",
+        }
+    }
+
+    /// Whether this is `Write` or `Admin`.
+    pub fn can_write(self) -> bool {
+        self >= Permission::Write
+    }
+}
+
+impl fmt::Display for Permission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Open or closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IssueState {
@@ -334,6 +377,15 @@ mod tests {
     fn colors_are_normalized() {
         assert_eq!(LabelSpec::new("a", "#D73A4A", "").color, "d73a4a");
         assert_eq!(LabelSpec::new("a", "d73a4a", "").color, "d73a4a");
+    }
+
+    #[test]
+    fn permissions_order_from_none_to_admin() {
+        assert!(Permission::None < Permission::Read);
+        assert!(Permission::Read < Permission::Write);
+        assert!(Permission::Write < Permission::Admin);
+        assert!(Permission::Admin.can_write() && Permission::Write.can_write());
+        assert!(!Permission::Read.can_write() && !Permission::None.can_write());
     }
 
     #[test]

@@ -1490,3 +1490,97 @@ fn path_segments_are_percent_encoded() {
     assert_eq!(segment("plain-name_1.0~"), "plain-name_1.0~");
     assert_eq!(segment("é"), "%C3%A9");
 }
+
+// Permissions
+
+/// `GET /collaborators/{username}/permission` as GitHub answers it.
+fn permission_json(permission: &str, role_name: &str) -> Value {
+    json!({
+        "permission": permission,
+        "role_name": role_name,
+        "user": {"login": "reviewer", "permissions": {}}
+    })
+}
+
+#[test]
+fn permission_reads_the_legacy_level_whatever_the_role() {
+    let path = format!("{REPO}/collaborators/reviewer/permission");
+    for (permission, role, want) in [
+        ("admin", "admin", Permission::Admin),
+        ("write", "maintain", Permission::Write),
+        ("write", "write", Permission::Write),
+        ("read", "triage", Permission::Read),
+        ("read", "read", Permission::Read),
+        ("none", "none", Permission::None),
+        ("write", "custom-release-manager", Permission::Write),
+    ] {
+        let script = scripted();
+        script.expect(
+            Method::Get,
+            &path,
+            Reply::json(200, permission_json(permission, role)),
+        );
+        let (gh, _) = forge(&script);
+        assert_eq!(gh.permission("reviewer").unwrap(), want, "{role}");
+        script.assert_done();
+    }
+}
+
+#[test]
+fn permission_of_a_non_collaborator_or_unknown_account_is_none() {
+    let script = scripted();
+    script.expect(
+        Method::Get,
+        &format!("{REPO}/collaborators/nobody/permission"),
+        Reply::json(404, json!({"message": "Not Found"})),
+    );
+    let (gh, _) = forge(&script);
+    assert_eq!(gh.permission("nobody").unwrap(), Permission::None);
+    script.assert_done();
+}
+
+#[test]
+fn permission_after_server_errors_is_an_error_not_a_guess() {
+    let script = scripted();
+    let path = format!("{REPO}/collaborators/reviewer/permission");
+    // The first attempt and three retries.
+    for _ in 0..4 {
+        script.expect(Method::Get, &path, Reply::status(500));
+    }
+    let (gh, _) = forge(&script);
+    let err = gh.permission("reviewer").unwrap_err();
+    assert!(
+        matches!(err, ForgeError::Server { status: 500, .. }),
+        "{err:?}"
+    );
+    script.assert_done();
+}
+
+#[test]
+fn permission_a_token_may_not_read_is_forbidden_not_none() {
+    let script = scripted();
+    script.expect(
+        Method::Get,
+        &format!("{REPO}/collaborators/reviewer/permission"),
+        Reply::json(
+            403,
+            json!({"message": "Resource not accessible by personal access token"}),
+        ),
+    );
+    let (gh, _) = forge(&script);
+    let err = gh.permission("reviewer").unwrap_err();
+    assert!(matches!(err, ForgeError::Forbidden { .. }), "{err:?}");
+}
+
+#[test]
+fn an_unknown_permission_is_a_decode_error() {
+    let script = scripted();
+    script.expect(
+        Method::Get,
+        &format!("{REPO}/collaborators/reviewer/permission"),
+        Reply::json(200, permission_json("superuser", "superuser")),
+    );
+    let (gh, _) = forge(&script);
+    let err = gh.permission("reviewer").unwrap_err();
+    assert!(matches!(err, ForgeError::Decode { .. }), "{err:?}");
+}

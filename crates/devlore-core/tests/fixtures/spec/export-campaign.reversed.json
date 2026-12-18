@@ -1,0 +1,60 @@
+{
+  "acs": [
+    {
+      "extra": "",
+      "then": "every post is in it and reads as it does in the studio",
+      "when": "the editor clicks Export and opens the downloaded zip",
+      "given": "the Typical campaign open in the studio",
+      "level": "qa",
+      "group": "Export dialog",
+      "id": 5
+    },
+    {
+      "extra": "",
+      "then": "it shows the post count and an Export button, as in Visuals",
+      "when": "it opens",
+      "given": "the export dialog for the Typical campaign",
+      "level": "story",
+      "group": "Export dialog",
+      "id": 4
+    },
+    {
+      "extra": "",
+      "then": "the response is 422 with the message \"Nothing to export\"",
+      "when": "an export is requested",
+      "given": "the Empty campaign",
+      "level": "route",
+      "group": "Export file",
+      "id": 3
+    },
+    {
+      "extra": "",
+      "then": "its file is named after the post's slug",
+      "when": "its campaign is exported",
+      "given": "a post with no title",
+      "level": "unit",
+      "group": "Export file",
+      "id": 2
+    },
+    {
+      "extra": "| Field | Written as |\n| --- | --- |\n| title | front matter `title` |\n| body | the file's markdown |",
+      "then": "the zip holds one file per post, named as in the table below",
+      "when": "it is exported",
+      "given": "the Typical campaign",
+      "level": "unit",
+      "group": "Export file",
+      "id": 1
+    }
+  ],
+  "sections": {
+    "out_of_scope": "- PDF export.\n- Importing a zip back into the studio.",
+    "data": "- **Typical campaign**: 12 posts, 3 of them drafts, one with a title of 140 characters.\n- **Empty campaign**: a campaign with no posts.",
+    "diagrams": "Exporting a campaign (AC1 to AC5):\n\n```mermaid\nsequenceDiagram\n  actor Editor\n  participant S as Studio\n  Editor->>S: open export dialog (AC4)\n  Editor->>S: click Export (AC5)\n  S-->>Editor: 422 Nothing to export, when empty (AC3)\n  S-->>Editor: zip, one file per post (AC1, AC2)\n```",
+    "visuals": "The export dialog, opened from the campaign's menu:\n\n![Export dialog](https://forge.example.com/acme/planner/raw/branch/devlore-assets/issues/42/designer/export-dialog.png)",
+    "constraints": "- Export runs on the server; the browser only downloads the finished zip.\n- A campaign of 500 posts exports in under 10 seconds.",
+    "decisions": "- Export is a zip of markdown files with front matter (david, simpler to diff than a single document). See AC1 and AC2.\n- Files are named after the post's slug, so names stay stable when titles change (david). See AC2.\n- An empty campaign can't be exported: there is nothing useful to hand over (author's call). See AC3.",
+    "goal": "Editors can export a campaign as a zip of markdown files, one per post, so they can hand a campaign to a reviewer outside the studio or keep it under version control."
+  },
+  "ui": true,
+  "type": "feature"
+}

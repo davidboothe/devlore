@@ -482,6 +482,21 @@ pub fn ac11_statuses<X: ContractFixture>(fx: &X) {
     assert_eq!(mine, want);
 }
 
+/// Not an AC of #9 (issue #10 reads it for trust): the `agent` and
+/// `reviewer` identities each read their own permission, and both may
+/// write (they create issues, comment and review). Asking about oneself is
+/// allowed on every forge, admin or not.
+pub fn own_permission_allows_writes<X: ContractFixture>(fx: &X) {
+    for (who, f) in [("agent", fx.agent()), ("reviewer", fx.reviewer())] {
+        let me = login(f);
+        let permission = ok("permission", f.permission(&me));
+        assert!(
+            permission.can_write(),
+            "{who} ({me}) has {permission}, want write or admin"
+        );
+    }
+}
+
 #[cfg(feature = "fake")]
 pub use fake_fixture::FakeFixture;
 
@@ -489,10 +504,10 @@ pub use fake_fixture::FakeFixture;
 mod fake_fixture {
     use super::*;
     use crate::fake::{FakeFault, FakeForge, FakeHub};
-    use crate::types::Capabilities;
+    use crate::types::{Capabilities, Permission};
 
     /// The contract fixture for [`FakeForge`]: a fresh hub with `agent` and
-    /// `reviewer` logins and one milestone.
+    /// `reviewer` logins, both with write permission, and one milestone.
     #[derive(Debug, Clone)]
     pub struct FakeFixture {
         pub hub: FakeHub,
@@ -520,6 +535,8 @@ mod fake_fixture {
 
         fn with_hub(hub: FakeHub) -> Self {
             let milestone = hub.create_milestone("contract", "devlore contract suite");
+            hub.set_permission("agent", Permission::Write);
+            hub.set_permission("reviewer", Permission::Write);
             FakeFixture {
                 agent: hub.login("agent"),
                 reviewer: hub.login("reviewer"),

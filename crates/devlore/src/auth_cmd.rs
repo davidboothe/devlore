@@ -27,14 +27,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use devlore_core::config::Config;
-use devlore_forge::ForgeError;
 use devlore_forge::auth::{
     self, HUMAN, Principal, SystemTokenSources, TokenError, TokenRequest, TokenSources,
 };
 use devlore_forge::connect::{self, ForgeTarget};
 use devlore_forge::http::{Logger, Token};
+use devlore_forge::{Forge, ForgeError};
 
-use crate::config_cmd::{self, Failure};
+use devlore::config_cmd::{self, Failure};
 
 /// Names a directory to use as the keychain instead of the OS keychain.
 /// For tests only: honoured in debug builds (which the CLI tests run) and
@@ -294,6 +294,36 @@ pub fn set(flags: Vec<String>, name: &str, verbose: bool) -> Result<(), Failure>
     })?;
     println!("Stored in the {keychain} as `{entry}`.");
     Ok(())
+}
+
+/// A handle on the configured forge acting as `identity`, with its token
+/// found as `auth check` finds it.
+pub fn identity_forge(config: &Config, identity: &str) -> Result<Box<dyn Forge>, Failure> {
+    let request = request_for(config, identity)?;
+    let sources = Sources {
+        keychain: Keychain::from_env(),
+    };
+    let found = auth::lookup(&request, &sources).map_err(|_| {
+        Failure::Message(format!(
+            "no token for identity `{identity}`: run {}",
+            TokenError::hint(identity)
+        ))
+    })?;
+    let forge = connect::connect(config, found.token, None).map_err(forge_error)?;
+    // The token must sign in as the identity's own account, as `auth set`
+    // and `auth check` require: never the human's, never another one.
+    let user = forge.whoami().map_err(|err| {
+        Failure::Message(format!(
+            "identity `{identity}`'s token: {}",
+            status_of(&err)
+        ))
+    })?;
+    if let Some(problem) = wrong_account(config, &request.who, &user.login) {
+        return Err(Failure::Message(format!(
+            "identity `{identity}`'s token: {problem}"
+        )));
+    }
+    Ok(forge)
 }
 
 /// One `auth check` row.

@@ -1,0 +1,7 @@
+---
+source: crates/devlore/tests/spec_cli.rs
+expression: role
+---
+## In this project
+
+Run `pnpm check` before you submit a review.

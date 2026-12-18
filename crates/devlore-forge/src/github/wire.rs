@@ -3,10 +3,10 @@
 
 use serde::Deserialize;
 
-use crate::error::Result;
+use crate::error::{ForgeError, Result};
 use crate::types::{
-    CheckState, CheckStatus, Comment, Issue, IssueState, Milestone, MilestoneInfo, Pr, PrState,
-    Review, ReviewComment, ReviewState, parse_timestamp,
+    CheckState, CheckStatus, Comment, Issue, IssueState, Milestone, MilestoneInfo, Permission, Pr,
+    PrState, Review, ReviewComment, ReviewState, parse_timestamp,
 };
 
 /// The login shown for a deleted account (`user: null`).
@@ -20,6 +20,27 @@ pub(crate) struct GhUser {
 pub(crate) fn login(user: &Option<GhUser>) -> String {
     user.as_ref()
         .map_or_else(|| GHOST.to_string(), |u| u.login.clone())
+}
+
+/// `GET /collaborators/{username}/permission`. `permission` is the legacy
+/// level (`admin`, `write`, `read`, `none`), which already folds `maintain`
+/// into `write` and `triage` into `read`; `role_name` (maintain, triage, a
+/// custom role) is not read.
+#[derive(Debug, Deserialize)]
+pub(crate) struct GhPermission {
+    pub permission: String,
+}
+
+impl GhPermission {
+    pub fn into_permission(self) -> Result<Permission> {
+        match self.permission.as_str() {
+            "none" => Ok(Permission::None),
+            "read" | "triage" => Ok(Permission::Read),
+            "write" | "maintain" => Ok(Permission::Write),
+            "admin" => Ok(Permission::Admin),
+            other => Err(ForgeError::decode(format!("unknown permission `{other}`"))),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

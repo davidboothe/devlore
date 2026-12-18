@@ -90,6 +90,11 @@ fn fake_github_like_ac10_review_is_a_comment_review() {
 }
 
 #[test]
+fn fake_own_permission_allows_writes() {
+    contract::own_permission_allows_writes(&fx());
+}
+
+#[test]
 fn fake_ac3_hits_every_armed_fault() {
     let fx = fx();
     contract::ac3_comment_create_is_idempotent(&fx);

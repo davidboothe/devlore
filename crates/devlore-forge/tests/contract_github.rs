@@ -389,3 +389,10 @@ fn github_ac11_statuses() {
     contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::ac11_statuses(&fx());
 }
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
+fn github_own_permission_allows_writes() {
+    contract::require_live("DEVLORE_LIVE_GITHUB");
+    contract::own_permission_allows_writes(&fx());
+}

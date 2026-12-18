@@ -716,6 +716,7 @@ dependencies = [
  "insta",
  "rpassword",
  "rust-embed",
+ "serde",
  "serde_json",
  "tempfile",
 ]
@@ -724,6 +725,7 @@ dependencies = [
 name = "devlore-core"
 version = "0.0.1"
 dependencies = [
+ "insta",
  "jsonschema",
  "proptest",
  "saphyr",

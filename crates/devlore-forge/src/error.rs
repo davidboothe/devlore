@@ -68,8 +68,8 @@ pub enum ForgeError {
     /// The forge holds state that this write would clash with, and that a
     /// person has to resolve first (say, an unrelated pending review that
     /// Gitea would merge into the new one). Nothing more was posted (an
-    /// earlier attempt in the same call may have); the call can be retried
-    /// once the state is resolved.
+    /// earlier attempt in the same call may have) and nothing was deleted;
+    /// the call can be retried once the state is resolved.
     Conflict { message: String },
 }
 

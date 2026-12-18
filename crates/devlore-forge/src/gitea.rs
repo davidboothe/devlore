@@ -61,15 +61,15 @@
 //!   (`POST /pulls/{n}/comments/{id}/replies`), which keeps the original
 //!   comment's file, side and line. A review POST absorbs the account's
 //!   pending review (draft) on the PR, so a review is not posted (it fails
-//!   with `Conflict`) while the account has any pending review there. Only
-//!   right after a 500 of the same call is the half-made review that POST
-//!   left deleted before the re-post; one left by an earlier failed call
-//!   makes later calls fail with `Conflict` until it is deleted or
-//!   submitted by hand. Review and reply writes with an event id look it
-//!   up before posting, so a later call finds one that landed. After a
-//!   timeout, a connection error or a 502/503/504 the POST may still be
-//!   running, so a write the lookup doesn't find is not re-posted: the call
-//!   fails with the ambiguous error. After a 500 it is posted again.
+//!   with `Conflict`) while the account has any pending review there,
+//!   including a half-made one a failed POST left. devlore never deletes a
+//!   pending review: it is deleted or submitted by hand, then the call is
+//!   retried. Review and reply writes with an event id look it up before
+//!   posting, so a later call finds one that landed. After a timeout, a
+//!   connection error or a 502/503/504 the POST may still be running, so a
+//!   write the lookup doesn't find is not re-posted: the call fails with
+//!   the ambiguous error. After a 500 it is posted again, unless the
+//!   account now has a pending review on the PR (then `Conflict`).
 //! - **Statuses** come from `/commits/{sha}/statuses`; the newest status per
 //!   context wins. Gitea's `warning` counts as `Failure` and `skipped` as
 //!   `Success`.
@@ -321,11 +321,11 @@ impl GiteaForge {
     /// [`GiteaForge::create_guarded`].
     ///
     /// Gitea's review POST absorbs the account's pending review (draft) on
-    /// the PR, inline comments and all. So before posting, any pending
-    /// review of the account on the PR fails the call with
-    /// [`ForgeError::Conflict`], with nothing posted; the one exception is
-    /// the review a 500 of this same call left half made, which is deleted
-    /// before the re-post (see [`GiteaForge::check_own_pending_reviews`]).
+    /// the PR, inline comments and all. So before every POST (the first,
+    /// and a re-post after a 500), any pending review of the account on the
+    /// PR fails the call with [`ForgeError::Conflict`], with nothing more
+    /// posted and nothing deleted (see
+    /// [`GiteaForge::check_own_pending_reviews`]).
     fn post_review(&self, n: u64, body: &Value, event_id: Option<&str>) -> Result<Review> {
         // The reviews as the last lookup read them, for the pending check
         // that follows it.
@@ -366,10 +366,10 @@ impl GiteaForge {
 
     /// Creates something once by its event id, for writes a re-post would
     /// visibly duplicate (reviews, replies): `post` writes it, `lookup`
-    /// finds it by event id, and `before_post` runs before every POST
-    /// (checks and clean-up; its error ends the call with nothing more
-    /// posted). `before_post` is told whether a POST of this call failed
-    /// with a finished request (a 500) just before.
+    /// finds it by event id, and `before_post` runs before every POST (a
+    /// check; its error ends the call with nothing more posted).
+    /// `before_post` is told whether a POST of this call failed with a
+    /// finished request (a 500) just before.
     ///
     /// With an `event_id`, `lookup` runs first, on every call: a write an
     /// earlier call made (whose answer was lost) is returned without
@@ -453,7 +453,8 @@ impl GiteaForge {
 
     /// Checks this account's pending reviews on PR `n` (`reviews` as
     /// [`GiteaForge::raw_reviews`] read them) before posting the review
-    /// `sent` (the request body).
+    /// `sent` (the request body); `after_500` when a POST of this same call
+    /// just failed with a 500.
     ///
     /// Gitea creates a review by first storing each inline comment in a
     /// pending review, then submitting it, and a review POST absorbs the
@@ -463,17 +464,15 @@ impl GiteaForge {
     /// devlore process's review in flight) would be submitted with ours.
     ///
     /// So any pending review of the account fails with
-    /// [`ForgeError::Conflict`]. Its message says whether the draft holds
-    /// exactly this review's comments (same paths and bodies; Gitea leaves
-    /// a half-made review's body empty, so the event id can't tell): then
-    /// it is probably left by an earlier failed attempt, which may or may
-    /// not have finished. Only `after_500` (a POST of this same call just
-    /// failed with a 500: Gitea answered, the request is over) is a draft
-    /// holding this review's comments deleted, before the re-post; a
-    /// draft with other comments still fails. So a half-made review left by
-    /// an earlier failed call makes every later call fail with `Conflict`
-    /// until someone deletes or submits it (a manual step). devlore never
-    /// leaves a review pending on purpose.
+    /// [`ForgeError::Conflict`], and nothing is ever deleted: matching
+    /// inline comments (path and body) can't prove a draft is the one our
+    /// POST left, since a person's draft may hold the same text on another
+    /// line. The message says which case it likely is: after a 500, that
+    /// the POST failed and the draft may hold its comments; otherwise
+    /// whether the draft holds exactly this review's comments (probably an
+    /// earlier failed attempt) or is unrelated. Either way the draft keeps
+    /// blocking until someone deletes or submits it (a manual step).
+    /// devlore never leaves a review pending on purpose.
     fn check_own_pending_reviews(
         &self,
         n: u64,
@@ -488,9 +487,8 @@ impl GiteaForge {
         let sent = sent_inline_comments(sent, "");
         // An admin sees other accounts' pending reviews: only ours count.
         let me = self.whoami()?.login;
-        // Ours (holding exactly this review's comments) and unrelated ones,
-        // all classified before anything is deleted.
-        let (mut ours, mut unrelated) = (Vec::new(), Vec::new());
+        // Drafts holding exactly this review's comments, and other ones.
+        let (mut matching, mut unrelated) = (Vec::new(), Vec::new());
         for review in pending {
             if !login_of(review.user.as_ref()).eq_ignore_ascii_case(&me) {
                 continue;
@@ -501,39 +499,35 @@ impl GiteaForge {
                     .iter()
                     .all(|c| sent.iter().any(|s| s.path == c.path && s.body == c.body));
             if matches {
-                ours.push(review.id);
+                matching.push(review.id);
             } else {
                 unrelated.push(review.id);
             }
         }
-        if after_500 {
-            for id in &ours {
-                let path = self.path(&format!("/pulls/{n}/reviews/{id}"));
-                match self.http.send(self.http.request(Method::Delete, &path)) {
-                    // Gone already: a retried DELETE that had landed.
-                    Ok(_) | Err(ForgeError::NotFound { .. }) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        if let Some(id) = unrelated.first() {
-            return Err(ForgeError::Conflict {
-                message: format!(
-                    "account {me} has an unrelated pending review #{id} on PR #{n}; \
-                     submit or delete it first"
-                ),
-            });
-        }
-        if let (false, Some(id)) = (after_500, ours.first()) {
-            return Err(ForgeError::Conflict {
-                message: format!(
-                    "account {me} has a pending review #{id} on PR #{n} holding this \
-                     review's comments, probably from an earlier failed attempt; \
-                     delete or submit it, then retry"
-                ),
-            });
-        }
-        Ok(())
+        let message = if after_500 {
+            let Some(id) = matching.first().or(unrelated.first()) else {
+                return Ok(());
+            };
+            format!(
+                "the review POST on PR #{n} failed with 500, and account {me} has a \
+                 pending review #{id} that may hold its comments; delete or submit it, \
+                 then retry"
+            )
+        } else if let Some(id) = unrelated.first() {
+            format!(
+                "account {me} has an unrelated pending review #{id} on PR #{n}; \
+                 submit or delete it first"
+            )
+        } else if let Some(id) = matching.first() {
+            format!(
+                "account {me} has a pending review #{id} on PR #{n} holding this \
+                 review's comments, probably from an earlier failed attempt; \
+                 delete or submit it, then retry"
+            )
+        } else {
+            return Ok(());
+        };
+        Err(ForgeError::Conflict { message })
     }
 }
 

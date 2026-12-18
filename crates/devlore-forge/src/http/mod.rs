@@ -629,43 +629,60 @@ impl HttpClient {
     /// arrays. Put the page size in `path` (`?per_page=100`, `?limit=50`).
     ///
     /// The next page is the `Link: rel="next"` one. Without a `Link`, a
-    /// response whose `X-Total-Count` is more than the items read so far
-    /// (Gitea 28.4.0 paginates labels, milestones and reviews this way,
-    /// with no `Link`) is followed by the same URL with `page` one higher,
-    /// until the count is reached or a page comes back empty. A server that
-    /// ignores `page` would answer page 1 again and again: a page whose
-    /// body repeats the previous page's fails with a decode error instead
-    /// of returning duplicates.
+    /// response with an `X-Total-Count` (Gitea 28.4.0 paginates labels,
+    /// milestones and reviews this way, with no `Link`) is followed by the
+    /// same URL with `page` one higher, until the count is reached or:
+    /// - with the page size in `path`, through every page the count implies
+    ///   (`ceil(total / size)`), empty ones included: Gitea filters some
+    ///   lists after paging them (other accounts' pending reviews), so an
+    ///   empty page can come before a full one; then on while pages are
+    ///   non-empty (a server that caps the page size lower);
+    /// - without it, until a page comes back empty.
+    ///
+    /// Running into the page limit is an error, never a short list. A
+    /// server that ignores `page` would answer page 1 again and again: a
+    /// non-empty page whose body repeats the last non-empty page's fails
+    /// with a decode error instead of returning duplicates.
     pub fn get_all<T: DeserializeOwned>(&self, path: &str) -> Result<Vec<T>> {
         let mut items = Vec::new();
         let mut url = self.url(path);
-        // The previous page's body, when this page was reached by `page`.
+        let page_size = page_size(&url);
+        // Pages read by number so far, and the last non-empty one's body.
+        let mut pages_by_number = 0usize;
         let mut previous: Option<Vec<u8>> = None;
         for _ in 0..MAX_PAGES {
             let response = self.send(Request::new(Method::Get, url.clone()))?;
-            if previous.as_deref() == Some(&response.body[..]) {
+            let mut page: Vec<T> = self.json(&response)?;
+            let page_len = page.len();
+            if page_len > 0 && previous.as_deref() == Some(&response.body[..]) {
                 return Err(ForgeError::decode(format!(
                     "the server ignored pagination at {path}: page repeated"
                 )));
             }
-            let mut page: Vec<T> = self.json(&response)?;
-            let page_len = page.len();
             items.append(&mut page);
             if let Some(next) = response.next_link() {
                 url = self.next_page_url(&next)?;
                 previous = None;
+                pages_by_number = 0;
                 continue;
             }
             let total = response
                 .header("x-total-count")
                 .and_then(|v| v.trim().parse::<usize>().ok());
-            match total {
-                Some(total) if page_len > 0 && items.len() < total => {
-                    url = next_page_number(&url)?;
-                    previous = Some(response.body.to_vec());
-                }
-                _ => return Ok(items),
+            pages_by_number += 1;
+            if page_len > 0 {
+                previous = Some(response.body.to_vec());
             }
+            let more = match (total, page_size) {
+                (Some(total), _) if items.len() >= total => false,
+                (Some(total), Some(size)) => pages_by_number < total.div_ceil(size) || page_len > 0,
+                (Some(_), None) => page_len > 0,
+                (None, _) => false,
+            };
+            if !more {
+                return Ok(items);
+            }
+            url = next_page_number(&url)?;
         }
         Err(ForgeError::decode(format!(
             "more than {MAX_PAGES} pages at {path}"
@@ -750,6 +767,16 @@ fn rate_limit(response: &Response, secondary_wait: Option<Duration>) -> Option<O
         return Some(Some(until_reset.map_or(fallback, |r| r.max(fallback))));
     }
     Some(until_reset)
+}
+
+/// The page size `url` asks for (its `limit` or `per_page` parameter).
+fn page_size(url: &str) -> Option<usize> {
+    url::Url::parse(url)
+        .ok()?
+        .query_pairs()
+        .find(|(name, _)| name == "limit" || name == "per_page")
+        .and_then(|(_, value)| value.parse().ok())
+        .filter(|&size: &usize| size > 0)
 }
 
 /// `url` with its `page` query parameter one higher (a missing `page` is

@@ -446,7 +446,12 @@ impl GiteaForge {
     }
 
     /// Every review on PR `n` as Gitea lists it, pending ones included
-    /// (Gitea shows a pending review to its author only).
+    /// (Gitea shows a pending review to its author only). Gitea pages the
+    /// list before hiding other accounts' pending reviews, so a page can
+    /// come back empty before a later one holds ours: every page the total
+    /// count implies is read ([`HttpClient::get_all`]), and a list that
+    /// can't be read in full is an error, so the pending-review check
+    /// never takes a short list for "no draft".
     fn raw_reviews(&self, n: u64) -> Result<Vec<RawReview>> {
         self.get_all(&format!("/pulls/{n}/reviews"))
     }

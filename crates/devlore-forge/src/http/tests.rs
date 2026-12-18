@@ -627,21 +627,79 @@ fn get_all_stops_at_the_total_or_an_empty_page() {
     assert_eq!(all, [1, 2, 3]);
     script.assert_done();
 
-    // A count that overstates (items deleted meanwhile): an empty page ends it.
+    // A count that overstates (items deleted meanwhile), with no page size
+    // in the path: an empty page ends it.
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/c",
+            Reply::json(200, json!([1, 2])).with_header("x-total-count", "9"),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/c?page=2",
+            Reply::json(200, json!([])).with_header("x-total-count", "9"),
+        );
+    let (client, _) = make_client(&script);
+    let all: Vec<u32> = client.get_all("/c").unwrap();
+    assert_eq!(all, [1, 2]);
+    script.assert_done();
+
+    // With the page size in the path, every page the count implies is read
+    // (ceil(5 / 2) = 3), then an empty page past them ends it.
     let script = Arc::new(ScriptedTransport::new());
     script
         .expect(
             Method::Get,
             "/api/v1/c?limit=2",
-            Reply::json(200, json!([1, 2])).with_header("x-total-count", "9"),
+            Reply::json(200, json!([1, 2])).with_header("x-total-count", "5"),
         )
         .expect(
             Method::Get,
             "/api/v1/c?limit=2&page=2",
-            Reply::json(200, json!([])).with_header("x-total-count", "9"),
+            Reply::json(200, json!([])).with_header("x-total-count", "5"),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/c?limit=2&page=3",
+            Reply::json(200, json!([])).with_header("x-total-count", "5"),
         );
     let (client, _) = make_client(&script);
     let all: Vec<u32> = client.get_all("/c?limit=2").unwrap();
     assert_eq!(all, [1, 2]);
+    script.assert_done();
+}
+
+#[test]
+fn get_all_reads_past_an_empty_page_before_the_count_is_reached() {
+    // Gitea filters some lists after paging them (other accounts' pending
+    // reviews): page 2 is empty, page 3 still holds an item.
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/r?limit=2",
+            Reply::json(200, json!([1])).with_header("x-total-count", "6"),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/r?limit=2&page=2",
+            Reply::json(200, json!([])).with_header("x-total-count", "6"),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/r?limit=2&page=3",
+            Reply::json(200, json!([5])).with_header("x-total-count", "6"),
+        )
+        // Page 3 was the last the count implies, but it wasn't empty.
+        .expect(
+            Method::Get,
+            "/api/v1/r?limit=2&page=4",
+            Reply::json(200, json!([])).with_header("x-total-count", "6"),
+        );
+    let (client, _) = make_client(&script);
+    let all: Vec<u32> = client.get_all("/r?limit=2").unwrap();
+    assert_eq!(all, [1, 5]);
     script.assert_done();
 }

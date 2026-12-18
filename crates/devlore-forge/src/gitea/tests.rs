@@ -1311,6 +1311,68 @@ fn an_unrelated_pending_review_of_ours_blocks_the_review_without_posting() {
 
 // [#9-AC10]
 #[test]
+fn a_pending_review_after_an_empty_page_still_blocks_the_review() {
+    // Gitea pages the review list before hiding other accounts' pending
+    // reviews, while X-Total-Count counts them: page 1 comes back empty,
+    // and our draft is on page 2.
+    let mut draft = review_json(77, "PENDING", "", 1);
+    draft["user"] = user("reviewer");
+    let page = |items: Value| Reply::json(200, items).with_header("x-total-count", "60");
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3",
+            Reply::json(200, pr(3, SHA, true)),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            page(json!([])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            page(json!([draft])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews",
+            page(json!([])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/user",
+            Reply::json(200, user("reviewer")),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/pulls/3/reviews/77/comments",
+            Reply::json(200, json!([review_comment_json(21, 3, "a draft")])),
+        );
+    let err = forge(&script)
+        .review_submit(3, &one_comment_review())
+        .unwrap_err();
+    match &err {
+        ForgeError::Conflict { message } => assert!(message.contains("#77"), "{message}"),
+        other => panic!("expected Conflict, got {other:?}"),
+    }
+    let urls: Vec<String> = script
+        .requests()
+        .iter()
+        .filter(|r| r.url.contains("/pulls/3/reviews?"))
+        .map(|r| r.url.clone())
+        .collect();
+    assert!(
+        urls[1].ends_with("page=2") && urls[2].ends_with("page=3"),
+        "{urls:?}"
+    );
+    assert!(script.requests().iter().all(|r| r.method != Method::Post));
+    script.assert_done();
+}
+
+// [#9-AC10]
+#[test]
 fn a_pending_review_holding_our_comments_blocks_a_later_call_without_posting() {
     // Left by an earlier call whose POST went unanswered: it may still be
     // running, so a later call neither deletes it nor posts.

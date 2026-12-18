@@ -45,7 +45,7 @@ One run per worktree. The run record lives at `<worktree gitdir>/devlore/run.jso
 `end` is written when the run ends. `outcome` is `exited` (with `code`), `killed` (with `signal`), `stopped-by-user`, or `failed` (the agent never started, with `error`). A record with no `end` belongs to a run that is still going, or whose supervisor was killed.
 
 - **Agent and prompt:** the role's agent is `roles.<role>.agent`, and its command is `agents.<agent>.command`, split into words like a shell would (`codex exec`). The program must be on `PATH`, or be a path, before anything is created. Otherwise `run start` fails, naming the program and the config key. The prompt goes to the agent's stdin: the role text as `devlore role show <role>` prints it, a `---` line, and then the `next` action as one line of JSON, last.
-- **Logs:** stdout and stderr together go to `<paths.cache>/runs/<repo>/<issue>/<YYYYMMDDTHHMMSS>-<role>.log`, with the time in UTC. `paths.cache` defaults to `$XDG_CACHE_HOME/devlore`, else `~/.cache/devlore`.
+- **Logs:** stdout and stderr together go to `<paths.cache>/runs/<repo>/<issue>/<YYYYMMDDTHHMMSS>-<role>.log`, with the time in UTC. A run that starts in the same second as an earlier run of the same role (a crashed run started again at once) gets `<YYYYMMDDTHHMMSS>-<role>-2.log`, `-3`, and so on, so no two runs share a log. `paths.cache` defaults to `$XDG_CACHE_HOME/devlore`, else `~/.cache/devlore`.
 - **`via`:** `run start` refuses a role whose `roles.<role>.via` is `subagent`, because the orchestrator runs that role itself. So a role never runs both ways.
 
 ### The supervisor and its lock

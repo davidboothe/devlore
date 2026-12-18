@@ -1,0 +1,6 @@
+{
+  "results": [
+    { "id": "R1.1", "result": "verified" },
+    { "id": "R1.2", "result": "not_done", "note": "Still invalid with zero posts." }
+  ]
+}

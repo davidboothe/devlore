@@ -618,6 +618,31 @@ fn a_second_start_reuses_the_worktree_and_keeps_uncommitted_files() {
     assert_ne!(w.record(n).supervisor, first.supervisor);
 }
 
+#[test]
+fn each_run_gets_its_own_log_even_within_one_second() {
+    // A run started again at once (a crash, retried) has the same stamp
+    // and role: it must not write into the earlier run's log.
+    let w = World::new("cat > /dev/null\necho \"run in $PWD\"", "");
+    let n = w.approved_issue();
+    let _c = w.cleanup(n);
+    ok(w.start_with(n, None, None));
+    w.wait_stopped(n);
+    let first = w.record(n).log;
+    ok(w.start_with(n, None, None));
+    w.wait_stopped(n);
+    let second = w.record(n).log;
+    assert_ne!(first, second);
+    let logs = w.logs(n);
+    assert_eq!(logs.len(), 2, "{logs:?}");
+    for log in [&first, &second] {
+        let text = fs::read_to_string(log).unwrap();
+        assert_eq!(text.matches("run in ").count(), 1, "{log}: {text}");
+    }
+    // `run log` shows the latest run's.
+    let shown = ok(run_cmd::log(&w.config, &w.env, n)).stdout;
+    assert_eq!(shown, fs::read_to_string(&second).unwrap());
+}
+
 // [#12-AC7]
 #[test]
 fn stop_ends_the_agent_and_its_child_and_records_stopped_by_user() {

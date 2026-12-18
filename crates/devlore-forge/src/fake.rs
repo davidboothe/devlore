@@ -19,7 +19,9 @@
 //! comments must point at a changed line, and the clock ticks one second per
 //! write so edits are visible in `updated_at`.
 //!
-//! The merge-gate knobs: [`FakeHub::push_commit`] moves a PR's head,
+//! The merge-gate knobs: [`FakeHub::push_commit`] moves a PR's head
+//! ([`FakeHub::push`] does too, with the files a push carries, creating the
+//! branch from its base when new),
 //! [`FakeHub::set_status`] sets a CI status on a SHA,
 //! [`FakeHub::set_mergeable`] makes a PR conflict (or "still computing"),
 //! [`FakeHub::merges`] lists the merges done, and [`FakeHub::put_file`] /
@@ -500,6 +502,43 @@ impl FakeHub {
             .get_mut(branch)
             .ok_or_else(|| ForgeError::not_found(format!("branch `{branch}`")))?;
         b.sha = sha.clone();
+        Ok(sha)
+    }
+
+    /// A `git push` of `branch` whose commits leave `files` (path, text) as
+    /// they are on the branch: one new head SHA. A branch the hub doesn't
+    /// have yet is created from `base`'s files, as pushing a new branch
+    /// does. Each file counts as changed, so inline comments may point at
+    /// any of its lines. Returns the new head SHA.
+    pub fn push(&self, branch: &str, base: &str, files: &[(String, String)]) -> Result<String> {
+        let mut w = self.lock();
+        if branch == self.default_branch {
+            return Err(ForgeError::Rejected {
+                status: 403,
+                message: format!("pushing to the default branch `{branch}` is not allowed"),
+            });
+        }
+        if !w.branches.contains_key(branch) {
+            let Some(base_files) = w.branches.get(base).map(|b| b.files.clone()) else {
+                return Err(ForgeError::not_found(format!("branch `{base}`")));
+            };
+            w.branches.insert(
+                branch.to_string(),
+                Branch {
+                    sha: String::new(),
+                    changed: BTreeMap::new(),
+                    files: base_files,
+                },
+            );
+        }
+        let sha = w.sha();
+        let b = w.branches.get_mut(branch).expect("present above");
+        b.sha = sha.clone();
+        for (path, text) in files {
+            b.files.insert(path.clone(), text.clone());
+            b.changed
+                .insert(path.clone(), text.lines().count().max(1) as u64);
+        }
         Ok(sha)
     }
 
@@ -1440,6 +1479,56 @@ mod tests {
         hub.delete_file("main", "f.txt").unwrap();
         assert_eq!(agent.file_get("main", "f.txt").unwrap(), None);
         assert!(hub.delete_file("main", "f.txt").is_err());
+    }
+
+    #[test]
+    fn a_push_creates_the_branch_from_its_base_then_moves_its_head() {
+        let hub = FakeHub::new();
+        let agent = hub.login("agent");
+        hub.put_file("main", "README.md", "app\n").unwrap();
+        let files = |text: &str| vec![("app/export.ts".to_string(), text.to_string())];
+        let first = hub.push("b", "main", &files("a\nb\nc\n")).unwrap();
+        assert_eq!(
+            agent.file_get("b", "README.md").unwrap().as_deref(),
+            Some("app\n")
+        );
+        let pr = agent
+            .pr_create(&NewPr {
+                title: "p".into(),
+                body: String::new(),
+                head: "b".into(),
+                base: "main".into(),
+            })
+            .unwrap();
+        assert_eq!(pr.head_sha, first);
+        let second = hub.push("b", "main", &files("a\nb\nc\nd\n")).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(agent.pr_get(pr.number).unwrap().head_sha, second);
+        assert_eq!(
+            agent.file_get("b", "app/export.ts").unwrap().as_deref(),
+            Some("a\nb\nc\nd\n")
+        );
+        // Every line of a pushed file is in the diff.
+        agent
+            .review_submit(
+                pr.number,
+                &NewReview {
+                    body: NewComment {
+                        marker: None,
+                        header: None,
+                        body: "r".into(),
+                    },
+                    state: ReviewState::Comment,
+                    comments: vec![crate::types::NewInlineComment {
+                        path: "app/export.ts".into(),
+                        line: 4,
+                        body: "x".into(),
+                    }],
+                },
+            )
+            .unwrap();
+        assert!(hub.push("main", "main", &files("x\n")).is_err());
+        assert!(hub.push("c", "nope", &files("x\n")).is_err());
     }
 
     #[test]

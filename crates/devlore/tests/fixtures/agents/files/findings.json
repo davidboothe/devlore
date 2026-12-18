@@ -1,0 +1,28 @@
+{
+  "findings": [
+    {
+      "id": "R1.1",
+      "severity": "blocking",
+      "file": "app/export.ts",
+      "line": 42,
+      "summary": "Zip entries use title, not slug",
+      "body": "Two posts with one title overwrite each other in the zip: name entries by slug (AC3)."
+    },
+    {
+      "id": "R1.2",
+      "severity": "blocking",
+      "file": "app/export.ts",
+      "line": 88,
+      "summary": "Empty campaign produces an invalid zip",
+      "body": "With no posts the archive has no central directory, so it does not open (AC4)."
+    },
+    {
+      "id": "R1.3",
+      "severity": "nit",
+      "file": "app/zip.ts",
+      "line": 10,
+      "summary": "Rename helper",
+      "body": "`mk` says little; `makeEntry` would read better."
+    }
+  ]
+}

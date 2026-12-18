@@ -410,10 +410,7 @@ pub fn start(
         &build_cmd::action_json(&Action::RunRole(action.clone())),
     );
     let time = now();
-    let log = places
-        .logs
-        .join(issue.to_string())
-        .join(log_file_name(&time.stamp, role));
+    let log = new_log(&places.logs.join(issue.to_string()), &time.stamp, role);
     let record = launcher
         .start(
             &worktree.path,
@@ -448,6 +445,20 @@ pub fn start(
         who(&record),
         env.tilde(Path::new(&record.log)),
     )))
+}
+
+/// A log path no earlier run used: `<stamp>-<role>.log`, or, when a run
+/// of the same role started in the same second (say a crashed run started
+/// again at once), `<stamp>-<role>-2.log`, `-3`, …, so each run's output
+/// stays its own.
+fn new_log(dir: &Path, stamp: &str, role: &str) -> PathBuf {
+    let mut log = dir.join(log_file_name(stamp, role));
+    let mut n = 2;
+    while log.exists() {
+        log = dir.join(log_file_name(stamp, &format!("{role}-{n}")));
+        n += 1;
+    }
+    log
 }
 
 /// One row of `run status`.
@@ -625,15 +636,18 @@ pub fn log(config: &Config, env: &RunEnv, issue: u64) -> Result<Output, Failure>
         Some(r) => PathBuf::from(&r.log),
         None => {
             let dir = places.logs.join(issue.to_string());
-            let mut logs: Vec<PathBuf> = std::fs::read_dir(&dir)
+            // The newest: by modification time, then name (stamps sort).
+            let mut logs: Vec<(Option<std::time::SystemTime>, PathBuf)> = std::fs::read_dir(&dir)
                 .into_iter()
                 .flatten()
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|x| x == "log"))
+                .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).ok(), p))
                 .collect();
             logs.sort();
             logs.pop()
+                .map(|(_, p)| p)
                 .ok_or_else(|| fail(format!("#{issue} has no run log in {}", env.tilde(&dir))))?
         }
     };

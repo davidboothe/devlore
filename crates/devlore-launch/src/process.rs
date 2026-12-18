@@ -274,7 +274,15 @@ mod tests {
             .arg("5")
             .spawn()
             .unwrap();
-        let args = command_line(child.id()).unwrap();
+        // Between fork and exec the child's command line is empty or still
+        // this process's own: poll (up to 2 s) until it has exec'd `sleep`.
+        let own = command_line(std::process::id()).unwrap_or_default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut args = command_line(child.id()).unwrap_or_default();
+        while (args.is_empty() || args == own) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            args = command_line(child.id()).unwrap_or_default();
+        }
         assert_eq!(args.last().map(String::as_str), Some("5"), "{args:?}");
         assert_eq!(process_info(child.id()).unwrap().ppid, std::process::id());
         child.kill().unwrap();

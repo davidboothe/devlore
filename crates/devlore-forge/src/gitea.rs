@@ -82,8 +82,10 @@
 //! - **Files** are `GET /contents/{path}?ref={branch}` (base64); a 404 is
 //!   `None`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
+
+use base64::Engine;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
@@ -94,6 +96,9 @@ use crate::error::{ForgeError, Result};
 use crate::forge::Forge;
 use crate::http::{HttpClient, Method};
 use crate::idempotent::{create_once, find_by_event_id};
+use crate::types::{
+    Allow, BranchInfo, BranchProtection, BranchStart, FileUrl, ProtectionSupport, RepoInfo,
+};
 use crate::types::{
     Capabilities, CheckState, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec,
     LabelsEnsured, MergeMethod, MergeResult, Milestone, MilestoneInfo, MilestoneRef, NewIssue,
@@ -152,6 +157,12 @@ impl GiteaForge {
     /// The HTTP client this handle sends through.
     pub fn http(&self) -> &HttpClient {
         &self.http
+    }
+
+    /// The Gitea's web root: the API root without `/api/v1`.
+    fn web_url(&self) -> String {
+        let base = self.http.base_url().trim_end_matches('/');
+        base.strip_suffix("/api/v1").unwrap_or(base).to_string()
     }
 
     /// `/repos/{owner}/{repo}{rest}`.
@@ -1218,6 +1229,169 @@ impl Forge for GiteaForge {
         }
     }
 
+    fn file_put(&self, branch: &str, path: &str, bytes: &[u8], message: &str) -> Result<FileUrl> {
+        let rest = crate::contents::request_path(branch, path, enc)?;
+        // The file's blob SHA when it exists: Gitea updates with PUT and it.
+        let existing = match self.get::<Value>(&rest) {
+            Ok(value) => value.get("sha").and_then(Value::as_str).map(str::to_string),
+            Err(ForgeError::NotFound { .. }) => None,
+            Err(e) => return Err(e),
+        };
+        let file = rest.split('?').next().unwrap_or(&rest).to_string();
+        let mut body = json!({
+            "content": base64::engine::general_purpose::STANDARD.encode(bytes),
+            "message": message,
+            "branch": branch,
+        });
+        let method = match existing {
+            Some(sha) => {
+                body["sha"] = json!(sha);
+                Method::Put
+            }
+            None => Method::Post,
+        };
+        let written: RawFileWritten = self.http.send_json(method, &self.path(&file), &body)?;
+        Ok(FileUrl {
+            url: format!(
+                "{}/{}/{}/raw/branch/{}/{}",
+                self.web_url(),
+                self.owner,
+                self.repo,
+                branch,
+                path
+            ),
+            commit: written.commit.sha,
+        })
+    }
+
+    fn repo_info(&self) -> Result<RepoInfo> {
+        let raw: RawRepo = self.get("")?;
+        let dependencies = match (raw.has_issues, raw.internal_tracker) {
+            (Some(false), _) => Some(false),
+            (_, Some(tracker)) => Some(tracker.enable_issue_dependencies),
+            // An external tracker: Gitea's dependencies can't be used.
+            (_, None) => Some(false),
+        };
+        Ok(RepoInfo {
+            default_branch: raw.default_branch,
+            issue_dependencies: dependencies,
+        })
+    }
+
+    fn branch_get(&self, name: &str) -> Result<Option<BranchInfo>> {
+        match self.get::<RawBranchInfo>(&format!("/branches/{}", enc(name))) {
+            Ok(b) => Ok(Some(BranchInfo {
+                name: b.name,
+                sha: b.commit.id,
+            })),
+            Err(ForgeError::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn branch_create(&self, name: &str, start: &BranchStart) -> Result<BranchInfo> {
+        let base = match start {
+            BranchStart::From(base) => base,
+            BranchStart::Orphan { .. } => {
+                return Err(ForgeError::Unsupported {
+                    what: "orphan branches: Gitea's API can't make a commit without a parent; \
+                           push one with git"
+                        .into(),
+                });
+            }
+        };
+        let created: RawBranchInfo = self.http.send_json(
+            Method::Post,
+            &self.path("/branches"),
+            &json!({ "new_branch_name": name, "old_ref_name": base }),
+        )?;
+        Ok(BranchInfo {
+            name: created.name,
+            sha: created.commit.id,
+        })
+    }
+
+    fn protection_support(&self) -> ProtectionSupport {
+        ProtectionSupport {
+            push_lists: true,
+            merge_lists: true,
+            approver_lists: true,
+            last_push_approval: false,
+            dismiss_stale: true,
+            block_on_rejected: true,
+            deletable_protected_branches: false,
+        }
+    }
+
+    fn protection_get(&self, pattern: &str) -> Result<Option<BranchProtection>> {
+        match self.get::<RawProtection>(&format!("/branch_protections/{}", enc(pattern))) {
+            Ok(raw) => Ok(Some(raw.into_protection(pattern))),
+            Err(ForgeError::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn protection_overlaps(&self, pattern: &str) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Named {
+            rule_name: String,
+        }
+        let all: Vec<Named> = self.get_all("/branch_protections")?;
+        Ok(all
+            .into_iter()
+            .map(|r| r.rule_name)
+            .filter(|other| devlore_core::protect::gitea_rules_overlap(pattern, other))
+            .collect())
+    }
+
+    fn protection_apply(&self, rules: &[BranchProtection]) -> Result<()> {
+        for rule in rules {
+            // Never let devlore's rule and another one fight over a branch:
+            // Gitea applies only one of them.
+            let others = self.protection_overlaps(&rule.pattern)?;
+            if !others.is_empty() {
+                return Err(ForgeError::Conflict {
+                    message: format!(
+                        "protection rule(s) {} also match `{}`, and Gitea applies one rule per \
+                         branch",
+                        others.join(", "),
+                        rule.pattern
+                    ),
+                });
+            }
+            let mut body = protection_body(rule);
+            let path = format!("/branch_protections/{}", enc(&rule.pattern));
+            match self.get::<Value>(&path) {
+                Ok(_) => self.send_body(Method::Patch, &path, &body)?,
+                Err(ForgeError::NotFound { .. }) => {
+                    body["rule_name"] = json!(rule.pattern);
+                    match self.send_body(Method::Post, "/branch_protections", &body) {
+                        Ok(()) => {}
+                        // Created by a run that was interrupted after the
+                        // POST: set it as asked.
+                        Err(ForgeError::Rejected { .. }) | Err(ForgeError::Server { .. })
+                            if self.get::<Value>(&path).is_ok() =>
+                        {
+                            body.as_object_mut().map(|o| o.remove("rule_name"));
+                            self.send_body(Method::Patch, &path, &body)?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn labels(&self) -> Result<Vec<LabelSpec>> {
+        Ok(self
+            .repo_labels()?
+            .into_iter()
+            .map(|l| LabelSpec::new(l.name, &l.color, l.description.unwrap_or_default()))
+            .collect())
+    }
+
     fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<LabelsEnsured> {
         let existing = self.repo_labels()?;
         let mut result = LabelsEnsured::default();
@@ -1258,7 +1432,208 @@ impl Forge for GiteaForge {
     }
 }
 
+/// A Gitea team in a whitelist, kept as `team:<name>` among the logins.
+const TEAM: &str = "team:";
+
+/// A Gitea whitelist (users and teams) as an [`Allow`] list.
+fn allow_list(users: &[String], teams: &[String]) -> BTreeSet<String> {
+    users
+        .iter()
+        .map(|u| u.to_lowercase())
+        .chain(teams.iter().map(|t| format!("{TEAM}{t}")))
+        .collect()
+}
+
+/// An [`Allow`] list back as Gitea's users and teams.
+fn split_list(set: &BTreeSet<String>) -> (Vec<String>, Vec<String>) {
+    let (teams, users): (Vec<&String>, Vec<&String>) =
+        set.iter().partition(|s| s.starts_with(TEAM));
+    (
+        users.into_iter().cloned().collect(),
+        teams
+            .into_iter()
+            .map(|t| t.trim_start_matches(TEAM).to_string())
+            .collect(),
+    )
+}
+
+/// The protection fields devlore writes (PATCH leaves the rest alone).
+fn protection_body(rule: &BranchProtection) -> Value {
+    let mut body = json!({
+        "required_approvals": rule.required_approvals,
+        "dismiss_stale_approvals": rule.dismiss_stale_approvals,
+        "block_on_rejected_reviews": rule.block_on_rejected_reviews,
+        "block_on_codeowner_reviews": rule.require_code_owner_review,
+        "enable_force_push": rule.allow_force_push,
+    });
+    match &rule.push {
+        Allow::Anyone => {
+            body["enable_push"] = json!(true);
+            body["enable_push_whitelist"] = json!(false);
+        }
+        Allow::Only(set) if set.is_empty() => {
+            body["enable_push"] = json!(false);
+            body["enable_push_whitelist"] = json!(false);
+        }
+        Allow::Only(set) => {
+            let (users, teams) = split_list(set);
+            body["enable_push"] = json!(true);
+            body["enable_push_whitelist"] = json!(true);
+            body["push_whitelist_usernames"] = json!(users);
+            body["push_whitelist_teams"] = json!(teams);
+        }
+    }
+    match &rule.merge {
+        Allow::Anyone => body["enable_merge_whitelist"] = json!(false),
+        Allow::Only(set) => {
+            let (users, teams) = split_list(set);
+            body["enable_merge_whitelist"] = json!(true);
+            body["merge_whitelist_usernames"] = json!(users);
+            body["merge_whitelist_teams"] = json!(teams);
+        }
+    }
+    match &rule.approvers {
+        Allow::Anyone => body["enable_approvals_whitelist"] = json!(false),
+        Allow::Only(set) => {
+            let (users, teams) = split_list(set);
+            body["enable_approvals_whitelist"] = json!(true);
+            body["approvals_whitelist_username"] = json!(users);
+            body["approvals_whitelist_teams"] = json!(teams);
+        }
+    }
+    let (users, teams) = split_list(&rule.bypass);
+    body["enable_bypass_allowlist"] = json!(!rule.bypass.is_empty());
+    body["bypass_allowlist_usernames"] = json!(users);
+    body["bypass_allowlist_teams"] = json!(teams);
+    body
+}
+
 // Gitea's JSON, as much of it as devlore reads.
+
+#[derive(Debug, Deserialize)]
+struct RawTracker {
+    #[serde(default)]
+    enable_issue_dependencies: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRepo {
+    default_branch: String,
+    #[serde(default)]
+    has_issues: Option<bool>,
+    #[serde(default)]
+    internal_tracker: Option<RawTracker>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCommitId {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBranchInfo {
+    name: String,
+    commit: RawCommitId,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCommitSha {
+    sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFileWritten {
+    commit: RawCommitSha,
+}
+
+/// A list that may be `null`.
+fn list<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawProtection {
+    enable_push: bool,
+    enable_push_whitelist: bool,
+    #[serde(deserialize_with = "list")]
+    push_whitelist_usernames: Vec<String>,
+    #[serde(deserialize_with = "list")]
+    push_whitelist_teams: Vec<String>,
+    enable_force_push: bool,
+    enable_merge_whitelist: bool,
+    #[serde(deserialize_with = "list")]
+    merge_whitelist_usernames: Vec<String>,
+    #[serde(deserialize_with = "list")]
+    merge_whitelist_teams: Vec<String>,
+    required_approvals: u32,
+    enable_approvals_whitelist: bool,
+    #[serde(deserialize_with = "list")]
+    approvals_whitelist_username: Vec<String>,
+    #[serde(deserialize_with = "list")]
+    approvals_whitelist_teams: Vec<String>,
+    dismiss_stale_approvals: bool,
+    block_on_rejected_reviews: bool,
+    block_on_codeowner_reviews: bool,
+    enable_bypass_allowlist: bool,
+    #[serde(deserialize_with = "list")]
+    bypass_allowlist_usernames: Vec<String>,
+    #[serde(deserialize_with = "list")]
+    bypass_allowlist_teams: Vec<String>,
+}
+
+impl RawProtection {
+    fn into_protection(self, pattern: &str) -> BranchProtection {
+        let push = if !self.enable_push {
+            Allow::no_one()
+        } else if self.enable_push_whitelist {
+            Allow::Only(allow_list(
+                &self.push_whitelist_usernames,
+                &self.push_whitelist_teams,
+            ))
+        } else {
+            Allow::Anyone
+        };
+        let only = |on: bool, users: &[String], teams: &[String]| {
+            if on {
+                Allow::Only(allow_list(users, teams))
+            } else {
+                Allow::Anyone
+            }
+        };
+        BranchProtection {
+            pattern: pattern.to_string(),
+            push,
+            merge: only(
+                self.enable_merge_whitelist,
+                &self.merge_whitelist_usernames,
+                &self.merge_whitelist_teams,
+            ),
+            required_approvals: self.required_approvals,
+            approvers: only(
+                self.enable_approvals_whitelist,
+                &self.approvals_whitelist_username,
+                &self.approvals_whitelist_teams,
+            ),
+            dismiss_stale_approvals: self.dismiss_stale_approvals,
+            block_on_rejected_reviews: self.block_on_rejected_reviews,
+            require_last_push_approval: false,
+            require_code_owner_review: self.block_on_codeowner_reviews,
+            allow_force_push: self.enable_force_push,
+            allow_deletion: false,
+            bypass: if self.enable_bypass_allowlist {
+                allow_list(
+                    &self.bypass_allowlist_usernames,
+                    &self.bypass_allowlist_teams,
+                )
+            } else {
+                BTreeSet::new()
+            },
+            // A Gitea rule is named after its pattern.
+            covers_pattern: true,
+        }
+    }
+}
 
 /// A string that may be `null` or missing: both read as empty.
 fn nullable<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {

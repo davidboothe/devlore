@@ -7,6 +7,9 @@ Take work from an idea to a merged pull request
 Usage: devlore <COMMAND>
 
 Commands:
+  init        Install devlore into this project: config, skill stubs, agent wrappers, permissions and .gitignore
+  forge       Prepare the forge: labels, assets branch, token checks, protection
+  doctor      Check the binary, config, stubs, tokens, forge, agents and events, and say what to fix
   auth        Store and check forge tokens
   config      Show, query and check the resolved config
   skill       Show bundled skills, or load one with config values filled in

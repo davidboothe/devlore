@@ -10,6 +10,7 @@ use super::*;
 use crate::comment::ActorHeader;
 use crate::http::{Reply, RetryPolicy, ScriptedTransport, Token};
 use crate::types::NewInlineComment;
+use crate::types::{Allow, BranchProtection, BranchStart};
 use devlore_core::event::{Event, EventKind};
 
 const API: &str = "http://gitea.test/api/v1";
@@ -2043,5 +2044,249 @@ fn file_get_on_a_directory_or_a_symlink_is_invalid() {
         gitea.file_get("main", "/abs"),
         Err(ForgeError::Invalid { .. })
     ));
+    script.assert_done();
+}
+
+// Issue #13: repository settings, branches, file writes and protection.
+
+#[test]
+fn repo_info_reads_the_dependency_setting() {
+    let script = Arc::new(ScriptedTransport::new());
+    script.expect(
+        Method::Get,
+        "/api/v1/repos/o/r",
+        Reply::json(
+            200,
+            json!({ "default_branch": "main", "has_issues": true,
+                    "internal_tracker": { "enable_issue_dependencies": false } }),
+        ),
+    );
+    let info = forge(&script).repo_info().unwrap();
+    assert_eq!(info.default_branch, "main");
+    assert_eq!(info.issue_dependencies, Some(false));
+    script.assert_done();
+}
+
+#[test]
+fn branch_get_of_a_missing_branch_is_none_and_create_posts_from_the_base() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branches/milestone%2Fv1",
+            Reply::json(404, json!({ "message": "not found" })),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/branches",
+            Reply::json(
+                201,
+                json!({ "name": "milestone/v1", "commit": { "id": SHA } }),
+            ),
+        );
+    let f = forge(&script);
+    assert_eq!(f.branch_get("milestone/v1").unwrap(), None);
+    let made = f
+        .branch_create("milestone/v1", &BranchStart::From("main".into()))
+        .unwrap();
+    assert_eq!(made.sha, SHA);
+    let sent = sent_json(&script, 1);
+    assert_eq!(
+        sent,
+        json!({ "new_branch_name": "milestone/v1", "old_ref_name": "main" })
+    );
+    script.assert_done();
+}
+
+#[test]
+fn an_orphan_branch_is_unsupported_without_a_request() {
+    let script = Arc::new(ScriptedTransport::new());
+    let err = forge(&script)
+        .branch_create(
+            "devlore-assets",
+            &BranchStart::Orphan {
+                files: vec![("README.md".into(), b"x".to_vec())],
+                message: "m".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, ForgeError::Unsupported { .. }), "{err:?}");
+    assert!(script.requests().is_empty());
+}
+
+#[test]
+fn file_put_creates_with_post_and_replaces_with_put_and_the_blob_sha() {
+    let script = Arc::new(ScriptedTransport::new());
+    let written = json!({ "content": { "sha": "b2" }, "commit": { "sha": SHA } });
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/contents/issues/4/a.png?ref=devlore-assets",
+            Reply::json(404, json!({ "message": "not found" })),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/contents/issues/4/a.png",
+            Reply::json(201, written.clone()),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/contents/issues/4/a.png?ref=devlore-assets",
+            Reply::json(200, json!({ "type": "file", "sha": "b1" })),
+        )
+        .expect(
+            Method::Put,
+            "/api/v1/repos/o/r/contents/issues/4/a.png",
+            Reply::json(200, written),
+        );
+    let f = forge(&script);
+    let url = f
+        .file_put("devlore-assets", "issues/4/a.png", b"png", "add")
+        .unwrap();
+    assert_eq!(
+        url.url,
+        "http://gitea.test/o/r/raw/branch/devlore-assets/issues/4/a.png"
+    );
+    assert_eq!(url.commit, SHA);
+    let sent = sent_json(&script, 1);
+    assert_eq!(sent["branch"], "devlore-assets");
+    assert_eq!(sent["content"], "cG5n");
+    assert!(sent.get("sha").is_none());
+    f.file_put("devlore-assets", "issues/4/a.png", b"png", "again")
+        .unwrap();
+    assert_eq!(sent_json(&script, 3)["sha"], "b1");
+    script.assert_done();
+}
+
+/// A protection rule as Gitea 28.4.0 returns it (recorded live).
+fn protection_json() -> Value {
+    json!({
+        "branch_name": "", "rule_name": "main", "priority": 1,
+        "enable_push": false, "enable_push_whitelist": false, "push_whitelist_usernames": [],
+        "push_whitelist_teams": [], "enable_force_push": false,
+        "enable_merge_whitelist": true, "merge_whitelist_usernames": ["david", "agent"],
+        "merge_whitelist_teams": [], "enable_bypass_allowlist": false,
+        "bypass_allowlist_usernames": [], "bypass_allowlist_teams": [],
+        "required_approvals": 0, "enable_approvals_whitelist": false,
+        "approvals_whitelist_username": [], "approvals_whitelist_teams": [],
+        "block_on_rejected_reviews": false, "dismiss_stale_approvals": false,
+        "status_check_contexts": null
+    })
+}
+
+#[test]
+fn protection_get_maps_whitelists_and_a_missing_rule_is_none() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branch_protections/main",
+            Reply::json(200, protection_json()),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branch_protections/milestone%2F%2A",
+            Reply::json(404, json!({ "message": "not found" })),
+        );
+    let f = forge(&script);
+    let p = f.protection_get("main").unwrap().unwrap();
+    assert_eq!(p.push, Allow::no_one());
+    assert_eq!(p.merge, Allow::only(["david", "agent"]));
+    assert_eq!(p.approvers, Allow::Anyone);
+    assert!(!p.allow_force_push && !p.allow_deletion);
+    assert_eq!(f.protection_get("milestone/*").unwrap(), None);
+    script.assert_done();
+}
+
+#[test]
+fn protection_apply_creates_a_missing_rule_and_patches_an_existing_one() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branch_protections?limit=50",
+            Reply::json(200, json!([])),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branch_protections/main",
+            Reply::json(404, json!({ "message": "not found" })),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/branch_protections",
+            Reply::json(201, protection_json()),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branch_protections?limit=50",
+            Reply::json(
+                200,
+                json!([{ "rule_name": "main" }, { "rule_name": "milestone/*" }]),
+            ),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branch_protections/milestone%2F%2A",
+            Reply::json(200, protection_json()),
+        )
+        .expect(
+            Method::Patch,
+            "/api/v1/repos/o/r/branch_protections/milestone%2F%2A",
+            Reply::json(200, protection_json()),
+        );
+    let mut main = BranchProtection::none("main");
+    main.push = Allow::no_one();
+    main.merge = Allow::only(["david"]);
+    main.approvers = Allow::only(["david"]);
+    main.required_approvals = 1;
+    main.allow_force_push = false;
+    let mut milestone = BranchProtection::none("milestone/*");
+    milestone.push = Allow::only(["agent", "david"]);
+    milestone.merge = Allow::only(["agent", "david"]);
+    forge(&script).protection_apply(&[main, milestone]).unwrap();
+    let created = sent_json(&script, 2);
+    assert_eq!(created["rule_name"], "main");
+    assert_eq!(created["enable_push"], false);
+    assert_eq!(created["enable_merge_whitelist"], true);
+    assert_eq!(created["merge_whitelist_usernames"], json!(["david"]));
+    assert_eq!(created["enable_approvals_whitelist"], true);
+    assert_eq!(created["required_approvals"], 1);
+    let patched = sent_json(&script, 5);
+    assert!(patched.get("rule_name").is_none());
+    assert_eq!(patched["enable_push_whitelist"], true);
+    assert_eq!(
+        patched["push_whitelist_usernames"],
+        json!(["agent", "david"])
+    );
+    assert_eq!(patched["enable_approvals_whitelist"], false);
+    script.assert_done();
+}
+
+#[test]
+fn protection_apply_refuses_when_another_rule_matches_the_same_branches() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branch_protections?limit=50",
+            Reply::json(
+                200,
+                json!([{ "rule_name": "ma*" }, { "rule_name": "release" }]),
+            ),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/branch_protections?limit=50",
+            Reply::json(200, json!([{ "rule_name": "ma*" }])),
+        );
+    let f = forge(&script);
+    assert_eq!(f.protection_overlaps("main").unwrap(), ["ma*"]);
+    let err = f
+        .protection_apply(&[BranchProtection::none("main")])
+        .unwrap_err();
+    assert!(matches!(err, ForgeError::Conflict { .. }), "{err:?}");
+    // Nothing was written.
+    assert!(script.requests().iter().all(|r| r.method == Method::Get));
     script.assert_done();
 }

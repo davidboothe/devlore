@@ -4,6 +4,7 @@
 use std::fmt;
 
 pub use devlore_core::config::model::MergeMethod;
+pub use devlore_core::protect::{Allow, BranchProtection, ProtectionSupport};
 
 use crate::error::{ForgeError, Result};
 
@@ -364,6 +365,50 @@ pub struct CheckStatus {
     /// The status context or check name, e.g. `ci/test`.
     pub name: String,
     pub state: CheckState,
+}
+
+/// The repository, as [`Forge::repo_info`](crate::Forge::repo_info) reads
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoInfo {
+    /// The default branch, e.g. `main`.
+    pub default_branch: String,
+    /// Whether issue dependencies are enabled: `Some(false)` on a Gitea
+    /// repository with "Enable issue dependencies" off (or issues off),
+    /// `None` where they are always on (GitHub).
+    pub issue_dependencies: Option<bool>,
+}
+
+/// A branch and its head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchInfo {
+    pub name: String,
+    /// The head commit SHA.
+    pub sha: String,
+}
+
+/// Where [`Forge::branch_create`](crate::Forge::branch_create) starts a
+/// branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchStart {
+    /// At another branch's head.
+    From(String),
+    /// An orphan branch: one commit with no parent holding `files` (path,
+    /// bytes), so it shares no history with any other branch (the assets
+    /// branch, ADR 0010).
+    Orphan {
+        files: Vec<(String, Vec<u8>)>,
+        message: String,
+    },
+}
+
+/// A file [`Forge::file_put`](crate::Forge::file_put) wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileUrl {
+    /// The link that shows the file's raw bytes (forge.md, "Assets").
+    pub url: String,
+    /// The commit that wrote it.
+    pub commit: String,
 }
 
 /// What a backend can do natively. The contract suite reads these to know

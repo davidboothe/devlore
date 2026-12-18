@@ -1,0 +1,24 @@
+---
+source: crates/devlore/tests/init_cli.rs
+expression: "format!(\"$ devlore init --preset webapp-nuxt --yes\\n{text}\")"
+---
+$ devlore init --preset webapp-nuxt --yes
+Forge         gitea  http://fynix-dev:3000  Fynix/example   (from git remote origin)
+Preset        webapp-nuxt
+Identities    agent: agent   reviewer: reviewer
+
+Writing
+  + .devlore/config.yaml
+  + .agents/skills/devlore-spec/SKILL.md
+  + .agents/skills/devlore-build/SKILL.md
+  + .agents/skills/devlore-milestone/SKILL.md
+  ~ .claude/skills -> ../.agents/skills
+  + .claude/agents/devlore-reviewer.md
+  + .claude/agents/devlore-spec-reviewer.md
+  ~ .claude/settings.json            (added Bash(devlore:*))
+  ~ .gitignore                       (added .devlore/config.local.yaml)
+
+Codex has no project permissions file devlore can write: allow `devlore` commands in Codex's own approval settings by hand.
+
+Forge setup was not run. Run it next:
+  devlore forge setup

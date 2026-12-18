@@ -62,6 +62,8 @@ devlore pr merge <pr> --head <head>
 
 with `<pr>` and `<head>` from the action. devlore checks every gate again and merges at that head only. If it refuses, ask `next` again. If `next` then asks to merge the same PR at the same head again, the refusal still stands: don't retry, stop and report the refusal.
 
+If the forge itself refused the merge (`Refused: the forge won't merge it`) because the branch is protected, the forge needs the human's own approval given on the forge: a chat approval satisfies devlore's gates, not the forge's. Tell the human to approve the PR natively on the forge, with the link devlore printed, and stop. When they say it's done, run the merge again.
+
 ### `wait`
 
 devlore is waiting on something outside your control (`"on"`: CI or the forge). Sleep about a minute, then ask `next` again.

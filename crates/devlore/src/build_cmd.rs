@@ -291,13 +291,26 @@ pub fn gather(
             )));
         }
     }
-    let policy_warning = (!has_file && config.identities.is_some()).then(|| {
-        format!(
+    let no_identities = policy_config
+        .identities
+        .as_ref()
+        .is_none_or(|ids| ids.is_empty());
+    let policy_warning = if !has_file && config.identities.is_some() {
+        Some(format!(
             "warning: {policy_branch} has no {CONFIG_PATH}: merge rules, required checks and \
              QA fall back to devlore's defaults (every merge needs a human, no required \
              checks), and devlore identities are taken from this worktree's config\n"
-        )
-    });
+        ))
+    } else if has_file && no_identities {
+        // Without identities on the target branch, no agent event counts.
+        Some(format!(
+            "warning: {policy_branch}'s {CONFIG_PATH} has no identities: every devlore \
+             event from an agent is ignored until it names them (identities.agent, \
+             identities.reviewer)\n"
+        ))
+    } else {
+        None
+    };
     let bootstrap = (!has_file).then(|| policy_branch.clone());
     let (pr_comments, reviews) = match &pr {
         Some(p) => (
@@ -453,12 +466,33 @@ pub fn gather_pr(
     }
 }
 
+/// What to do when the forge refuses a merge that devlore's gates allowed:
+/// on a protected branch (`devlore forge protect`) the forge itself needs
+/// the human's native approval of the head, which a chat approval can't
+/// give.
+fn protected_merge_hint(config: &Config, base: &str, pr: u64, url: &str) -> String {
+    let human = config
+        .human
+        .as_ref()
+        .and_then(|h| h.user.as_deref())
+        .map_or_else(|| "the human".to_string(), |u| format!("`{u}`"));
+    // `forge.url` may carry a user name or token: never print them.
+    let url = crate::forge_cmd::redact(url);
+    format!(
+        "If {base} is protected (`devlore forge protect`), the forge only merges once a human \
+         approved this head on the forge itself: an approval recorded in chat (`devlore pr \
+         approve`) satisfies devlore's gate, not the forge's. Ask {human} to approve PR #{pr} \
+         natively at {url} (the forge's own review approval), then run `devlore pr merge {pr}` \
+         again.\n"
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Writing.
 
 /// The label spec for a stage: color and description from `labels.<name>`
 /// in config when set, else devlore's defaults.
-fn stage_label_spec(config: &Config, stage: Stage) -> LabelSpec {
+pub fn stage_label_spec(config: &Config, stage: Stage) -> LabelSpec {
     let name = stage.label();
     let color = match stage {
         Stage::Spec => "c5def5",
@@ -1606,10 +1640,11 @@ pub fn pr_merge(
                 success: false,
             });
         }
-        Err(ForgeError::NotMergeable { message }) => {
+        Err(ForgeError::NotMergeable { message } | ForgeError::Forbidden { message }) => {
             stdout.push_str(&format!(
                 "Refused: the forge won't merge it: {message}; nothing was merged.\n"
             ));
+            stdout.push_str(&protected_merge_hint(config, &info.base, pr, &info.url));
             return Ok(Output {
                 stdout,
                 stderr,
@@ -1634,6 +1669,46 @@ pub fn pr_merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_merge_names_the_humans_native_approval_as_the_remedy() {
+        let config = Config {
+            human: Some(devlore_core::config::model::Human {
+                user: Some("david".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let hint = protected_merge_hint(&config, "main", 57, "http://h/o/r/pulls/57");
+        assert!(
+            hint.contains("approval recorded in chat (`devlore pr approve`)"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("Ask `david` to approve PR #57 natively at http://h/o/r/pulls/57"),
+            "{hint}"
+        );
+        assert!(hint.contains("`devlore pr merge 57`"), "{hint}");
+        let anyone = protected_merge_hint(&Config::default(), "main", 1, "#1");
+        assert!(anyone.contains("natively at #1 "), "{anyone}");
+        assert!(anyone.contains("Ask the human to approve"), "{anyone}");
+    }
+
+    #[test]
+    fn a_refused_merge_hint_never_shows_credentials_from_the_forge_url() {
+        let hint = protected_merge_hint(
+            &Config::default(),
+            "main",
+            57,
+            "https://david:t0kenS3cret@gitea.test/o/r/pulls/57",
+        );
+        assert!(!hint.contains("t0kenS3cret"), "{hint}");
+        assert!(!hint.contains("david:"), "{hint}");
+        assert!(
+            hint.contains("natively at https://gitea.test/o/r/pulls/57 "),
+            "{hint}"
+        );
+    }
 
     #[test]
     fn the_issue_is_read_from_the_closes_line() {

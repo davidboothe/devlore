@@ -33,8 +33,8 @@ use crate::comment::{ActorHeader, NewComment, new_event_id};
 use crate::error::{ForgeError, Result};
 use crate::forge::Forge;
 use crate::types::{
-    CheckState, IssueState, LabelSpec, MergeMethod, NewInlineComment, NewIssue, NewPr, NewReview,
-    PrState, ReviewState,
+    Allow, BranchProtection, BranchStart, CheckState, IssueState, LabelSpec, MergeMethod,
+    NewInlineComment, NewIssue, NewPr, NewReview, PrState, ReviewState,
 };
 
 /// Which identity a fixture hook acts as.
@@ -102,6 +102,16 @@ pub trait ContractFixture {
                 .comment_create(n, &NewComment::plain(body.clone()))?;
         }
         Ok(())
+    }
+
+    /// Whether branches `a` and `b` share any commit (issue #13, AC8).
+    fn shares_history(&self, a: &str, b: &str) -> Result<bool>;
+
+    /// A handle with admin rights on the repository, for protection
+    /// (`None` when the fixture has none: the protection checks are then
+    /// skipped).
+    fn admin(&self) -> Option<&Self::Forge> {
+        None
     }
 
     /// A unique name starting with `prefix`.
@@ -535,6 +545,166 @@ pub fn own_permission_allows_writes<X: ContractFixture>(fx: &X) {
     }
 }
 
+/// Issue #13, AC8: an orphan branch made with [`BranchStart::Orphan`]
+/// holds its files and shares no history with the default branch. A
+/// backend that can't make orphans (Gitea: `forge setup` pushes one with
+/// git instead) answers `Unsupported` and writes nothing.
+pub fn orphan_branch_shares_no_history<X: ContractFixture>(fx: &X) {
+    let agent = fx.agent();
+    let name = fx.unique("contract-assets");
+    let start = BranchStart::Orphan {
+        files: vec![("README.md".into(), b"assets\n".to_vec())],
+        message: "contract: orphan".into(),
+    };
+    match agent.branch_create(&name, &start) {
+        Err(ForgeError::Unsupported { .. }) => {
+            assert_eq!(ok("branch_get", agent.branch_get(&name)), None);
+            return;
+        }
+        Err(e) => panic!("branch_create: {e}"),
+        Ok(info) => assert_eq!(info.name, name),
+    }
+    let got = ok("branch_get", agent.branch_get(&name)).expect("the branch exists");
+    assert_eq!(
+        ok("file_get", agent.file_get(&name, "README.md")).as_deref(),
+        Some("assets\n")
+    );
+    assert!(!got.sha.is_empty());
+    assert!(
+        !ok(
+            "shares_history",
+            fx.shares_history(&name, &fx.base_branch())
+        ),
+        "{name} shares history with {}",
+        fx.base_branch()
+    );
+    assert!(matches!(
+        agent.branch_create(&name, &start),
+        Err(ForgeError::Rejected { .. })
+    ));
+}
+
+/// Issue #13: a branch made from another starts at its head and shares
+/// its history; `branch_get` of a missing branch is `None`.
+pub fn branch_create_from_base<X: ContractFixture>(fx: &X) {
+    let agent = fx.agent();
+    let base = ok("branch_get", agent.branch_get(&fx.base_branch())).expect("base exists");
+    let name = fx.unique("contract/from");
+    let made = ok(
+        "branch_create",
+        agent.branch_create(&name, &BranchStart::From(fx.base_branch())),
+    );
+    assert_eq!(made.sha, base.sha);
+    assert!(ok(
+        "shares_history",
+        fx.shares_history(&name, &fx.base_branch())
+    ));
+    assert_eq!(
+        ok("branch_get", agent.branch_get(&fx.unique("contract/none"))),
+        None
+    );
+}
+
+/// Issue #13: `labels` reads back what `labels_ensure` wrote, colors
+/// normalized (`doctor` compares them without writing).
+pub fn labels_read_back<X: ContractFixture>(fx: &X) {
+    let agent = fx.agent();
+    let spec = LabelSpec::new(
+        format!("contract/{}", fx.unique("read")),
+        "#5319E7",
+        "contract: read back",
+    );
+    ok(
+        "labels_ensure",
+        agent.labels_ensure(std::slice::from_ref(&spec)),
+    );
+    let all = ok("labels", agent.labels());
+    assert!(all.contains(&spec), "{spec:?} not in {all:?}");
+}
+
+/// Issue #13: `file_put` creates a file and then replaces it, and
+/// `file_get` reads each version.
+pub fn file_put_creates_and_replaces<X: ContractFixture>(fx: &X) {
+    let branch = ok("make_branch_with_commit", fx.make_branch_with_commit());
+    let agent = fx.agent();
+    let path = format!("contract/{}.md", fx.unique("put"));
+    let first = ok(
+        "file_put",
+        agent.file_put(&branch.branch, &path, b"one\n", "contract: put"),
+    );
+    assert!(
+        !first.commit.is_empty() && first.url.contains(&path),
+        "{first:?}"
+    );
+    assert_eq!(
+        ok("file_get", agent.file_get(&branch.branch, &path)).as_deref(),
+        Some("one\n")
+    );
+    ok(
+        "file_put again",
+        agent.file_put(&branch.branch, &path, b"two\n", "contract: put again"),
+    );
+    assert_eq!(
+        ok("file_get", agent.file_get(&branch.branch, &path)).as_deref(),
+        Some("two\n")
+    );
+}
+
+/// Issue #13: protection written by an admin reads back as written
+/// (after [`BranchProtection::fit`]), writing it again is harmless, and
+/// the agent identity (not an admin) can't change it.
+pub fn protection_round_trips<X: ContractFixture>(fx: &X) {
+    let Some(admin) = fx.admin() else {
+        return;
+    };
+    let agent_login = login(fx.agent()).to_lowercase();
+    let admin_login = login(admin).to_lowercase();
+    let pattern = fx.unique("contract-protected");
+    let rule = BranchProtection {
+        pattern: pattern.clone(),
+        push: Allow::no_one(),
+        merge: Allow::only([admin_login.as_str()]),
+        required_approvals: 1,
+        approvers: Allow::only([admin_login.as_str()]),
+        dismiss_stale_approvals: true,
+        block_on_rejected_reviews: true,
+        require_last_push_approval: true,
+        require_code_owner_review: false,
+        allow_force_push: false,
+        allow_deletion: false,
+        bypass: Default::default(),
+        covers_pattern: true,
+    }
+    .fit(&admin.protection_support());
+    assert_eq!(ok("protection_get", admin.protection_get(&pattern)), None);
+    ok(
+        "protection_apply",
+        admin.protection_apply(std::slice::from_ref(&rule)),
+    );
+    assert_eq!(
+        ok("protection_get", admin.protection_get(&pattern)).as_ref(),
+        Some(&rule)
+    );
+    ok(
+        "protection_apply again",
+        admin.protection_apply(std::slice::from_ref(&rule)),
+    );
+    assert_eq!(
+        ok("protection_get", admin.protection_get(&pattern)).as_ref(),
+        Some(&rule)
+    );
+    let mut looser = rule.clone();
+    looser.merge = Allow::only([admin_login.as_str(), agent_login.as_str()]);
+    assert!(
+        fx.agent().protection_apply(&[looser]).is_err(),
+        "the agent identity changed protection"
+    );
+    assert_eq!(
+        ok("protection_get", admin.protection_get(&pattern)).as_ref(),
+        Some(&rule)
+    );
+}
+
 #[cfg(feature = "fake")]
 pub use fake_fixture::FakeFixture;
 
@@ -551,6 +721,7 @@ mod fake_fixture {
         pub hub: FakeHub,
         agent: FakeForge,
         reviewer: FakeForge,
+        admin: FakeForge,
         milestone: u64,
     }
 
@@ -575,9 +746,11 @@ mod fake_fixture {
             let milestone = hub.create_milestone("contract", "devlore contract suite");
             hub.set_permission("agent", Permission::Write);
             hub.set_permission("reviewer", Permission::Write);
+            hub.set_permission("david", Permission::Admin);
             FakeFixture {
                 agent: hub.login("agent"),
                 reviewer: hub.login("reviewer"),
+                admin: hub.login("david"),
                 hub,
                 milestone,
             }
@@ -636,6 +809,14 @@ mod fake_fixture {
                 CommentFault::BadGateway => FakeFault::ServerErrorBeforeAccept(502),
             });
             Ok(())
+        }
+
+        fn shares_history(&self, a: &str, b: &str) -> Result<bool> {
+            Ok(self.hub.shares_history(a, b))
+        }
+
+        fn admin(&self) -> Option<&FakeForge> {
+            Some(&self.admin)
         }
     }
 }

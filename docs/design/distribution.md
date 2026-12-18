@@ -38,14 +38,16 @@ devlore init --preset webapp-nuxt
 
 `devlore init` is interactive by default (with flags for every answer, so agents and scripts can run it non-interactively). It:
 
-1. **Writes `.devlore/config.yaml`**: the preset, the forge kind, URL and repo (detected from `git remote`), and identities.
-2. **Installs skill stubs** into `.agents/skills/devlore-*/SKILL.md`, which Codex and other agents read, and links `.claude/skills` to the same folder for Claude Code, as content-planner already does. If `.claude/skills` is already a real folder, it links each devlore skill individually instead.
-3. **Generates agent wrappers** for roles that run as Claude Code sub-agents (`.claude/agents/devlore-<role>.md`), with each role's tool restrictions.
-4. **Adds permissions**: `Bash(devlore:*)` to `.claude/settings.json`, merged into the existing file, never overwriting it. Codex's equivalent is to be confirmed when we build this. Because every forge, worktree and agent launch goes through devlore, this one rule covers the whole workflow, and devlore's own gates keep it safe.
+1. **Writes `.devlore/config.yaml`**: the preset, the forge kind, URL and repo (detected from `git remote origin`), identities, and `devlore: ">=<this binary's major.minor>"`. It never asks for or writes a token: tokens go in with `devlore auth set`. An existing config is never rewritten.
+2. **Installs skill stubs** into `.agents/skills/devlore-*/SKILL.md`, which Codex and other agents read, and links `.claude/skills` to the same folder for Claude Code, as content-planner already does. If `.claude/skills` is already a real folder, it links each devlore skill individually instead (`.claude/skills/devlore-spec -> ../../.agents/skills/devlore-spec`).
+3. **Generates agent wrappers** for roles that run as Claude Code sub-agents (`.claude/agents/devlore-<role>.md`; the stub set names `reviewer` and `spec-reviewer`), with each role's tool restrictions: `Bash, Read, Grep, Glob`, no file edits. A wrapper only tells the sub-agent to run `devlore role show <role>` and follow it.
+4. **Adds permissions**: `Bash(devlore:*)` to `.claude/settings.json`, merged into the existing file as a text edit: the rule is appended to `permissions.allow` and every other key, value and the order stay as they were. A file that isn't a JSON object is left alone and reported. **Codex:** no Codex permissions file could be confirmed when this was built, so `init` prints that `devlore` commands have to be allowed in Codex's own approval settings by hand. Because every forge, worktree and agent launch goes through devlore, this one rule covers the whole workflow, and devlore's own gates keep it safe.
 5. **Adds `.devlore/config.local.yaml` to `.gitignore`.**
-6. **Offers `devlore forge setup`** (below).
+6. **Offers `devlore forge setup`** (below): interactively it asks; with `--yes` it only prints the command, unless `--forge-setup` is given.
 
-Everything `init` writes goes in one commit-ready change, and `devlore init` run again is safe: it updates what it owns and leaves everything else alone.
+Everything `init` writes goes in one commit-ready change, and `devlore init` run again is safe: it updates what it owns and leaves everything else alone. A file `init` owns carries the `<!-- devlore:stub v<n> -->` marker; a file without it is never overwritten (it's reported), and `init` never deletes a file. A stub or wrapper from a newer stub set than the binary's is left alone too (an older binary never downgrades it). `init` never writes through a link (a `.claude` that links elsewhere, say) or to a path that resolves outside the repository: it reports the file as not written and exits 1. Every write goes to a temporary file in the same folder first and is then renamed into place. A second run with nothing to change prints `Everything is up to date. 0 files changed.`
+
+`init` is interactive by default, with a flag for every answer: `--preset`, `--forge-kind`, `--forge-url`, `--repo`, `--agent-user`, `--reviewer-user`. With `--yes`, any answer not given takes its default (the remote's forge, a preset guessed from `package.json`, `agent` and `reviewer` on Gitea), and a missing required answer (no remote and no `--repo`; GitHub's machine account) is an error before anything is written.
 
 ### Skill stubs: the content comes from the binary
 
@@ -70,26 +72,57 @@ Why stubs instead of copying the full skills into each repo:
 
 The cost is one extra command per skill run, and the full text isn't browsable in the project repo; `devlore skill show <name>` prints it for reading.
 
-Stubs change rarely (only when a skill is added, removed or renamed, or its description changes). When the binary has a newer stub set than the project, devlore prints a one-line notice to run `devlore init --refresh`.
+Stubs change rarely (only when a skill is added, removed or renamed, or its description changes). The stub set has its own version, in `content/stubs.txt` with the list of skills and agent wrappers, and each stub and wrapper's marker carries it. When the binary has a newer stub set than the project's oldest stub, every command prints one line on stderr (stdout stays machine-readable):
+
+```
+notice: devlore has skill stub set v2, this project has v1: run `devlore init --refresh`
+```
+
+`devlore init --refresh` rewrites only the stubs and wrappers. `doctor` reports the same thing in its Stubs row.
 
 ### Version alignment
 
-- A project can require a minimum binary: `devlore: ">=0.4"` in `.devlore/config.yaml`. An older binary refuses to run there and says how to update.
+- A project can require a minimum binary: `devlore: ">=0.4"` in `.devlore/config.yaml`. `devlore doctor` checks it (comparisons `>=`, `>`, `<=`, `<`, `=`, comma-separated). Refusing to run every other command there is still to come.
 - Three versions are independent: the **binary** (semver), the **config schema** (`version: 1`, with `devlore config migrate`) and the **event schema** (`devlore:v1`, which every later binary keeps reading, [0004](../decisions/0004-structured-events-and-reducer.md)).
 
 ## Setting up the forge
 
-`devlore forge setup` prepares a repo for devlore. It's idempotent, so it's safe to run again after an upgrade:
+`devlore forge setup` prepares a repo for devlore. It's idempotent, so it's safe to run again after an upgrade or an interrupted run:
 
-- creates or updates the `devlore/` labels,
-- creates the assets branch ([0010](../decisions/0010-assets-branch.md)),
-- checks each identity's token (`whoami`) and its permissions on the repo,
+- creates or updates the `devlore/` labels (colors and descriptions from `labels.*` in config, else devlore's),
+- creates the assets branch ([0010](../decisions/0010-assets-branch.md)) as an orphan branch with a README, when it's missing (on Gitea with git from your checkout, see [forge.md](forge.md#assets-screenshots-videos)),
+- checks each identity's token (`whoami`) and its permission on the repo: write is needed, admin is a warning (an admin agent could change protection),
 - on Gitea, checks that issue dependencies are enabled in the repo settings,
-- optionally applies branch protection or rulesets matching the merge rules ([0008](../decisions/0008-merge-policy-ceiling.md)).
+- with `--protect`, applies branch protection or rulesets matching the merge rules, as the human ([0008](../decisions/0008-merge-policy-ceiling.md); `devlore forge protect` does only this step, and it never loosens what the forge has: [forge.md](forge.md#native-protection-as-a-backstop)).
+
+It prints one row per step and exits 1 when any fails:
+
+```
+Labels      ✓ labels: 12 created
+Assets      ✓ assets branch devlore-assets created (git push)
+Identities  ✓ agent (agent, write)   ✓ reviewer (reviewer, write)
+Forge       ✗ issue dependencies are disabled: Settings › Repository › Enable issue dependencies
+Protection  - not applied: run `devlore forge protect` (or `forge setup --protect`)
+1 failed
+```
 
 Account creation stays manual, with the wiki walking through it: the Gitea `agent` and `reviewer` users, or the GitHub bot account. Tokens go in with `devlore auth set <identity>`.
 
-`devlore doctor` checks everything at once (binary version, config, stubs, tokens, forge setup, agent commands, and which launcher and presence it picked) and says what to fix.
+`devlore doctor` checks everything at once and says what to fix. It never writes, and never prints a token, whole or in part: the Tokens row names only where each token came from.
+
+| Row | Checks |
+| --- | --- |
+| Binary | this binary against the project's `devlore:` range |
+| Config | every layer resolves; the default branch's `.devlore/config.yaml` exists and names identities (without them every agent event is ignored) |
+| Stubs | the project's stub set against the binary's |
+| Tokens | each identity's token, and the human's, is found and signs in as its account |
+| Forge | labels, the assets branch, Gitea's issue dependencies |
+| Protection | the forge's protection against what `forge protect` would write (with the human's token, which can read it) |
+| Agents | the command of each agent a launched role uses is on `PATH` |
+| Launcher, Presence | which backend `auto` picked, and why (`local  (orca CLI not on PATH)`) |
+| Events | devlore markers on open issues and their PRs that don't count: from the wrong author, edited after posting, malformed; with the issue, comment and reason |
+
+It exits 0 when every check passes, 0 with the warnings (`!`) printed when there are only warnings, and 1 when any check fails (`✗`).
 
 ## This repo's layout
 
@@ -105,6 +138,7 @@ devlore/
 │   ├── skills/                # devlore-brainstorm, devlore-spec, devlore-build, devlore-milestone, …
 │   ├── roles/                 # developer, reviewer, tie-breaker, qa, designer, …
 │   └── presets/               # base, webapp, webapp-nuxt, game, game-godot
+│   └── stubs.txt              # the skill stub set `devlore init` writes, and its version
 ├── docs/
 │   ├── design/
 │   └── decisions/

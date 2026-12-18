@@ -40,6 +40,7 @@
 //! The live contract suite is `tests/contract_github.rs`.
 
 mod etag;
+mod protect;
 mod wire;
 
 #[cfg(test)]
@@ -50,6 +51,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use base64::Engine;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 
@@ -58,6 +60,9 @@ use crate::error::{ForgeError, Result};
 use crate::forge::Forge;
 use crate::http::{HttpClient, Method, Request, Response};
 use crate::idempotent;
+use crate::types::{
+    BranchInfo, BranchProtection, BranchStart, FileUrl, ProtectionSupport, RepoInfo,
+};
 use crate::types::{
     Capabilities, CheckState, CheckStatus, Comment, Issue, IssueQuery, IssueState, LabelSpec,
     LabelsEnsured, MergeMethod, MergeResult, Milestone, MilestoneRef, NewIssue, NewPr, NewReview,
@@ -319,6 +324,26 @@ impl GitHubForge {
             .into_iter()
             .map(GhReviewComment::into_comment)
             .collect())
+    }
+
+    /// The full ruleset devlore manages for `pattern`
+    /// ([`protect::ruleset_name`]), if there is one.
+    fn ruleset(&self, pattern: &str) -> Result<Option<serde_json::Value>> {
+        let name = protect::ruleset_name(pattern);
+        let list: Vec<serde_json::Value> =
+            self.get_all(&self.repo_path("/rulesets?includes_parents=false"))?;
+        let Some(id) = list
+            .iter()
+            .find(|r| r["name"].as_str() == Some(name.as_str()))
+            .and_then(|r| r["id"].as_u64())
+        else {
+            return Ok(None);
+        };
+        let full = self.send(
+            self.http
+                .request(Method::Get, &self.repo_path(&format!("/rulesets/{id}"))),
+        )?;
+        Ok(Some(self.http.json(&full)?))
     }
 
     /// The submitted review on `n` whose body carries `event_id`.
@@ -859,6 +884,169 @@ impl Forge for GitHubForge {
         })
     }
 
+    fn file_put(&self, branch: &str, path: &str, bytes: &[u8], message: &str) -> Result<FileUrl> {
+        let rest = crate::contents::request_path(branch, path, segment)?;
+        // Not through the ETag cache: the blob SHA must be the current one.
+        let existing = match self.send(self.http.request(Method::Get, &self.repo_path(&rest))) {
+            Ok(response) => self
+                .http
+                .json::<serde_json::Value>(&response)?
+                .get("sha")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            Err(ForgeError::NotFound { .. }) => None,
+            Err(e) => return Err(e),
+        };
+        let file = rest.split('?').next().unwrap_or(&rest).to_string();
+        let mut body = json!({
+            "message": message,
+            "content": base64::engine::general_purpose::STANDARD.encode(bytes),
+            "branch": branch,
+        });
+        if let Some(sha) = existing {
+            body["sha"] = json!(sha);
+        }
+        let written: serde_json::Value =
+            self.write_json(Method::Put, &self.repo_path(&file), &body)?;
+        let commit = written["commit"]["sha"]
+            .as_str()
+            .ok_or_else(|| ForgeError::decode("file write without a commit sha"))?
+            .to_string();
+        Ok(FileUrl {
+            url: format!(
+                "https://github.com/{}/{}/blob/{branch}/{path}?raw=true",
+                self.owner, self.repo
+            ),
+            commit,
+        })
+    }
+
+    fn repo_info(&self) -> Result<RepoInfo> {
+        let repo: serde_json::Value = self.get_json(&self.repo_path(""))?;
+        let default_branch = repo["default_branch"]
+            .as_str()
+            .ok_or_else(|| ForgeError::decode("repository without a default_branch"))?
+            .to_string();
+        Ok(RepoInfo {
+            default_branch,
+            // Issue dependencies are always on.
+            issue_dependencies: None,
+        })
+    }
+
+    fn branch_get(&self, name: &str) -> Result<Option<BranchInfo>> {
+        let path = self.repo_path(&format!("/branches/{}", segment(name)));
+        match self.send(self.http.request(Method::Get, &path)) {
+            Ok(response) => {
+                let b: serde_json::Value = self.http.json(&response)?;
+                let sha = b["commit"]["sha"]
+                    .as_str()
+                    .ok_or_else(|| ForgeError::decode("branch without a commit sha"))?;
+                Ok(Some(BranchInfo {
+                    name: name.to_string(),
+                    sha: sha.to_string(),
+                }))
+            }
+            Err(ForgeError::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn branch_create(&self, name: &str, start: &BranchStart) -> Result<BranchInfo> {
+        let sha = match start {
+            BranchStart::From(base) => {
+                self.branch_get(base)?
+                    .ok_or_else(|| ForgeError::not_found(format!("branch `{base}`")))?
+                    .sha
+            }
+            BranchStart::Orphan { files, message } => {
+                // The git data API: blobs, a tree with no base, a commit
+                // with no parents.
+                let mut tree = Vec::new();
+                for (path, bytes) in files {
+                    crate::contents::request_path(name, path, segment)?;
+                    let blob: serde_json::Value = self.write_json(
+                        Method::Post,
+                        &self.repo_path("/git/blobs"),
+                        &json!({
+                            "content": base64::engine::general_purpose::STANDARD.encode(bytes),
+                            "encoding": "base64",
+                        }),
+                    )?;
+                    let sha = blob["sha"]
+                        .as_str()
+                        .ok_or_else(|| ForgeError::decode("blob without a sha"))?;
+                    tree.push(
+                        json!({ "path": path, "mode": "100644", "type": "blob", "sha": sha }),
+                    );
+                }
+                let tree: serde_json::Value = self.write_json(
+                    Method::Post,
+                    &self.repo_path("/git/trees"),
+                    &json!({ "tree": tree }),
+                )?;
+                let commit: serde_json::Value = self.write_json(
+                    Method::Post,
+                    &self.repo_path("/git/commits"),
+                    &json!({ "message": message, "tree": tree["sha"], "parents": [] }),
+                )?;
+                commit["sha"]
+                    .as_str()
+                    .ok_or_else(|| ForgeError::decode("commit without a sha"))?
+                    .to_string()
+            }
+        };
+        let _: serde_json::Value = self.write_json(
+            Method::Post,
+            &self.repo_path("/git/refs"),
+            &json!({ "ref": format!("refs/heads/{name}"), "sha": sha }),
+        )?;
+        Ok(BranchInfo {
+            name: name.to_string(),
+            sha,
+        })
+    }
+
+    fn protection_support(&self) -> ProtectionSupport {
+        protect::SUPPORT
+    }
+
+    fn protection_get(&self, pattern: &str) -> Result<Option<BranchProtection>> {
+        let Some(ruleset) = self.ruleset(pattern)? else {
+            return Ok(None);
+        };
+        // `~DEFAULT_BRANCH` in the includes covers the pattern only when
+        // it names the default branch.
+        let default = self.repo_info()?.default_branch;
+        protect::from_ruleset(pattern, Some(&default), &ruleset)
+            .map_err(|message| ForgeError::Conflict { message })
+    }
+
+    fn protection_overlaps(&self, _pattern: &str) -> Result<Vec<String>> {
+        // Rulesets and branch protection stack: every one applies.
+        Ok(Vec::new())
+    }
+
+    fn protection_apply(&self, rules: &[BranchProtection]) -> Result<()> {
+        for rule in rules {
+            let existing = self.ruleset(&rule.pattern)?;
+            let body = protect::ruleset_body(rule, existing.as_ref());
+            match existing.as_ref().and_then(|e| e["id"].as_u64()) {
+                Some(id) => self.write(
+                    self.http
+                        .request(Method::Put, &self.repo_path(&format!("/rulesets/{id}"))),
+                    &body,
+                )?,
+                None => self.write(
+                    self.http
+                        .request(Method::Post, &self.repo_path("/rulesets")),
+                    &body,
+                )?,
+            }
+        }
+        Ok(())
+    }
+
     // Labels
 
     fn file_get(&self, branch: &str, path: &str) -> Result<Option<String>> {
@@ -871,6 +1059,14 @@ impl Forge for GitHubForge {
         };
         let value: serde_json::Value = self.http.json(&response)?;
         crate::contents::decode(path, value).map(Some)
+    }
+
+    fn labels(&self) -> Result<Vec<LabelSpec>> {
+        let list: Vec<GhLabel> = self.get_all(&self.repo_path("/labels"))?;
+        Ok(list
+            .into_iter()
+            .map(|l| LabelSpec::new(l.name, &l.color, l.description.unwrap_or_default()))
+            .collect())
     }
 
     fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<LabelsEnsured> {

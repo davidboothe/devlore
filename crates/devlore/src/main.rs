@@ -13,10 +13,12 @@ use clap::{Args, Parser, Subcommand};
 
 use devlore::config_cmd::{self, Failure};
 use devlore::content::{self, ContentError, Source};
+use devlore::init_cmd::{self, InitOptions, Prompt};
 use devlore::run_cmd::{self, RunEnv};
-use devlore::{InputFile, Output, build_cmd, spec_cmd, text_cmd};
+use devlore::{InputFile, Output, build_cmd, doctor_cmd, forge_cmd, spec_cmd, text_cmd};
 use devlore_core::build::events::{DriftVerdict, QaVerdict};
 use devlore_core::config::Config;
+use devlore_core::config::model::ForgeKind;
 use devlore_forge::Forge;
 
 /// `<crate version> (<short sha> <commit date>)`, from `build.rs`.
@@ -40,6 +42,17 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Install devlore into this project: config, skill stubs, agent
+    /// wrappers, permissions and .gitignore
+    Init(InitArgs),
+    /// Prepare the forge: labels, assets branch, token checks, protection
+    Forge {
+        #[command(subcommand)]
+        command: ForgeCommand,
+    },
+    /// Check the binary, config, stubs, tokens, forge, agents and events,
+    /// and say what to fix
+    Doctor,
     /// Store and check forge tokens
     Auth(AuthArgs),
     /// Show, query and check the resolved config
@@ -134,6 +147,65 @@ enum FakeForgeCommand {
         /// default branch)
         #[arg(long)]
         base: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct InitArgs {
+    /// The preset to extend, e.g. `webapp-nuxt`
+    #[arg(long)]
+    preset: Option<String>,
+    /// The forge kind (default: detected from git remote `origin`)
+    #[arg(long, value_enum)]
+    forge_kind: Option<ForgeKindArg>,
+    /// The Gitea's web URL, e.g. `http://fynix-dev:3000`
+    #[arg(long)]
+    forge_url: Option<String>,
+    /// The repository, `owner/name`
+    #[arg(long)]
+    repo: Option<String>,
+    /// The agent identity's account (GitHub: the machine account)
+    #[arg(long)]
+    agent_user: Option<String>,
+    /// The reviewer identity's account (GitHub: the machine account)
+    #[arg(long)]
+    reviewer_user: Option<String>,
+    /// Take the default for every answer not given as a flag
+    #[arg(long)]
+    yes: bool,
+    /// Run `devlore forge setup` when done
+    #[arg(long)]
+    forge_setup: bool,
+    /// Rewrite only the skill stubs and agent wrappers
+    #[arg(long)]
+    refresh: bool,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum ForgeKindArg {
+    Github,
+    Gitea,
+}
+
+#[derive(Debug, Subcommand)]
+enum ForgeCommand {
+    /// Create labels and the assets branch, check identities and settings
+    Setup {
+        /// Also apply branch protection (as `forge protect` does)
+        #[arg(long)]
+        protect: bool,
+        /// Another human account protection allows (repeatable; with
+        /// `human.user`)
+        #[arg(long = "human", value_name = "LOGIN")]
+        humans: Vec<String>,
+    },
+    /// Apply branch protection matching the merge rules, as the human;
+    /// never loosens what the forge has
+    Protect {
+        /// Another human account protection allows (repeatable; with
+        /// `human.user`)
+        #[arg(long = "human", value_name = "LOGIN")]
+        humans: Vec<String>,
     },
 }
 
@@ -501,7 +573,19 @@ fn main() -> ExitCode {
         };
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
+    // One line on stderr when the project's skill stubs are older than
+    // this binary's stub set (`init` and `doctor` say so themselves).
+    if !matches!(cli.command, Command::Init(_) | Command::Doctor)
+        && let Ok(cwd) = std::env::current_dir()
+        && let Some(notice) =
+            init_cmd::stub_notice(&config_cmd::project_root(&cwd), &Source::from_env())
+    {
+        eprint!("{notice}");
+    }
     let result = match cli.command {
+        Command::Init(args) => init(args),
+        Command::Forge { command } => forge(command).and_then(print),
+        Command::Doctor => doctor().and_then(print),
         Command::Auth(args) => auth(args),
         Command::Config(args) => config(args),
         Command::Skill {
@@ -877,6 +961,9 @@ fn build(command: Command) -> Result<Output, Failure> {
             build_cmd::stage_set(agent(config)?.as_ref(), config, policy, issue, &stage)
         }
         Command::Auth(_)
+        | Command::Init(_)
+        | Command::Forge { .. }
+        | Command::Doctor
         | Command::Config(_)
         | Command::Skill { .. }
         | Command::Role { .. }
@@ -908,4 +995,169 @@ fn skill_show(source: &Source, name: &str) -> Result<(), String> {
         Err(err) => return Err(err.to_string()),
     };
     write_stdout(&text)
+}
+
+/// Asks on stderr and reads a line of stdin (interactive `init`).
+struct StdinPrompt;
+
+impl Prompt for StdinPrompt {
+    fn ask(&mut self, question: &str, default: &str) -> String {
+        if default.is_empty() {
+            eprint!("{question}: ");
+        } else {
+            eprint!("{question} [{default}]: ");
+        }
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+        let line = line.trim();
+        if line.is_empty() {
+            default.to_string()
+        } else {
+            line.to_string()
+        }
+    }
+
+    fn confirm(&mut self, question: &str) -> bool {
+        eprint!("{question} ");
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+            return false;
+        }
+        !matches!(line.trim().to_lowercase().as_str(), "n" | "no")
+    }
+}
+
+fn init(args: InitArgs) -> Result<(), Failure> {
+    let cwd = current_dir()?;
+    let root = init_cmd::install_root(&cwd);
+    let opts = InitOptions {
+        preset: args.preset,
+        forge_kind: args.forge_kind.map(|k| match k {
+            ForgeKindArg::Github => ForgeKind::Github,
+            ForgeKindArg::Gitea => ForgeKind::Gitea,
+        }),
+        forge_url: args.forge_url,
+        repo: args.repo,
+        agent_user: args.agent_user,
+        reviewer_user: args.reviewer_user,
+        yes: args.yes,
+        refresh: args.refresh,
+        forge_setup: args.forge_setup,
+    };
+    let mut defaults = init_cmd::Defaults;
+    let mut stdin = StdinPrompt;
+    let prompt: &mut dyn Prompt = if opts.yes { &mut defaults } else { &mut stdin };
+    let done = init_cmd::init(&root, &Source::from_env(), &opts, prompt)?;
+    print(done.output)?;
+    if done.run_forge_setup {
+        println!();
+        return forge(ForgeCommand::Setup {
+            protect: false,
+            humans: Vec::new(),
+        })
+        .and_then(print);
+    }
+    Ok(())
+}
+
+/// A handle as `name` (an identity, or `human`), or why there is none.
+fn handle(config: &Config, name: &str) -> Result<Box<dyn Forge>, String> {
+    auth_cmd::identity_forge(config, name).map_err(|f| match f {
+        Failure::Message(m) | Failure::Rendered(m) => m,
+        Failure::Silent => "failed".into(),
+    })
+}
+
+fn forge(command: ForgeCommand) -> Result<Output, Failure> {
+    let config = config_cmd::resolve(Vec::new())?.config;
+    let policy: build_cmd::PolicyFn<'_> = &policy;
+    match command {
+        ForgeCommand::Setup { protect, humans } => {
+            let agent = agent(&config)?;
+            let identities = config
+                .identities
+                .iter()
+                .flat_map(|ids| ids.keys())
+                .map(|name| (name.clone(), handle(&config, name)))
+                .collect();
+            let human = protect.then(|| handle(&config, devlore_forge::auth::HUMAN));
+            let root = config_cmd::project_root(&current_dir()?);
+            let target = devlore_forge::connect::ForgeTarget::from_config(&config)
+                .map_err(|e| Failure::Message(e.to_string()))?;
+            let orphan = |branch: &str, files: &[(String, Vec<u8>)], message: &str| {
+                forge_cmd::git_orphan(
+                    &root,
+                    &target.url,
+                    &format!("{}/{}", target.owner, target.repo),
+                    branch,
+                    files,
+                    message,
+                )
+            };
+            let setup = forge_cmd::Setup {
+                agent: agent.as_ref(),
+                identities,
+                human,
+                humans,
+                orphan: &orphan,
+            };
+            forge_cmd::setup(&setup, &config, policy, protect)
+        }
+        ForgeCommand::Protect { humans } => {
+            let human = handle(&config, devlore_forge::auth::HUMAN).map_err(|why| {
+                Failure::Message(format!(
+                    "forge protect acts as the human (protection needs repository admin \
+                     rights, which no identity should have): {why}"
+                ))
+            })?;
+            forge_cmd::protect_cmd(human.as_ref(), &config, policy, &humans)
+        }
+    }
+}
+
+fn doctor() -> Result<Output, Failure> {
+    let cwd = current_dir()?;
+    let root = config_cmd::project_root(&cwd);
+    let content = Source::from_env();
+    let config = config_cmd::resolve(Vec::new())
+        .map(|r| r.config)
+        .map_err(|f| match f {
+            Failure::Message(m) | Failure::Rendered(m) => m,
+            Failure::Silent => "invalid".into(),
+        });
+    let mut tokens = Vec::new();
+    if let Ok(c) = &config {
+        let mut names: Vec<String> = c
+            .identities
+            .iter()
+            .flat_map(|ids| ids.keys().cloned())
+            .collect();
+        if c.human.as_ref().and_then(|h| h.user.as_ref()).is_some() {
+            names.push(devlore_forge::auth::HUMAN.to_string());
+        }
+        for name in names {
+            let source = auth_cmd::token_source(c, &name);
+            // No token, no handle: doctor says so rather than connecting.
+            let forge = match &source {
+                Err(why) => Err(why.clone()),
+                Ok(_) => handle(c, &name),
+            };
+            tokens.push(doctor_cmd::TokenCheck {
+                name,
+                source: source.ok(),
+                forge,
+            });
+        }
+    }
+    let on_path = |program: &str| devlore_launch::local::find_program(program, &cwd).is_some();
+    let policy: build_cmd::PolicyFn<'_> = &policy;
+    doctor_cmd::doctor(doctor_cmd::DoctorInput {
+        version: env!("CARGO_PKG_VERSION"),
+        root: &root,
+        content: &content,
+        config,
+        tokens,
+        policy,
+        on_path: &on_path,
+    })
 }

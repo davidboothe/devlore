@@ -1,0 +1,6 @@
+---
+source: crates/devlore/tests/init_cli.rs
+expression: "format!(\"$ devlore init --yes\\n{third}\")"
+---
+$ devlore init --yes
+Everything is up to date. 0 files changed.

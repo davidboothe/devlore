@@ -331,6 +331,21 @@ pub fn identity_forge(config: &Config, identity: &str) -> Result<Box<dyn Forge>,
     Ok(forge)
 }
 
+/// Where `name`'s token comes from (`keychain`, `env ...`), never the
+/// token itself; or why there is none.
+pub fn token_source(config: &Config, name: &str) -> Result<String, String> {
+    let request = request_for(config, name).map_err(|f| match f {
+        Failure::Message(m) | Failure::Rendered(m) => m,
+        Failure::Silent => "failed".into(),
+    })?;
+    let sources = Sources {
+        keychain: Keychain::from_env(),
+    };
+    auth::lookup(&request, &sources)
+        .map(|found| found.source.to_string())
+        .map_err(|_| format!("no token: run {}", TokenError::hint(name)))
+}
+
 /// Names the state file of a fake forge (`FakeHub::open`) every command
 /// acts on instead of the configured backend. Test-only: read only in
 /// debug builds with the `test-fake-forge` feature. A build with dev

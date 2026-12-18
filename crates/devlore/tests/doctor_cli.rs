@@ -112,6 +112,8 @@ impl Scene {
     }
 
     /// Skill stubs of stub set `version`, as `init` writes them.
+    ///
+    /// The current set is [`current_stub_set`].
     fn stubs(&self, version: u32) {
         for skill in ["spec", "build", "milestone"] {
             let dir = self.root().join(format!(".agents/skills/devlore-{skill}"));
@@ -273,7 +275,7 @@ fn doctor_on_the_broken_setup_prints_every_check_and_exits_1() {
 #[test]
 fn doctor_with_launcher_auto_and_no_orca_picks_local_and_none() {
     let scene = Scene::new();
-    scene.stubs(1);
+    scene.stubs(current_stub_set());
     let out = scene.run(&["doctor"]);
     let text = stdout(&out);
     assert!(
@@ -300,7 +302,7 @@ fn doctor_with_launcher_auto_and_no_orca_picks_local_and_none() {
 #[test]
 fn doctor_with_everything_set_up_exits_0() {
     let scene = Scene::new();
-    scene.stubs(1);
+    scene.stubs(current_stub_set());
     scene.program("codex");
     let setup = scene.run(&["forge", "setup", "--protect"]);
     assert_eq!(setup.status.code(), Some(0), "{}", stdout(&setup));
@@ -316,7 +318,7 @@ fn doctor_with_everything_set_up_exits_0() {
 #[test]
 fn doctor_says_which_token_is_missing_without_printing_any() {
     let scene = Scene::new();
-    scene.stubs(1);
+    scene.stubs(current_stub_set());
     fs::remove_file(scene.keychain().join("devlore-fynix-reviewer@reviewer")).unwrap();
     let out = scene.run(&["doctor"]);
     assert_eq!(out.status.code(), Some(1));
@@ -327,4 +329,13 @@ fn doctor_says_which_token_is_missing_without_printing_any() {
     );
     let _ = BranchProtection::none("x");
     let _ = scene.hub().login("x").whoami();
+}
+
+/// The bundled stub set's version (`content/stubs.txt`).
+fn current_stub_set() -> u32 {
+    include_str!("../../../content/stubs.txt")
+        .lines()
+        .find_map(|l| l.strip_prefix("version: "))
+        .and_then(|v| v.trim().parse().ok())
+        .expect("content/stubs.txt has a version")
 }

@@ -8,6 +8,7 @@ devlore tells you which **mode** you are in (`devlore next <issue> --json` print
 - **`respond`**: the reviewer submitted findings. Answer every open finding in this round.
 - **`fix`**: a finding is `must_fix` (the tie-breaker ruled FIX), a fix check said a fix isn't done, or QA failed. Fix it and push.
 - **`ci`**: a required CI check fails at the PR head. Make it pass and push.
+- **`update`**: your PR can't merge cleanly any more: its target branch moved on (`"upstream"` is the target), or, in a milestone, the default branch changed files your PR changes (`"upstream"` is the default branch). Merge `upstream` into your task branch, resolve the conflicts and push. The milestone runner starts this mode; `next` never does.
 
 ## Read the spec from the issue alone
 
@@ -49,10 +50,20 @@ Don't dispute to avoid work. A blocking finding that is right gets fixed.
 
 A push moves the PR head. devlore then asks for a fix check at the new head, so push only finished work.
 
+## Update (`update`)
+
+Your action names the branch to merge as `"upstream"`.
+
+1. In your worktree: `git fetch origin`, then `git merge origin/<upstream>` on your task branch. Merge; never rebase or force-push, so the reviewer can still check the delta from the last reviewed head.
+2. Resolve each conflict so that both sides' intent survives: what `upstream` changed was reviewed and merged, and your PR's spec still has to hold. If keeping both is impossible without changing behaviour a spec decided, don't choose for the human: abort the merge (`git merge --abort`), push nothing, and say why in your output. An update that ends twice without a push is handed to the human by the milestone runner.
+3. Run the project's checks (`devlore config get commands.verify`), fix what the merge broke, and push the task branch.
+
+The push is the result: there is nothing to submit. devlore asks for a fix check at the new head, and the milestone runner merges `upstream` into the milestone branch once your PR has it.
+
 ## What you never do
 
 - Never call `gh`, `tea`, `curl` or the forge API, and never edit the issue, its labels or the PR by hand. Every write goes through `devlore`.
-- Never `git push` to `main`, to a milestone branch, or with `--force` to a branch other than your own task branch.
+- Never `git push` to `main`, to a milestone branch, or with `--force` to a branch other than your own task branch. In `update` mode you merge `upstream` into your task branch, never the other way round.
 - Never review your own PR, approve it, run `devlore pr approve`, `devlore pr merge` or `devlore stage set`, or post an approval or ruling.
 - Never mark a finding `fixed` before the fix is pushed.
 
@@ -80,7 +91,7 @@ devlore pr open <issue> --body pr.md
 }
 ```
 
-`responses` lists at least one finding, each once. `action` is `fixed`, `declined` or `disputed`; `note` says what you did, and is required for `declined` (the reason) and `disputed` (the argument). No other keys are allowed. devlore records the response at the PR head, so push first. In `fix` mode list the findings you fixed. After a QA or CI fix that no finding covers there is nothing to submit: the push is the fix, and devlore asks for a fix check at the new head.
+`responses` lists at least one finding, each once. `action` is `fixed`, `declined` or `disputed`; `note` says what you did, and is required for `declined` (the reason) and `disputed` (the argument). No other keys are allowed. devlore records the response at the PR head, so push first. In `fix` mode list the findings you fixed. After a QA or CI fix that no finding covers, or an `update`, there is nothing to submit: the push is the result, and devlore asks for a fix check at the new head.
 
 devlore refuses the whole file, and records nothing, if a finding doesn't exist, a blocking finding is declined, a nit is disputed, or a finding isn't in a state that allows the action.
 

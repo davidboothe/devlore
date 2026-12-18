@@ -1,5 +1,6 @@
-//! `cli` tests for issue #11's universal roles: `devlore role show <role>`
-//! for `developer`, `reviewer`, `tie-breaker`, `qa` and `drift-check`, the
+//! `cli` tests for the universal roles: `devlore role show <role>` for
+//! `developer`, `reviewer`, `tie-breaker`, `qa` and `drift-check` (issue
+//! #11), and `sequencer` and `integration-reviewer` (issue #14), the
 //! built binary run as a subprocess in a scratch project with no role
 //! overrides.
 
@@ -19,6 +20,8 @@ const RESULT_COMMANDS: &[&str] = &[
     "devlore ruling submit",
     "devlore qa submit",
     "devlore spec review submit",
+    "devlore milestone deps submit",
+    "devlore milestone review submit",
 ];
 
 /// Each universal role, its bundled text, and the exact submit commands
@@ -54,6 +57,18 @@ const ROLES: &[(&str, &str, &[&str])] = &[
         "drift-check",
         include_str!("../../../content/roles/drift-check.md"),
         &["devlore drift submit <issue> --verdict minor|major --notes notes.md"],
+    ),
+    (
+        "sequencer",
+        include_str!("../../../content/roles/sequencer.md"),
+        &["devlore milestone deps submit <milestone> --file deps.json"],
+    ),
+    (
+        "integration-reviewer",
+        include_str!("../../../content/roles/integration-reviewer.md"),
+        &[
+            "devlore milestone review submit <milestone> --head <sha> --verdict passed|changes --notes notes.md",
+        ],
     ),
 ];
 

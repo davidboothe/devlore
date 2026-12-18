@@ -321,6 +321,19 @@ fn init_adds_only_the_devlore_rule_to_existing_settings() {
     assert_eq!(repo.read(".claude/settings.json"), want);
 }
 
+#[cfg(unix)]
+#[test]
+fn init_keeps_the_exact_mode_of_a_file_it_merges_into() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = repo_with_existing_claude();
+    let settings = repo.root().join(".claude/settings.json");
+    // Wider than a 022 umask allows at open, so it must be set again.
+    std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o664)).unwrap();
+    ok(&repo.run(&["init", "--yes"]));
+    let mode = std::fs::metadata(&settings).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o664);
+}
+
 // [#13-AC4]
 #[test]
 fn init_links_each_devlore_skill_into_a_real_claude_skills_folder() {

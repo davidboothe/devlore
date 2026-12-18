@@ -292,11 +292,15 @@ fn write_file(root: &Path, rel: &str, text: &str) -> Result<(), Failure> {
     // the start.
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
+    // An existing file's permissions, kept exactly (the open mode is
+    // narrowed by the umask, so they're set again on the open file).
+    let existing = fs::symlink_metadata(&path).ok().map(|m| m.permissions());
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mode = fs::symlink_metadata(&path)
-            .map(|m| m.permissions().mode() & 0o7777)
+        let mode = existing
+            .as_ref()
+            .map(|p| p.mode() & 0o7777)
             .unwrap_or(0o644);
         options.mode(mode);
     }
@@ -310,9 +314,13 @@ fn write_file(root: &Path, rel: &str, text: &str) -> Result<(), Failure> {
             }
         }
     };
-    let result = io::Write::write_all(&mut file, text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&tmp, &path));
+    let result = match existing {
+        Some(perms) => file.set_permissions(perms),
+        None => Ok(()),
+    }
+    .and_then(|()| io::Write::write_all(&mut file, text.as_bytes()))
+    .and_then(|()| file.sync_all())
+    .and_then(|()| fs::rename(&tmp, &path));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }

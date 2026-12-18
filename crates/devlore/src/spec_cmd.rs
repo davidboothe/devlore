@@ -154,7 +154,7 @@ pub fn load(forge: &dyn Forge, config: &Config, n: u64) -> Result<Loaded, Failur
 
 /// The label spec for a state: color and description from `labels.<name>`
 /// in config when set, else devlore's defaults.
-fn label_spec(config: &Config, state: State) -> LabelSpec {
+pub fn label_spec(config: &Config, state: State) -> LabelSpec {
     let (color, description) = match state {
         State::Draft => ("c5def5", "devlore spec state: draft"),
         State::AiReview => ("fbca04", "devlore spec state: AI review"),

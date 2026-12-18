@@ -1051,6 +1051,14 @@ impl Forge for GitHubForge {
         crate::contents::decode(path, value).map(Some)
     }
 
+    fn labels(&self) -> Result<Vec<LabelSpec>> {
+        let list: Vec<GhLabel> = self.get_all(&self.repo_path("/labels"))?;
+        Ok(list
+            .into_iter()
+            .map(|l| LabelSpec::new(l.name, &l.color, l.description.unwrap_or_default()))
+            .collect())
+    }
+
     fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<LabelsEnsured> {
         let existing: Vec<GhLabel> = self.get_all(&self.repo_path("/labels"))?;
         // GitHub label names are case-insensitive.

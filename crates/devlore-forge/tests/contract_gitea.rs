@@ -442,3 +442,10 @@ fn gitea_protection_round_trips() {
     contract::require_live(LIVE);
     contract::protection_round_trips(&GiteaFixture::live());
 }
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
+fn gitea_labels_read_back() {
+    contract::require_live(LIVE);
+    contract::labels_read_back(&GiteaFixture::live());
+}

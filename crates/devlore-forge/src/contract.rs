@@ -605,6 +605,23 @@ pub fn branch_create_from_base<X: ContractFixture>(fx: &X) {
     );
 }
 
+/// Issue #13: `labels` reads back what `labels_ensure` wrote, colors
+/// normalized (`doctor` compares them without writing).
+pub fn labels_read_back<X: ContractFixture>(fx: &X) {
+    let agent = fx.agent();
+    let spec = LabelSpec::new(
+        format!("contract/{}", fx.unique("read")),
+        "#5319E7",
+        "contract: read back",
+    );
+    ok(
+        "labels_ensure",
+        agent.labels_ensure(std::slice::from_ref(&spec)),
+    );
+    let all = ok("labels", agent.labels());
+    assert!(all.contains(&spec), "{spec:?} not in {all:?}");
+}
+
 /// Issue #13: `file_put` creates a file and then replaces it, and
 /// `file_get` reads each version.
 pub fn file_put_creates_and_replaces<X: ContractFixture>(fx: &X) {

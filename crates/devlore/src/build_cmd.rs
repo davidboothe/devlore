@@ -458,7 +458,7 @@ pub fn gather_pr(
 
 /// The label spec for a stage: color and description from `labels.<name>`
 /// in config when set, else devlore's defaults.
-fn stage_label_spec(config: &Config, stage: Stage) -> LabelSpec {
+pub fn stage_label_spec(config: &Config, stage: Stage) -> LabelSpec {
     let name = stage.label();
     let color = match stage {
         Stage::Spec => "c5def5",

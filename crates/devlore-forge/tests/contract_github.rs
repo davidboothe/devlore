@@ -426,3 +426,10 @@ fn github_file_put_creates_and_replaces() {
     contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::file_put_creates_and_replaces(&fx());
 }
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
+fn github_labels_read_back() {
+    contract::require_live("DEVLORE_LIVE_GITHUB");
+    contract::labels_read_back(&fx());
+}

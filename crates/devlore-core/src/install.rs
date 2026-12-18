@@ -162,7 +162,7 @@ pub fn role_summary(text: &str) -> String {
         }
         out.push(line.trim());
     }
-    out.join(" ")
+    out.join(" ").replace("**", "")
 }
 
 /// Why `.claude/settings.json` couldn't be merged.

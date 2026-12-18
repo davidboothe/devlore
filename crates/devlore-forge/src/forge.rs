@@ -187,6 +187,9 @@ pub trait Forge {
 
     // Labels
 
+    /// Every label in the repository, colors normalized.
+    fn labels(&self) -> Result<Vec<LabelSpec>>;
+
     /// Creates missing labels and updates ones whose color or description
     /// differ. Labels not in `labels` are left alone.
     fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<LabelsEnsured>;

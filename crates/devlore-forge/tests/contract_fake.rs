@@ -126,3 +126,8 @@ fn fake_file_put_creates_and_replaces() {
 fn fake_protection_round_trips() {
     contract::protection_round_trips(&fx());
 }
+
+#[test]
+fn fake_labels_read_back() {
+    contract::labels_read_back(&fx());
+}

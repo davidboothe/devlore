@@ -1405,6 +1405,10 @@ impl Forge for FakeForge {
         Ok(())
     }
 
+    fn labels(&self) -> Result<Vec<LabelSpec>> {
+        Ok(self.lock().labels.values().cloned().collect())
+    }
+
     fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<LabelsEnsured> {
         let mut w = self.lock();
         let mut report = LabelsEnsured::default();

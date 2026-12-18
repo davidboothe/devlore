@@ -1357,6 +1357,14 @@ impl Forge for GiteaForge {
         Ok(())
     }
 
+    fn labels(&self) -> Result<Vec<LabelSpec>> {
+        Ok(self
+            .repo_labels()?
+            .into_iter()
+            .map(|l| LabelSpec::new(l.name, &l.color, l.description.unwrap_or_default()))
+            .collect())
+    }
+
     fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<LabelsEnsured> {
         let existing = self.repo_labels()?;
         let mut result = LabelsEnsured::default();

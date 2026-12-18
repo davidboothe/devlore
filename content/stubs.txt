@@ -1,0 +1,13 @@
+# The skill stub set `devlore init` writes into a project (ADR 0023,
+# distribution.md "Skill stubs"). Each stub and agent wrapper carries
+# `<!-- devlore:stub v<version> -->`. Bump `version` whenever a stub's or a
+# wrapper's text would change (a skill or role added, removed or renamed, a
+# description changed): every command then tells projects with older stubs
+# to run `devlore init --refresh`.
+version: 1
+# Skills that get `.agents/skills/devlore-<skill>/SKILL.md`, from
+# `content/skills/<skill>/SKILL.md`'s name and description.
+skills: spec, build, milestone
+# Roles that run as Claude Code sub-agents and get
+# `.claude/agents/devlore-<role>.md`.
+agents: reviewer, spec-reviewer

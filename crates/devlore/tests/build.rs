@@ -1147,6 +1147,9 @@ impl Forge for PushBeforeMerge {
     ) -> devlore_forge::Result<devlore_forge::BranchInfo> {
         self.inner.branch_create(name, start)
     }
+    fn labels(&self) -> devlore_forge::Result<Vec<LabelSpec>> {
+        self.inner.labels()
+    }
     fn protection_support(&self) -> devlore_forge::ProtectionSupport {
         self.inner.protection_support()
     }

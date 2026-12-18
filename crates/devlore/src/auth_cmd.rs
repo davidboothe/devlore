@@ -300,16 +300,21 @@ pub fn set(flags: Vec<String>, name: &str, verbose: bool) -> Result<(), Failure>
 /// found as `auth check` finds it.
 pub fn identity_forge(config: &Config, identity: &str) -> Result<Box<dyn Forge>, Failure> {
     let request = request_for(config, identity)?;
-    let sources = Sources {
-        keychain: Keychain::from_env(),
+    let forge = match test_fake_forge(config, &request)? {
+        Some(fake) => fake,
+        None => {
+            let sources = Sources {
+                keychain: Keychain::from_env(),
+            };
+            let found = auth::lookup(&request, &sources).map_err(|_| {
+                Failure::Message(format!(
+                    "no token for identity `{identity}`: run {}",
+                    TokenError::hint(identity)
+                ))
+            })?;
+            connect::connect(config, found.token, None).map_err(forge_error)?
+        }
     };
-    let found = auth::lookup(&request, &sources).map_err(|_| {
-        Failure::Message(format!(
-            "no token for identity `{identity}`: run {}",
-            TokenError::hint(identity)
-        ))
-    })?;
-    let forge = connect::connect(config, found.token, None).map_err(forge_error)?;
     // The token must sign in as the identity's own account, as `auth set`
     // and `auth check` require: never the human's, never another one.
     let user = forge.whoami().map_err(|err| {
@@ -324,6 +329,46 @@ pub fn identity_forge(config: &Config, identity: &str) -> Result<Box<dyn Forge>,
         )));
     }
     Ok(forge)
+}
+
+/// Names the state file of a fake forge (`FakeHub::open`) every command
+/// acts on instead of the configured backend. Test-only: read only in
+/// builds with the `test-fake-forge` feature, which release builds never
+/// enable.
+#[cfg(feature = "test-fake-forge")]
+pub const TEST_FAKE_FORGE_ENV: &str = "DEVLORE_TEST_FAKE_FORGE";
+
+/// With `DEVLORE_TEST_FAKE_FORGE` set (feature `test-fake-forge` only): a
+/// handle on that file-backed fake forge, logged in as the account
+/// `request`'s identity is configured to use (`identities.<id>.user` or
+/// `human.user`, else the identity's name). No token is looked up; the
+/// caller's account checks run as for a real forge.
+#[cfg(feature = "test-fake-forge")]
+fn test_fake_forge(
+    config: &Config,
+    request: &TokenRequest,
+) -> Result<Option<Box<dyn Forge>>, Failure> {
+    let Some(path) = std::env::var_os(TEST_FAKE_FORGE_ENV).filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    let hub = devlore_forge::fake::FakeHub::open(PathBuf::from(&path)).map_err(|e| {
+        Failure::Message(format!(
+            "{TEST_FAKE_FORGE_ENV}: could not open the fake forge: {e}"
+        ))
+    })?;
+    let login = configured_user(config, &request.who)
+        .map(|(user, _)| user.to_string())
+        .unwrap_or_else(|| request.who.name().to_string());
+    Ok(Some(Box::new(hub.login(&login))))
+}
+
+/// Without the `test-fake-forge` feature there is no fake forge.
+#[cfg(not(feature = "test-fake-forge"))]
+fn test_fake_forge(
+    _config: &Config,
+    _request: &TokenRequest,
+) -> Result<Option<Box<dyn Forge>>, Failure> {
+    Ok(None)
 }
 
 /// One `auth check` row.

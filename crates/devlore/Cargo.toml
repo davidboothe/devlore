@@ -13,6 +13,13 @@ readme = "../../README.md"
 name = "devlore"
 path = "src/main.rs"
 
+[features]
+# Test-only: with `DEVLORE_TEST_FAKE_FORGE=<state file>` set, every command
+# acts on the file-backed fake forge instead of a real backend (no token
+# lookup). Release and dist builds never enable it; this crate's own tests
+# do, through the dev-dependency on itself below.
+test-fake-forge = ["devlore-forge/fake-state"]
+
 [dependencies]
 devlore-core.workspace = true
 devlore-forge.workspace = true
@@ -25,7 +32,10 @@ rpassword.workspace = true
 shell-words = "1"
 
 [dev-dependencies]
-devlore-forge = { workspace = true, features = ["fake"] }
+# Builds the binary the tests run with `test-fake-forge` (dev-dependency
+# features apply only to test builds, never to `cargo build`/`install`).
+devlore = { path = ".", features = ["test-fake-forge"] }
+devlore-forge = { workspace = true, features = ["fake", "fake-state"] }
 assert_cmd.workspace = true
 insta.workspace = true
 serde_json.workspace = true

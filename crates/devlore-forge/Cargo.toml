@@ -11,6 +11,10 @@ homepage.workspace = true
 [features]
 # `FakeForge`: an in-process forge for other crates' tests.
 fake = []
+# `FakeHub::with_state_file` / `FakeHub::open`: a fake whose world lives in
+# a JSON file, locked around every access, so several processes share it.
+# Test-only, like `fake`.
+fake-state = ["fake", "dep:fs4"]
 # The contract suite (`devlore_forge::contract`), generic over `impl Forge`.
 contract = []
 
@@ -25,10 +29,11 @@ sha2.workspace = true
 time.workspace = true
 ulid.workspace = true
 base64.workspace = true
+fs4 = { workspace = true, optional = true }
 
 [dev-dependencies]
-# Turns on `fake` and `contract` for this crate's own tests, so a plain
+# Turns on `fake`, `fake-state` and `contract` for this crate's own tests, so a plain
 # `cargo test` runs the contract suite against the fake.
-devlore-forge = { path = ".", features = ["fake", "contract"] }
+devlore-forge = { path = ".", features = ["fake", "fake-state", "contract"] }
 insta.workspace = true
 tempfile.workspace = true

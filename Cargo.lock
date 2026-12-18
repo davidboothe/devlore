@@ -710,6 +710,7 @@ version = "0.0.1"
 dependencies = [
  "assert_cmd",
  "clap",
+ "devlore",
  "devlore-core",
  "devlore-forge",
  "devlore-launch",
@@ -743,6 +744,7 @@ dependencies = [
  "base64 0.22.1",
  "devlore-core",
  "devlore-forge",
+ "fs4",
  "insta",
  "keyring",
  "reqwest",

@@ -31,6 +31,7 @@ pub struct User {
 /// Both forges' finer roles fold into these four the way GitHub's legacy
 /// `permission` field folds them: `maintain` is `Write`, `triage` is
 /// `Read`, and Gitea's `owner` is `Admin`.
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Permission {
     /// No access: not a collaborator on a private repository, or no such
@@ -68,6 +69,7 @@ impl fmt::Display for Permission {
 }
 
 /// Open or closed.
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IssueState {
     Open,
@@ -157,6 +159,7 @@ impl Comment {
 }
 
 /// A label's name, color and description.
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabelSpec {
     pub name: String,
@@ -212,6 +215,7 @@ pub enum MilestoneRef {
 }
 
 /// A milestone. Its description holds devlore's milestone settings.
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Milestone {
     pub number: u64,
@@ -267,6 +271,7 @@ pub struct MergeResult {
 }
 
 /// A review's verdict as the forge records it.
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReviewState {
     Approve,
@@ -296,6 +301,7 @@ pub struct NewReview {
 }
 
 /// An inline review comment.
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewComment {
     /// The forge's id for the comment. 0 means not known yet: a review
@@ -310,6 +316,7 @@ pub struct ReviewComment {
 }
 
 /// A submitted review with its inline comments.
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Review {
     pub id: u64,
@@ -322,6 +329,7 @@ pub struct Review {
 }
 
 /// A CI status's state.
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CheckState {
     Pending,
@@ -350,6 +358,7 @@ impl fmt::Display for CheckState {
 }
 
 /// One CI result on a commit: the latest state for its name (context).
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckStatus {
     /// The status context or check name, e.g. `ci/test`.
@@ -359,6 +368,7 @@ pub struct CheckStatus {
 
 /// What a backend can do natively. The contract suite reads these to know
 /// what to expect; devlore's logic never depends on them.
+#[cfg_attr(feature = "fake-state", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
     /// Reviews keep the requested approve / request-changes state. False on

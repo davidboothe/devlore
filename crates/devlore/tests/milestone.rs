@@ -1539,3 +1539,28 @@ fn pr_open_refuses_a_head_on_main_or_a_milestone_branch() {
     }
     assert!(s.agent().pr_list(&PrQuery::default()).unwrap().is_empty());
 }
+
+/// `configure` doesn't trust a recorded branch that fails the checks, and
+/// says so.
+#[test]
+fn configure_says_when_it_ignores_a_bad_recorded_branch() {
+    let s = Setup::new(2, "human");
+    s.agent()
+        .milestone_edit(
+            &MilestoneRef::Number(s.milestone),
+            "<!-- devlore:milestone v1 {\"branch\":\"main\"} -->",
+        )
+        .unwrap();
+    let policy = |forge: &dyn Forge, b: &str, t: Option<&str>| s.policy(forge, b, t);
+    let out = success(milestone_cmd::configure(
+        &s.agent(),
+        &policy,
+        M,
+        Merger::Human,
+    ));
+    assert!(out.contains("Issue PRs into milestone/v1-editor"), "{out}");
+    assert!(
+        out.contains("Note: the milestone's recorded branch is the default branch"),
+        "{out}"
+    );
+}

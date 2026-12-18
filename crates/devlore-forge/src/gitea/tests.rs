@@ -2322,6 +2322,7 @@ fn pr_on(n: u64, head: &str, base: &str, sha: &str, state: &str) -> Value {
     v["head"]["ref"] = json!(head);
     v["head"]["repo"] = json!({ "id": 1, "full_name": "o/r" });
     v["base"]["ref"] = json!(base);
+    v["base"]["repo"] = json!({ "id": 1, "full_name": "o/r" });
     v["state"] = json!(state);
     v
 }
@@ -2399,6 +2400,64 @@ fn compare_counts_commits_and_collects_their_files() {
     let cmp = forge(&script).compare("milestone/v1", "main").unwrap();
     assert_eq!(cmp.ahead_by, 3);
     assert_eq!(cmp.files, ["README.md", "app/export.ts"]);
+    // Commit c came without its files: the list may be short.
+    assert!(cmp.truncated);
+    script.assert_done();
+}
+
+#[test]
+fn compare_is_truncated_when_gitea_lists_fewer_commits_than_it_counts() {
+    let script = Arc::new(ScriptedTransport::new());
+    let complete = json!({
+        "total_commits": 1,
+        "commits": [{ "sha": "a", "files": [{ "filename": "README.md" }] }],
+    });
+    let short = json!({
+        "total_commits": 2,
+        "commits": [{ "sha": "a", "files": [{ "filename": "README.md" }] }],
+    });
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/compare/milestone/v1...main",
+            Reply::json(200, complete),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/compare/milestone/v1...main",
+            Reply::json(200, short),
+        );
+    let f = forge(&script);
+    assert!(!f.compare("milestone/v1", "main").unwrap().truncated);
+    let cmp = f.compare("milestone/v1", "main").unwrap();
+    assert!(cmp.truncated);
+    assert_eq!(cmp.files, ["README.md"]);
+    script.assert_done();
+}
+
+#[test]
+fn pr_list_keeps_this_repos_prs_after_a_rename() {
+    let script = Arc::new(ScriptedTransport::new());
+    // The handle still says `o/r`; the forge now calls it `o/renamed`.
+    let mut renamed = pr_on(7, "milestone/v1", "main", "abc", "open");
+    renamed["head"]["repo"] = json!({ "id": 1, "full_name": "o/renamed" });
+    renamed["base"]["repo"] = json!({ "id": 1, "full_name": "o/renamed" });
+    script.expect(
+        Method::Get,
+        "/api/v1/repos/o/r/pulls?state=open&limit=50",
+        Reply::json(
+            200,
+            json!([renamed, fork_pr_on(8, "milestone/v1", "main", "evil")]),
+        ),
+    );
+    let got = forge(&script)
+        .pr_list(&PrQuery {
+            head: Some("milestone/v1".into()),
+            base: Some("main".into()),
+            open_only: true,
+        })
+        .unwrap();
+    assert_eq!(got.iter().map(|p| p.number).collect::<Vec<_>>(), [7]);
     script.assert_done();
 }
 

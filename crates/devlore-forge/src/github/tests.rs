@@ -1925,19 +1925,23 @@ fn pr_list_filters_by_owner_head_and_base() {
     let mut other = pull_json("abc", json!(true));
     other["number"] = json!(9);
     other["head"]["ref"] = json!("elsewhere");
-    other["head"]["repo"] = json!({"full_name": "octo/devlore-scratch"});
+    other["head"]["repo"] = json!({"id": 1, "full_name": "octo/devlore-scratch"});
+    other["base"]["repo"] = json!({"id": 1, "full_name": "octo/devlore-scratch"});
     // A fork's branch of the same name is never the milestone PR.
     let mut fork = pull_json("evil", json!(true));
     fork["number"] = json!(11);
     fork["head"]["ref"] = json!("milestone/v1");
-    fork["head"]["repo"] = json!({"full_name": "mallory/devlore-scratch"});
+    fork["head"]["repo"] = json!({"id": 2, "full_name": "mallory/devlore-scratch"});
+    fork["base"]["repo"] = json!({"id": 1, "full_name": "octo/devlore-scratch"});
     script.expect(
         Method::Get,
         &format!("{REPO}/pulls?state=open&head=octo%3Amilestone%2Fv1&base=main&per_page=100"),
         Reply::json(200, {
             let mut mine = pull_json("abc", json!(true));
             mine["head"]["ref"] = json!("milestone/v1");
-            mine["head"]["repo"] = json!({"full_name": "octo/devlore-scratch"});
+            // Renamed on the forge since: the ids still match.
+            mine["head"]["repo"] = json!({"id": 1, "full_name": "octo/renamed"});
+            mine["base"]["repo"] = json!({"id": 1, "full_name": "octo/renamed"});
             json!([mine, other, fork])
         }),
     );

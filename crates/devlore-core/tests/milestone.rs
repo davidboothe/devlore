@@ -837,3 +837,23 @@ fn a_milestone_pr_with_open_fix_issues_waits_for_them_before_its_review() {
         [(46, Role::Developer, Some(Mode::Build))]
     );
 }
+
+#[test]
+fn a_milestone_pr_of_a_milestone_with_no_issues_waits_on_the_human() {
+    let mut i = input(Vec::new(), 2);
+    i.milestone_pr = Some(MilestonePr {
+        number: 70,
+        head: "h".into(),
+        review: None,
+        live: None,
+        requests: Vec::new(),
+    });
+    let plan = tick(&i);
+    assert_eq!(plan.milestone_pr, PrStatus::NoIssues { pr: 70 });
+    assert!(plan.actions.is_empty());
+    let line = devlore_core::milestone::pr_line(&plan.milestone_pr, "main").unwrap();
+    assert!(
+        line.contains("has no issues") && line.contains("waiting on you"),
+        "{line}"
+    );
+}

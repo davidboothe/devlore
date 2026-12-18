@@ -1081,16 +1081,11 @@ impl Forge for GiteaForge {
         // from a fork, or whose head repository is gone, never does).
         let state = if q.open_only { "open" } else { "all" };
         let raw: Vec<RawPr> = self.get_all(&format!("/pulls?state={state}"))?;
-        let this = format!("{}/{}", self.owner, self.repo);
         let mut out = Vec::new();
         for pr in raw {
             // Only PRs from this repository's own branches: a fork's
             // branch may carry any name (`milestone/v1`, `main`).
-            let own = pr
-                .head
-                .repo
-                .as_ref()
-                .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&this));
+            let own = same_repo(pr.head.repo.as_ref(), pr.base.repo.as_ref());
             if !own
                 || q.head.as_ref().is_some_and(|h| *h != pr.head.name)
                 || q.base.as_ref().is_some_and(|b| *b != pr.base.name)
@@ -1322,10 +1317,15 @@ impl Forge for GiteaForge {
             .flat_map(|c| c.files.iter().flatten())
             .map(|f| f.filename.clone())
             .collect();
+        // The file list comes from the commits Gitea listed: when it listed
+        // fewer than it counts, or a commit came without its files, the
+        // list may be short (callers then hold the sync).
+        let truncated = (raw.commits.len() as u64) < raw.total_commits
+            || raw.commits.iter().any(|c| c.files.is_none());
         Ok(Compare {
             ahead_by: raw.total_commits,
             files: files.into_iter().collect(),
-            truncated: false,
+            truncated,
         })
     }
 
@@ -1936,8 +1936,24 @@ struct RawBranch {
 
 #[derive(Debug, Deserialize)]
 struct RawFullName {
+    #[serde(default)]
+    id: Option<u64>,
     #[serde(default, deserialize_with = "nullable")]
     full_name: String,
+}
+
+/// Whether a PR's head is in the repository its base is in: by id, else
+/// by full name, both from the same response (so a renamed or moved
+/// repository still matches itself). A missing head repository (a deleted
+/// fork) never does.
+fn same_repo(head: Option<&RawFullName>, base: Option<&RawFullName>) -> bool {
+    match (head, base) {
+        (Some(h), Some(b)) => match (h.id, b.id) {
+            (Some(h), Some(b)) => h == b,
+            _ => !h.full_name.is_empty() && h.full_name.eq_ignore_ascii_case(&b.full_name),
+        },
+        _ => false,
+    }
 }
 
 #[derive(Debug, Deserialize)]

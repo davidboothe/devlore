@@ -207,7 +207,7 @@ pub fn start(agent: &dyn Forge, policy: PolicyFn<'_>, arg: &str) -> Result<Outpu
         // default branch's work and no one else's.
         Some(b) => {
             let extra = agent
-                .compare(&base.default_branch, &branch)
+                .compare(&base.default_branch, &b.sha)
                 .map_err(forge_err)?
                 .ahead_by;
             if extra > 0 {
@@ -281,18 +281,28 @@ pub fn configure(
     // The recorded branch only when it passes the checks every target
     // does; otherwise the branch `start` would make.
     let prefix = core_ms::prefix(&base.policy);
-    let branch = block
-        .branch
-        .clone()
-        .filter(|b| core_ms::check_branch(b, prefix, &base.default_branch, &ms.title).is_ok())
-        .unwrap_or_else(|| core_ms::branch_name(prefix, &ms.title));
+    let mut note = String::new();
+    let branch = match &block.branch {
+        Some(b) => match core_ms::check_branch(b, prefix, &base.default_branch, &ms.title) {
+            Ok(()) => b.clone(),
+            Err(why) => {
+                let made = core_ms::branch_name(prefix, &ms.title);
+                note = format!(
+                    "Note: {why}; its rules are read for `{made}` instead, and nothing targets \
+                     `{b}` until the description is fixed by hand.\n"
+                );
+                made
+            }
+        },
+        None => core_ms::branch_name(prefix, &ms.title),
+    };
     let rules = match agent.branch_get(&branch).map_err(forge_err)? {
         Some(_) => branch_policy(agent, policy, &branch)?,
         None => base.policy.clone(),
     };
     let resolved = resolve_merger(&rules, &branch, Some(merger), None);
     Ok(Output::ok(format!(
-        "Milestone {slug}: merge: {}\nIssue PRs into {branch} merge as: {}\n",
+        "Milestone {slug}: merge: {}\nIssue PRs into {branch} merge as: {}\n{note}",
         merger.as_str(),
         resolved.describe(&branch)
     )))

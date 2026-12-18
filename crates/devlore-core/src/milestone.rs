@@ -870,6 +870,11 @@ pub enum PrStatus {
     Empty,
     /// It opens this tick.
     Opening,
+    /// Open, but the milestone has no issues at all: nothing builds and
+    /// no review starts until a human looks.
+    NoIssues {
+        pr: u64,
+    },
     /// Open while issues remain (fix issues the integration review asked
     /// for): its review runs again once every issue is closed.
     WaitingOnIssues {
@@ -1275,6 +1280,7 @@ pub fn tick(input: &TickInput) -> TickPlan {
                 pr: pr.number,
                 head: pr.head.clone(),
             },
+            None if input.issues.is_empty() => PrStatus::NoIssues { pr: pr.number },
             None if !all_closed => PrStatus::WaitingOnIssues { pr: pr.number },
             None => match &pr.live {
                 Some(run) => PrStatus::Reviewing {
@@ -1472,6 +1478,10 @@ pub fn pr_line(status: &PrStatus, default_branch: &str) -> Option<String> {
             short(head, 7)
         ),
         PrStatus::Merged { pr } => format!("Milestone PR #{pr} merged into {default_branch}"),
+        PrStatus::NoIssues { pr } => format!(
+            "Milestone PR #{pr} into {default_branch} is open, but the milestone has no issues: \
+             check the milestone and its PR · waiting on you"
+        ),
         PrStatus::WaitingOnIssues { pr } => format!(
             "Milestone PR #{pr} into {default_branch}: its integration review runs again once \
              every issue is closed"

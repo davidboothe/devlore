@@ -709,15 +709,9 @@ impl Forge for GitHubForge {
         let pulls: Vec<GhPull> = self.get_all(&self.repo_path(&path))?;
         // Only PRs whose head is in this repository: a fork's branch may
         // carry any name (`milestone/v1`, `main`).
-        let this = self.repo_slug();
         let mut out: Vec<Pr> = pulls
             .into_iter()
-            .filter(|p| {
-                p.head
-                    .repo
-                    .as_ref()
-                    .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&this))
-            })
+            .filter(|p| wire::GhRepoName::same(p.head.repo.as_ref(), p.base.repo.as_ref()))
             .map(GhPull::into_pr)
             .filter(|p| q.head.as_ref().is_none_or(|h| *h == p.head_ref))
             .filter(|p| q.base.as_ref().is_none_or(|b| *b == p.base))

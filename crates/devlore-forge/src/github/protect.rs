@@ -103,36 +103,42 @@ fn includes_own(pattern: &str, default_branch: Option<&str>, entry: &Value) -> b
     }
 }
 
-/// The protection a full ruleset (`GET /rulesets/{id}`) gives `pattern`;
-/// `None` when it isn't enforced.
+/// The protection a full ruleset (`GET /rulesets/{id}`) gives `pattern`:
+/// `Ok(None)` when it isn't enforced (its rules aren't in effect).
+///
+/// An active ruleset whose `include` doesn't cover `refs/heads/<pattern>`,
+/// or whose `exclude` takes it out, still protects its other refs: its
+/// restrictions are returned with [`BranchProtection::covers_pattern`]
+/// false, so tightening keeps every one of them while it adds the
+/// pattern back.
+///
+/// A ruleset named `devlore: <pattern>` that targets tags or pushes is an
+/// `Err`: rewriting it into a branch ruleset would drop what it protects,
+/// so a human has to rename or remove it.
 pub(crate) fn from_ruleset(
     pattern: &str,
     default_branch: Option<&str>,
     ruleset: &Value,
-) -> Option<BranchProtection> {
+) -> Result<Option<BranchProtection>, String> {
     if ruleset["enforcement"].as_str() != Some("active") {
-        return None;
+        return Ok(None);
     }
-    // A ruleset for tags or pushes, or one whose includes don't cover the
-    // pattern's refs, doesn't protect it.
-    if ruleset["target"].as_str() != Some("branch") {
-        return None;
+    let target = ruleset["target"].as_str().unwrap_or("branch");
+    if target != "branch" {
+        return Err(format!(
+            "the ruleset `{}` targets {target}s, not branches: devlore won't rewrite it; \
+             rename or remove it by hand",
+            ruleset_name(pattern)
+        ));
     }
-    let covered = ruleset["conditions"]["ref_name"]["include"]
+    let included = ruleset["conditions"]["ref_name"]["include"]
         .as_array()
         .is_some_and(|inc| inc.iter().any(|r| includes_own(pattern, default_branch, r)));
-    if !covered {
-        return None;
-    }
-    // A ruleset that excludes (any of) the pattern's own refs doesn't
-    // protect it.
     let excluded = ruleset["conditions"]["ref_name"]["exclude"]
         .as_array()
         .is_some_and(|ex| ex.iter().any(|r| excludes_own(pattern, r)));
-    if excluded {
-        return None;
-    }
     let mut p = BranchProtection::none(pattern);
+    p.covers_pattern = included && !excluded;
     if let Some(pr) = rule(ruleset, "pull_request") {
         let params = &pr["parameters"];
         p.push = Allow::no_one();
@@ -155,7 +161,7 @@ pub(crate) fn from_ruleset(
         .as_array()
         .map(|list| list.iter().map(actor).collect())
         .unwrap_or_default();
-    Some(p)
+    Ok(Some(p))
 }
 
 /// The ruleset to write for `p`, keeping whatever `existing` has that
@@ -273,7 +279,25 @@ mod tests {
             allow_force_push: false,
             allow_deletion: false,
             bypass: BTreeSet::new(),
+            covers_pattern: true,
         }
+    }
+
+    /// The ruleset devlore would write for `want`, given the stored one:
+    /// what `GitHubForge::protection_apply` sends after `tighten`.
+    fn apply(want: &BranchProtection, existing: &Value) -> Value {
+        let pattern = want.pattern.clone();
+        let have = from_ruleset(&pattern, Some("main"), existing).unwrap();
+        let t = devlore_core::protect::tighten(have.as_ref(), want, &Default::default());
+        assert!(
+            !t.unchanged(have.as_ref()),
+            "an uncovered pattern must be written"
+        );
+        ruleset_body(&t.result, Some(existing))
+    }
+
+    fn reread(pattern: &str, body: &Value) -> BranchProtection {
+        from_ruleset(pattern, Some("main"), body).unwrap().unwrap()
     }
 
     #[test]
@@ -284,7 +308,10 @@ mod tests {
             body["conditions"]["ref_name"]["include"][0],
             "refs/heads/main"
         );
-        assert_eq!(from_ruleset("main", Some("main"), &body), Some(main_rule()));
+        assert_eq!(
+            from_ruleset("main", Some("main"), &body),
+            Ok(Some(main_rule()))
+        );
     }
 
     #[test]
@@ -300,7 +327,8 @@ mod tests {
             ],
             "bypass_actors": [{ "actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "pull_request" }]
         });
-        let mut p = from_ruleset("main", Some("main"), &existing).unwrap();
+        let mut p = reread("main", &existing);
+        assert!(p.covers_pattern);
         assert_eq!(p.required_approvals, 2);
         assert_eq!(
             p.bypass.iter().next().unwrap(),
@@ -335,23 +363,114 @@ mod tests {
                     "exclude": [exclude, "refs/heads/dev"] } },
                 "rules": [], "bypass_actors": []
             });
-            // Read as unprotected: devlore tightens it.
-            assert_eq!(
-                from_ruleset("main", Some("main"), &existing),
-                None,
-                "{exclude}"
-            );
-            let body = ruleset_body(&main_rule(), Some(&existing));
+            // Read with what it holds, but not covering main.
+            assert!(!reread("main", &existing).covers_pattern, "{exclude}");
+            let body = apply(&main_rule(), &existing);
             assert_eq!(
                 body["conditions"]["ref_name"]["exclude"],
                 json!(["refs/heads/dev"]),
                 "{exclude}"
             );
             // What was written reads back as written: a rerun is a no-op.
-            let read = from_ruleset("main", Some("main"), &body).unwrap();
+            let read = reread("main", &body);
             assert_eq!(read, main_rule(), "{exclude}");
             assert_eq!(ruleset_body(&read, Some(&body)), body);
         }
+    }
+
+    // CodeRabbit 4982694656: repairing an exclude must not loosen the
+    // ruleset's other refs.
+    #[test]
+    fn repairing_an_exclude_keeps_the_rulesets_stricter_rules() {
+        let existing = json!({
+            "enforcement": "active",
+            "target": "branch",
+            "conditions": { "ref_name": {
+                "include": ["refs/heads/release/*"],
+                "exclude": ["refs/heads/release/sandbox"] } },
+            "rules": [
+                { "type": "deletion" },
+                { "type": "non_fast_forward" },
+                { "type": "pull_request", "parameters": {
+                    "required_approving_review_count": 2,
+                    "dismiss_stale_reviews_on_push": true } }
+            ],
+            "bypass_actors": []
+        });
+        let have = reread("release/*", &existing);
+        assert!(!have.covers_pattern);
+        assert_eq!(have.required_approvals, 2);
+        let mut want = main_rule();
+        want.pattern = "release/*".into();
+        want.require_last_push_approval = false;
+        let body = apply(&want, &existing);
+        assert_eq!(body["conditions"]["ref_name"]["exclude"], json!([]));
+        let read = reread("release/*", &body);
+        assert!(read.covers_pattern);
+        assert_eq!(read.required_approvals, 2, "{body}");
+        assert!(!read.allow_force_push && !read.allow_deletion);
+        // A rerun changes nothing.
+        let again = devlore_core::protect::tighten(Some(&read), &want, &Default::default());
+        assert!(again.unchanged(Some(&read)));
+    }
+
+    // CodeRabbit 4982694665: a ruleset whose include was narrowed to other
+    // refs gets the pattern back and keeps its rules.
+    #[test]
+    fn a_narrowed_include_gets_the_pattern_back_and_keeps_its_rules() {
+        let existing = json!({
+            "enforcement": "active",
+            "target": "branch",
+            "conditions": { "ref_name": { "include": ["refs/heads/release"], "exclude": [] } },
+            "rules": [
+                { "type": "required_signatures" },
+                { "type": "pull_request", "parameters": {
+                    "required_approving_review_count": 2,
+                    "require_code_owner_review": true } }
+            ],
+            "bypass_actors": []
+        });
+        assert!(!reread("main", &existing).covers_pattern);
+        let mut want = main_rule();
+        want.require_last_push_approval = false;
+        let body = apply(&want, &existing);
+        assert_eq!(
+            body["conditions"]["ref_name"]["include"],
+            json!(["refs/heads/main", "refs/heads/release"])
+        );
+        assert!(
+            body["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["type"] == "required_signatures")
+        );
+        let read = reread("main", &body);
+        assert!(read.covers_pattern);
+        assert_eq!(read.required_approvals, 2);
+        assert!(read.require_code_owner_review);
+    }
+
+    #[test]
+    fn an_uncovered_agent_rule_keeps_its_pull_request_requirement() {
+        // `milestone/*` is an agent rule: GitHub can't name who pushes, so
+        // devlore asks for no PR rule; one a human set stays.
+        let existing = json!({
+            "enforcement": "active",
+            "target": "branch",
+            "conditions": { "ref_name": { "include": ["refs/heads/milestone/v1"], "exclude": [] } },
+            "rules": [{ "type": "pull_request", "parameters": {
+                "required_approving_review_count": 1 } }],
+            "bypass_actors": []
+        });
+        let mut want = BranchProtection::none("milestone/*");
+        want.allow_force_push = false;
+        want.allow_deletion = false;
+        let body = apply(&want, &existing);
+        let read = reread("milestone/*", &body);
+        assert!(read.covers_pattern);
+        assert_eq!(read.push, Allow::no_one(), "{body}");
+        assert_eq!(read.required_approvals, 1);
     }
 
     #[test]
@@ -365,14 +484,19 @@ mod tests {
     }
 
     #[test]
-    fn a_ruleset_protects_only_branches_its_includes_cover() {
+    fn a_ruleset_covers_only_branches_its_includes_name() {
         let with = |target: &str, include: Value| {
             let mut body = ruleset_body(&main_rule(), None);
             body["target"] = json!(target);
             body["conditions"]["ref_name"]["include"] = include;
             body
         };
-        let read = |default: Option<&str>, body: &Value| from_ruleset("main", default, body);
+        let covers = |default: Option<&str>, body: &Value| {
+            from_ruleset("main", default, body)
+                .unwrap()
+                .unwrap()
+                .covers_pattern
+        };
         for covering in [
             json!(["refs/heads/main"]),
             json!(["~ALL"]),
@@ -380,9 +504,8 @@ mod tests {
             json!(["refs/heads/**"]),
             json!(["refs/heads/dev", "~DEFAULT_BRANCH"]),
         ] {
-            assert_eq!(
-                read(Some("main"), &with("branch", covering.clone())),
-                Some(main_rule()),
+            assert!(
+                covers(Some("main"), &with("branch", covering.clone())),
                 "{covering}"
             );
         }
@@ -392,30 +515,30 @@ mod tests {
             json!(["refs/tags/main"]),
             json!(["refs/heads/release/*"]),
         ] {
-            assert_eq!(
-                read(Some("main"), &with("branch", not_covering.clone())),
-                None,
+            assert!(
+                !covers(Some("main"), &with("branch", not_covering.clone())),
                 "{not_covering}"
             );
         }
         // ~DEFAULT_BRANCH covers main only when main is the default branch.
-        assert_eq!(
-            read(Some("trunk"), &with("branch", json!(["~DEFAULT_BRANCH"]))),
-            None
-        );
-        // A tag or push ruleset protects no branch.
-        assert_eq!(
-            read(Some("main"), &with("tag", json!(["refs/heads/main"]))),
-            None
-        );
-        assert_eq!(read(Some("main"), &with("push", json!(["~ALL"]))), None);
+        assert!(!covers(
+            Some("trunk"),
+            &with("branch", json!(["~DEFAULT_BRANCH"]))
+        ));
+        // A tag or push ruleset named for the pattern is refused, never
+        // rewritten into a branch ruleset.
+        for target in ["tag", "push"] {
+            let err =
+                from_ruleset("main", Some("main"), &with(target, json!(["~ALL"]))).unwrap_err();
+            assert!(err.contains("won't rewrite it"), "{err}");
+        }
     }
 
     #[test]
     fn a_disabled_ruleset_is_no_protection() {
         assert_eq!(
             from_ruleset("main", Some("main"), &json!({ "enforcement": "disabled" })),
-            None
+            Ok(None)
         );
     }
 }

@@ -673,6 +673,7 @@ pub fn protection_round_trips<X: ContractFixture>(fx: &X) {
         allow_force_push: false,
         allow_deletion: false,
         bypass: Default::default(),
+        covers_pattern: true,
     }
     .fit(&admin.protection_support());
     assert_eq!(ok("protection_get", admin.protection_get(&pattern)), None);

@@ -633,3 +633,20 @@ fn init_removes_its_own_stale_temp_files_and_nothing_else() {
     assert!(!repo.root().join(stale).exists());
     assert_eq!(repo.read(other), "mine");
 }
+
+#[test]
+fn stale_temp_cleanup_only_takes_temps_of_files_init_writes_there() {
+    let repo = Repo::fresh_nuxt();
+    ok(&repo.run(&["init", "--yes"]));
+    let stale = ".claude/.settings.json.devlore-0123456789abcdef.tmp";
+    // Same naming pattern, but for files init never writes in that folder.
+    let notes = ".notes.devlore-0123456789abcdef.tmp";
+    let misplaced = ".claude/.config.yaml.devlore-0123456789abcdef.tmp";
+    for f in [stale, notes, misplaced] {
+        repo.write(f, "x");
+    }
+    ok(&repo.run(&["init", "--yes"]));
+    assert!(!repo.root().join(stale).exists());
+    assert_eq!(repo.read(notes), "x");
+    assert_eq!(repo.read(misplaced), "x");
+}

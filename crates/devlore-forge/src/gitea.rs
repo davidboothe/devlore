@@ -1629,6 +1629,8 @@ impl RawProtection {
             } else {
                 BTreeSet::new()
             },
+            // A Gitea rule is named after its pattern.
+            covers_pattern: true,
         }
     }
 }

@@ -699,10 +699,10 @@ pub fn git_orphan(
     };
     if !remote_is_forge_repo(&push_url, forge_url, repo) {
         return Err(format!(
-            "git remote `origin` pushes to {}, not {repo} on {forge_url}: create the orphan \
-             branch {branch} there by hand (`git switch --orphan {branch}`, commit a README, \
-             push)",
-            redact(&push_url)
+            "git remote `origin` pushes to {}, not {repo} on {}: create the orphan branch \
+             {branch} there by hand (`git switch --orphan {branch}`, commit a README, push)",
+            redact(&push_url),
+            redact(forge_url)
         ));
     }
     let mut tree = String::new();

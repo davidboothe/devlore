@@ -108,6 +108,19 @@ pub struct BranchProtection {
     /// Who may bypass the protection: logins (Gitea) or actors (GitHub,
     /// e.g. `RepositoryRole 5`). devlore never adds any.
     pub bypass: BTreeSet<String>,
+    /// Whether the protection applies to the pattern's branches at all.
+    /// Always true on Gitea (a rule is named after its pattern). On GitHub
+    /// a `devlore: <pattern>` ruleset can hold restrictions (which still
+    /// protect its other refs) while its `include`/`exclude` leave the
+    /// pattern out: then this is false, and [`tighten`] keeps those
+    /// restrictions and sets it to true, so the next write covers the
+    /// pattern again.
+    #[serde(default = "yes")]
+    pub covers_pattern: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl BranchProtection {
@@ -126,6 +139,7 @@ impl BranchProtection {
             allow_force_push: true,
             allow_deletion: true,
             bypass: BTreeSet::new(),
+            covers_pattern: true,
         }
     }
 
@@ -335,6 +349,7 @@ pub fn desired(config: &Config, humans: &[String]) -> Result<Desired, DesiredErr
                 allow_force_push: false,
                 allow_deletion: false,
                 bypass: BTreeSet::new(),
+                covers_pattern: true,
             }
         } else {
             // The agent merges too: `devlore pr merge` is the one merge
@@ -362,6 +377,7 @@ pub fn desired(config: &Config, humans: &[String]) -> Result<Desired, DesiredErr
                 allow_force_push: false,
                 allow_deletion: false,
                 bypass: BTreeSet::new(),
+                covers_pattern: true,
             }
         };
         rules.push(protection);
@@ -557,6 +573,8 @@ pub fn tighten(
         allow_force_push: have.allow_force_push && want.allow_force_push,
         allow_deletion: have.allow_deletion && want.allow_deletion,
         bypass,
+        // Written so it covers the pattern, whatever the forge had.
+        covers_pattern: true,
     };
     out
 }
@@ -579,6 +597,13 @@ pub fn drift(
     };
     let r = &t.result;
     let mut out = Vec::new();
+    if !have.covers_pattern {
+        out.push(format!(
+            "devlore's rule for {} doesn't cover it (its include or exclude leaves the branch \
+             out)",
+            have.pattern
+        ));
+    }
     // An agent that may merge without a human's approval counting.
     let unapproved = |p: &BranchProtection| {
         agent.is_some_and(|a| {
@@ -667,6 +692,7 @@ mod tests {
             allow_force_push: false,
             allow_deletion: false,
             bypass: BTreeSet::new(),
+            covers_pattern: true,
         }
     }
 
@@ -749,6 +775,26 @@ mod tests {
         have.require_last_push_approval = true;
         let t = tighten(Some(&have), &main_rule(), &ids());
         assert!(t.result.require_last_push_approval);
+    }
+
+    #[test]
+    fn an_uncovered_rule_keeps_its_restrictions_is_written_and_drifts() {
+        let mut have = main_rule();
+        have.required_approvals = 2;
+        have.covers_pattern = false;
+        let t = tighten(Some(&have), &main_rule(), &ids());
+        assert!(t.result.covers_pattern);
+        assert_eq!(t.result.required_approvals, 2);
+        assert!(!t.unchanged(Some(&have)));
+        let d = drift(Some(&have), &main_rule(), &ids(), Some("agent"));
+        assert_eq!(
+            d,
+            [
+                "devlore's rule for main doesn't cover it (its include or exclude leaves the \
+              branch out)"
+            ]
+        );
+        assert!(drift(Some(&t.result), &main_rule(), &ids(), Some("agent")).is_empty());
     }
 
     #[test]

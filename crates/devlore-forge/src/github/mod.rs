@@ -1018,7 +1018,8 @@ impl Forge for GitHubForge {
         // `~DEFAULT_BRANCH` in the includes covers the pattern only when
         // it names the default branch.
         let default = self.repo_info()?.default_branch;
-        Ok(protect::from_ruleset(pattern, Some(&default), &ruleset))
+        protect::from_ruleset(pattern, Some(&default), &ruleset)
+            .map_err(|message| ForgeError::Conflict { message })
     }
 
     fn protection_overlaps(&self, _pattern: &str) -> Result<Vec<String>> {

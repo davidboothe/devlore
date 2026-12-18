@@ -682,3 +682,78 @@ fn the_git_orphan_push_refuses_an_origin_with_several_push_urls() {
     assert!(err.contains("not o/r on http://gitea.test"), "{err}");
     assert!(!err.contains("s3cr3t"), "{err}");
 }
+
+#[test]
+fn doctor_reports_a_rule_that_does_not_cover_its_branch_and_protect_repairs_it() {
+    let hub = FakeHub::with_capabilities(devlore_forge::Capabilities {
+        native_review_state: false,
+        native_sub_issues: true,
+    });
+    hub.put_file("main", ".devlore/config.yaml", SHARED)
+        .unwrap();
+    hub.set_permission("agent", Permission::Write);
+    hub.set_permission("david", Permission::Admin);
+    let w = World {
+        agent: hub.login("agent"),
+        reviewer: hub.login("reviewer"),
+        david: hub.login("david"),
+        hub,
+        config: resolve(&format!("{SHARED}human: {{ user: david }}\n")),
+    };
+    assert!(
+        forge_cmd::protect_cmd(&w.david, &w.config, POLICY, &[])
+            .unwrap()
+            .success
+    );
+    // A human narrowed the ruleset so it no longer covers main, and made it
+    // stricter for the refs it still covers.
+    let mut narrowed = w.david.protection_get("main").unwrap().unwrap();
+    narrowed.covers_pattern = false;
+    narrowed.required_approvals = 2;
+    narrowed.require_code_owner_review = true;
+    w.hub.set_protection(narrowed);
+    let text = doctor(&w, vec![token("agent", &w.agent), token("human", &w.david)]).stdout;
+    assert!(
+        text.contains("! main: devlore's rule for main doesn't cover it"),
+        "{text}"
+    );
+    let out = forge_cmd::protect_cmd(&w.david, &w.config, POLICY, &[]).unwrap();
+    assert!(out.success, "{}", out.stdout);
+    let main = w.david.protection_get("main").unwrap().unwrap();
+    assert!(main.covers_pattern);
+    assert_eq!(main.required_approvals, 2);
+    assert!(main.require_code_owner_review);
+}
+
+#[test]
+fn the_git_orphan_push_never_shows_a_token_in_the_forge_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["remote", "add", "origin", "http://mirror.test/o/r.git"])
+        .output()
+        .unwrap();
+    let files = vec![("README.md".to_string(), b"x\n".to_vec())];
+    let err = forge_cmd::git_orphan(
+        dir.path(),
+        "https://david:t0kenS3cret@gitea.test",
+        "o/r",
+        "devlore-assets",
+        &files,
+        "m",
+    )
+    .unwrap_err();
+    assert!(err.contains("not o/r on https://gitea.test/"), "{err}");
+    assert!(
+        !err.contains("t0kenS3cret") && !err.contains("david:"),
+        "{err}"
+    );
+}

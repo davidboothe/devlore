@@ -345,39 +345,38 @@ fn random_suffix() -> String {
     format!("{:016x}", h.finish())
 }
 
-/// Whether `name` is a temporary file [`write_file`] makes:
-/// `.<name>.devlore-<16 hex>.tmp`.
-fn is_init_temp(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix('.') else {
-        return false;
-    };
-    let Some(rest) = rest.strip_suffix(".tmp") else {
-        return false;
-    };
-    match rest.rsplit_once(".devlore-") {
-        Some((file, hex)) => {
-            !file.is_empty() && hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
-        }
-        None => false,
-    }
+/// The file a temporary file of [`write_file`]'s is for, from its name
+/// `.<file>.devlore-<16 hex>.tmp`, or `None` for any other name.
+fn init_temp_target(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix('.')?.strip_suffix(".tmp")?;
+    let (file, hex) = rest.rsplit_once(".devlore-")?;
+    (!file.is_empty() && hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(file)
 }
 
-/// Removes temporary files an interrupted `init` left in the folders it
-/// writes to (only regular files named as [`write_file`] names them, in
-/// folders that are inside the repository).
+/// Removes temporary files an interrupted `init` left behind: only
+/// regular files named as [`write_file`] names them, for a file `init`
+/// writes in that very folder, in folders inside the repository.
 fn remove_stale_temps(root: &Path, set: &StubSet) {
-    let mut dirs: Vec<String> = vec![
-        String::new(),
-        ".devlore".into(),
-        ".claude".into(),
-        CLAUDE_AGENTS.into(),
+    let mut written: Vec<(String, Vec<String>)> = vec![
+        (String::new(), vec![".gitignore".into()]),
+        (".devlore".into(), vec!["config.yaml".into()]),
+        (".claude".into(), vec!["settings.json".into()]),
+        (
+            CLAUDE_AGENTS.into(),
+            set.agents
+                .iter()
+                .map(|r| format!("devlore-{r}.md"))
+                .collect(),
+        ),
     ];
-    dirs.extend(
-        set.skills
-            .iter()
-            .map(|s| format!("{STUBS_DIR}/devlore-{s}")),
-    );
-    for rel in dirs {
+    written.extend(set.skills.iter().map(|s| {
+        (
+            format!("{STUBS_DIR}/devlore-{s}"),
+            vec!["SKILL.md".to_string()],
+        )
+    }));
+    for (rel, files) in written {
         if !rel.is_empty() && unsafe_path(root, &rel).is_some() {
             continue;
         }
@@ -387,7 +386,8 @@ fn remove_stale_temps(root: &Path, set: &StubSet) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let regular = entry.file_type().is_ok_and(|t| t.is_file());
-            if regular && is_init_temp(&name) {
+            let ours = init_temp_target(&name).is_some_and(|f| files.iter().any(|w| w == f));
+            if regular && ours {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -985,11 +985,17 @@ mod tests {
 
     #[test]
     fn only_inits_own_temp_names_are_stale_temps() {
-        assert!(is_init_temp(".settings.json.devlore-0123456789abcdef.tmp"));
-        assert!(!is_init_temp("settings.json.devlore-0123456789abcdef.tmp"));
-        assert!(!is_init_temp(".settings.json.devlore-123.tmp"));
-        assert!(!is_init_temp(".x.devlore-0123456789abcdeg.tmp"));
-        assert!(!is_init_temp(".devlore-0123456789abcdef.tmp"));
+        assert_eq!(
+            init_temp_target(".settings.json.devlore-0123456789abcdef.tmp"),
+            Some("settings.json")
+        );
+        assert_eq!(
+            init_temp_target("settings.json.devlore-0123456789abcdef.tmp"),
+            None
+        );
+        assert_eq!(init_temp_target(".settings.json.devlore-123.tmp"), None);
+        assert_eq!(init_temp_target(".x.devlore-0123456789abcdeg.tmp"), None);
+        assert_eq!(init_temp_target(".devlore-0123456789abcdef.tmp"), None);
         assert_ne!(random_suffix(), random_suffix());
     }
 

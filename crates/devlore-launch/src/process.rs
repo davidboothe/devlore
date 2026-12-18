@@ -274,7 +274,16 @@ mod tests {
             .arg("5")
             .spawn()
             .unwrap();
-        let args = command_line(child.id()).unwrap();
+        // Right after spawn the child may not have exec'd `sleep` yet (its
+        // command line is still empty): give it a moment.
+        let mut args = command_line(child.id()).unwrap_or_default();
+        for _ in 0..200 {
+            if !args.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            args = command_line(child.id()).unwrap_or_default();
+        }
         assert_eq!(args.last().map(String::as_str), Some("5"), "{args:?}");
         assert_eq!(process_info(child.id()).unwrap().ppid, std::process::id());
         child.kill().unwrap();

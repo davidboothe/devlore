@@ -1,0 +1,20 @@
+---
+source: crates/devlore/tests/doctor_cli.rs
+expression: "format!(\"$ devlore doctor\\n{text}$ echo $?\\n1\\n\")"
+---
+$ devlore doctor
+Binary      ✓ <version> satisfies >=0.0 (.devlore/config.yaml)
+Config      ✓ all layers valid
+Stubs       ! stub set v2 available, project has v1: run `devlore init --refresh`
+Tokens      ✓ agent (keychain)   ✓ reviewer (keychain)   ✓ human (keychain)
+Forge       ✓ labels   ✓ assets branch devlore-assets
+            ✗ issue dependencies are disabled: Settings › Repository › Enable issue dependencies
+Protection  ✓ milestone/*
+            ! main: forge allows agent merges, config says human. Run `devlore forge protect`
+Agents      ✓ claude (claude -p)   ✗ codex: `codex` not on PATH (roles.reviewer.agent)
+Launcher    local  (orca CLI not on PATH)
+Presence    none   (orca CLI not on PATH)
+Events      ! #1: comment 4 (spec_start) from david: agent event from `david`, which is not a devlore identity; ignored
+2 failed, 3 warnings
+$ echo $?
+1

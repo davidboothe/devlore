@@ -346,18 +346,6 @@ pub fn token_source(config: &Config, name: &str) -> Result<String, String> {
         .map_err(|_| format!("no token: run {}", TokenError::hint(name)))
 }
 
-/// Whether commands act on the test-only fake forge (no tokens needed).
-pub fn fake_forge_active() -> bool {
-    #[cfg(all(feature = "test-fake-forge", debug_assertions))]
-    {
-        std::env::var_os(TEST_FAKE_FORGE_ENV).is_some_and(|v| !v.is_empty())
-    }
-    #[cfg(not(all(feature = "test-fake-forge", debug_assertions)))]
-    {
-        false
-    }
-}
-
 /// Names the state file of a fake forge (`FakeHub::open`) every command
 /// acts on instead of the configured backend. Test-only: read only in
 /// debug builds with the `test-fake-forge` feature. A build with dev

@@ -291,13 +291,26 @@ pub fn gather(
             )));
         }
     }
-    let policy_warning = (!has_file && config.identities.is_some()).then(|| {
-        format!(
+    let no_identities = policy_config
+        .identities
+        .as_ref()
+        .is_none_or(|ids| ids.is_empty());
+    let policy_warning = if !has_file && config.identities.is_some() {
+        Some(format!(
             "warning: {policy_branch} has no {CONFIG_PATH}: merge rules, required checks and \
              QA fall back to devlore's defaults (every merge needs a human, no required \
              checks), and devlore identities are taken from this worktree's config\n"
-        )
-    });
+        ))
+    } else if has_file && no_identities {
+        // Without identities on the target branch, no agent event counts.
+        Some(format!(
+            "warning: {policy_branch}'s {CONFIG_PATH} has no identities: every devlore \
+             event from an agent is ignored until it names them (identities.agent, \
+             identities.reviewer)\n"
+        ))
+    } else {
+        None
+    };
     let bootstrap = (!has_file).then(|| policy_branch.clone());
     let (pr_comments, reviews) = match &pr {
         Some(p) => (

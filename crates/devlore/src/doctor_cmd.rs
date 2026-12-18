@@ -181,7 +181,10 @@ pub fn doctor(input: DoctorInput<'_>) -> Result<Output, Failure> {
 
     // Protection.
     match (checked, human.or(agent)) {
-        (Some(cfg), Some(forge)) => protection_rows(&mut r, forge, cfg, human.is_some()),
+        (Some(cfg), Some(forge)) => {
+            let humans = forge_cmd::humans(config.unwrap_or(cfg), &[]);
+            protection_rows(&mut r, forge, cfg, &humans, human.is_some())
+        }
         _ => r.row(
             "Protection",
             &[(Mark::Skip, "not checked: no token to read it with".into())],
@@ -323,8 +326,13 @@ fn forge_items(agent: &dyn Forge, config: &Config) -> Vec<(Mark, String)> {
     items
 }
 
-fn protection_rows(r: &mut Report, forge: &dyn Forge, config: &Config, as_human: bool) {
-    let humans = forge_cmd::humans(config, &[]);
+fn protection_rows(
+    r: &mut Report,
+    forge: &dyn Forge,
+    config: &Config,
+    humans: &[String],
+    as_human: bool,
+) {
     if humans.is_empty() {
         r.row(
             "Protection",
@@ -335,7 +343,7 @@ fn protection_rows(r: &mut Report, forge: &dyn Forge, config: &Config, as_human:
         );
         return;
     }
-    let drift = match forge_cmd::protection_drift(forge, config, &humans) {
+    let drift = match forge_cmd::protection_drift(forge, config, humans) {
         Ok(d) => d,
         Err(why) => {
             r.row("Protection", &[(Mark::Warn, why)]);

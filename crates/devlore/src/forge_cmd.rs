@@ -196,7 +196,12 @@ pub fn setup(
     // 5. Protection.
     if with_protect {
         match &s.human {
-            Some(Ok(human)) => protect_rows(&mut report, human.as_ref(), &config, &s.humans),
+            Some(Ok(human)) => protect_rows(
+                &mut report,
+                human.as_ref(),
+                &config,
+                &humans(worktree, &s.humans),
+            ),
             Some(Err(why)) => report.row("Protection", &[(Mark::Fail, why.clone())]),
             None => report.row(
                 "Protection",
@@ -306,7 +311,8 @@ pub fn dependencies_item(enabled: Option<bool>) -> (Mark, String) {
     }
 }
 
-/// The human accounts protection allows: `human.user` and every `--human`.
+/// The human accounts protection allows: `human.user` (a personal key,
+/// so from the worktree's config, never a branch's) and every `--human`.
 pub fn humans(config: &Config, extra: &[String]) -> Vec<String> {
     config
         .human
@@ -347,8 +353,10 @@ fn describe(p: &BranchProtection) -> String {
 }
 
 /// Applies (tightens) protection as `human`, one row item per rule.
-fn protect_rows(report: &mut Report, human: &dyn Forge, config: &Config, extra: &[String]) {
-    let wanted = match fitted(config, &humans(config, extra), &human.protection_support()) {
+/// `humans` come from the personal config (`human.user`) and `--human`;
+/// the merge rules and identities from the policy `config`.
+fn protect_rows(report: &mut Report, human: &dyn Forge, config: &Config, humans: &[String]) {
+    let wanted = match fitted(config, humans, &human.protection_support()) {
         Ok(d) => d,
         Err(why) => {
             report.row("Protection", &[(Mark::Fail, why)]);
@@ -440,7 +448,7 @@ pub fn protect_cmd(
     if let Some(note) = note {
         report.row("Config", &[(Mark::Warn, note)]);
     }
-    protect_rows(&mut report, human, &config, extra);
+    protect_rows(&mut report, human, &config, &humans(worktree, extra));
     let failed = report.failed() > 0;
     Ok(Output {
         stdout: report.render(),
@@ -477,4 +485,85 @@ pub fn protection_drift(
             (rule.pattern.clone(), drift)
         })
         .collect())
+}
+
+/// Runs git in `root`, returning trimmed stdout.
+fn git_in(root: &std::path::Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
+    use std::process::{Command as Proc, Stdio};
+    let mut cmd = Proc::new("git");
+    cmd.arg("-C").arg(root).args(args);
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("could not run git: {e}"))?;
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        std::io::Write::write_all(&mut pipe, bytes)
+            .map_err(|e| format!("could not write to git: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("git failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`git {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Makes the orphan branch with git where the forge's API can't (Gitea):
+/// a commit with no parent holding `files`, pushed to `origin`, which must
+/// be the configured repository. Nothing in the checkout changes.
+pub fn git_orphan(
+    root: &std::path::Path,
+    repo: &str,
+    branch: &str,
+    files: &[(String, Vec<u8>)],
+    message: &str,
+) -> Result<(), String> {
+    let origin = git_in(root, &["remote", "get-url", "origin"], None)
+        .map_err(|_| "no git remote `origin` to push the assets branch to".to_string())?;
+    let want = repo;
+    match crate::init_cmd::parse_remote(&origin) {
+        Some((_, _, found)) if found.eq_ignore_ascii_case(want) => {}
+        _ => {
+            return Err(format!(
+                "git remote `origin` isn't {want}: create the orphan branch {branch} there by                  hand (`git switch --orphan {branch}`, commit a README, push)"
+            ));
+        }
+    }
+    let mut tree = String::new();
+    for (path, bytes) in files {
+        if path.contains(['/', '\t', '\n']) {
+            return Err(format!("`{path}`: only top-level files"));
+        }
+        let blob = git_in(root, &["hash-object", "-w", "--stdin"], Some(bytes))?;
+        tree.push_str(&format!("100644 blob {blob}\t{path}\n"));
+    }
+    let tree = git_in(root, &["mktree"], Some(tree.as_bytes()))?;
+    let ident = [
+        "-c",
+        "user.name=devlore",
+        "-c",
+        "user.email=devlore@localhost",
+        "-c",
+        "commit.gpgsign=false",
+    ];
+    let has_name = git_in(root, &["config", "user.name"], None).is_ok();
+    let mut args: Vec<&str> = if has_name {
+        vec!["-c", "commit.gpgsign=false"]
+    } else {
+        ident.to_vec()
+    };
+    args.extend(["commit-tree", &tree, "-m", message]);
+    let commit = git_in(root, &args, None)?;
+    let refspec = format!("{commit}:refs/heads/{branch}");
+    git_in(root, &["push", "--quiet", "origin", &refspec], None)?;
+    Ok(())
 }

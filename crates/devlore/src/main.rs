@@ -1085,7 +1085,13 @@ fn forge(command: ForgeCommand) -> Result<Output, Failure> {
             let target = devlore_forge::connect::ForgeTarget::from_config(&config)
                 .map_err(|e| Failure::Message(e.to_string()))?;
             let orphan = |branch: &str, files: &[(String, Vec<u8>)], message: &str| {
-                git_orphan(&root, &target, branch, files, message)
+                forge_cmd::git_orphan(
+                    &root,
+                    &format!("{}/{}", target.owner, target.repo),
+                    branch,
+                    files,
+                    message,
+                )
             };
             let setup = forge_cmd::Setup {
                 agent: agent.as_ref(),
@@ -1105,87 +1111,6 @@ fn forge(command: ForgeCommand) -> Result<Output, Failure> {
             forge_cmd::protect_cmd(human.as_ref(), &config, policy, &humans)
         }
     }
-}
-
-/// Runs git in `root`, returning trimmed stdout.
-fn git_in(root: &std::path::Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
-    use std::process::{Command as Proc, Stdio};
-    let mut cmd = Proc::new("git");
-    cmd.arg("-C").arg(root).args(args);
-    cmd.stdin(if stdin.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("could not run git: {e}"))?;
-    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        pipe.write_all(bytes)
-            .map_err(|e| format!("could not write to git: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("git failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "`git {}` failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// Makes the orphan branch with git where the forge's API can't (Gitea):
-/// a commit with no parent holding `files`, pushed to `origin`, which must
-/// be the configured repository. Nothing in the checkout changes.
-fn git_orphan(
-    root: &std::path::Path,
-    target: &devlore_forge::connect::ForgeTarget,
-    branch: &str,
-    files: &[(String, Vec<u8>)],
-    message: &str,
-) -> Result<(), String> {
-    let origin = git_in(root, &["remote", "get-url", "origin"], None)
-        .map_err(|_| "no git remote `origin` to push the assets branch to".to_string())?;
-    let want = format!("{}/{}", target.owner, target.repo);
-    match init_cmd::parse_remote(&origin) {
-        Some((_, _, repo)) if repo.eq_ignore_ascii_case(&want) => {}
-        _ => {
-            return Err(format!(
-                "git remote `origin` isn't {want}: create the orphan branch {branch} there by                  hand (`git switch --orphan {branch}`, commit a README, push)"
-            ));
-        }
-    }
-    let mut tree = String::new();
-    for (path, bytes) in files {
-        if path.contains(['/', '\t', '\n']) {
-            return Err(format!("`{path}`: only top-level files"));
-        }
-        let blob = git_in(root, &["hash-object", "-w", "--stdin"], Some(bytes))?;
-        tree.push_str(&format!("100644 blob {blob}\t{path}\n"));
-    }
-    let tree = git_in(root, &["mktree"], Some(tree.as_bytes()))?;
-    let ident = [
-        "-c",
-        "user.name=devlore",
-        "-c",
-        "user.email=devlore@localhost",
-        "-c",
-        "commit.gpgsign=false",
-    ];
-    let has_name = git_in(root, &["config", "user.name"], None).is_ok();
-    let mut args: Vec<&str> = if has_name {
-        vec!["-c", "commit.gpgsign=false"]
-    } else {
-        ident.to_vec()
-    };
-    args.extend(["commit-tree", &tree, "-m", message]);
-    let commit = git_in(root, &args, None)?;
-    let refspec = format!("{commit}:refs/heads/{branch}");
-    git_in(root, &["push", "--quiet", "origin", &refspec], None)?;
-    Ok(())
 }
 
 fn doctor() -> Result<Output, Failure> {
@@ -1210,9 +1135,10 @@ fn doctor() -> Result<Output, Failure> {
         }
         for name in names {
             let source = auth_cmd::token_source(c, &name);
+            // No token, no handle: doctor says so rather than connecting.
             let forge = match &source {
-                Err(why) if !auth_cmd::fake_forge_active() => Err(why.clone()),
-                _ => handle(c, &name),
+                Err(why) => Err(why.clone()),
+                Ok(_) => handle(c, &name),
             };
             tokens.push(doctor_cmd::TokenCheck {
                 name,

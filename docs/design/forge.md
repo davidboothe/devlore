@@ -48,16 +48,26 @@ trait Forge {
     fn statuses(&self, sha: &str) -> Result<Vec<CheckStatus>>; // CI results
     fn merge(&self, n: u64, how: MergeMethod, expected_head: &str) -> Result<MergeResult>;
 
-    // Branches and files
-    fn branch_create(&self, name: &str, from: &str) -> Result<()>;
+    // Repository, branches and files
+    fn repo_info(&self) -> Result<RepoInfo>;                   // default branch, issue dependencies on?
+    fn branch_get(&self, name: &str) -> Result<Option<BranchInfo>>;
+    fn branch_create(&self, name: &str, start: &BranchStart) -> Result<BranchInfo>; // From(base) or Orphan
+    fn file_get(&self, branch: &str, path: &str) -> Result<Option<String>>;
     fn file_put(&self, branch: &str, path: &str, bytes: &[u8], msg: &str) -> Result<FileUrl>;
-    fn protection_apply(&self, rules: &[BranchRule]) -> Result<()>;  // backstop, see Merge policy
+
+    // Protection: backstop, see Merge policy
+    fn protection_support(&self) -> ProtectionSupport;          // what the forge can express
+    fn protection_get(&self, pattern: &str) -> Result<Option<BranchProtection>>;
+    fn protection_apply(&self, rules: &[BranchProtection]) -> Result<()>;
 
     // Labels and identity
-    fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<()>;
-    fn whoami(&self, as_: Identity) -> Result<User>;
+    fn labels(&self) -> Result<Vec<LabelSpec>>;
+    fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<LabelsEnsured>;
+    fn whoami(&self) -> Result<User>;                          // a handle acts as one account
 }
 ```
+
+`branch_create` with `BranchStart::Orphan` makes a branch whose one commit has no parent (the assets branch). GitHub does it with the git data API (blobs, a tree, a commit with no parents, a ref). Gitea's API can't make a commit without a parent, so the Gitea backend answers `Unsupported`, and `devlore forge setup` pushes the orphan commit with git from the human's checkout instead (`git hash-object`, `git mktree`, `git commit-tree`, then `git push origin <commit>:refs/heads/devlore-assets`; the working tree is never touched).
 
 Two rules apply to every call:
 
@@ -145,8 +155,8 @@ Every comment devlore writes starts with one machine-readable line, followed by 
 - **Who may write which event (trust rules).** The reducer only accepts an event from an allowed author:
   - Agent events must be authored by a devlore identity account. `review`, `fix_check` and `ruling` events count only from the reviewer identity (`identities.reviewer`; the agent identity when no reviewer is configured), judged by the target branch's config. Others are ignored and reported.
   - Human events (spec approval, merge approval, decisions) must be authored by a non-identity account **with write access (or higher) to the repo**, or by the agent identity with `"via":"chat"`, which only `devlore spec approve --by <login>` / `devlore pr approve <pr> --head <sha> --by <login>` writes (a chat event naming an identity as the human is ignored) after a human's explicit words in chat. devlore looks up the author's permission on the forge; an account with read access or none, or one whose lookup fails, is ignored and reported. (Tightened in #10: before, any non-identity account counted, so anyone able to comment on a public repo could approve.) The lookup is made with the agent identity's token. On Gitea only a repository admin may look up another account's permission, so with a non-admin agent the lookup fails with 403 and an approval line posted on the forge is ignored and reported: on Gitea, forge approval lines aren't trusted unless the lookup succeeds, so the human approves in chat (`devlore spec approve <n> --by <login>`). Don't make the agent identity a repo admin to get around this: admin would let agents change branch protection and merge rules. A human event counts only while the spec is awaiting approval, and a non-chat `spec_approval` only when its `by` is its author.
-  - Anyone can type a marker, but a marker from the wrong author is ignored, and `devlore doctor` reports it.
-- **Edits.** A devlore event whose comment was edited after posting is ignored and reported. Events are append-only, and corrections are new events.
+  - Anyone can type a marker, but a marker from the wrong author is ignored, and `devlore doctor` reports it (on open issues and their PRs, with the issue, comment and reason).
+- **Edits.** A devlore event whose comment was edited after posting is ignored and reported (`devlore doctor`). Events are append-only, and corrections are new events.
 - **Labels are a projection.** devlore keeps labels (`devlore/stage:review`, `devlore/spec:approved`, …) in sync because they're useful for humans and for filtering lists, but the reducer never reads them. A wrong label is a cosmetic bug, not a state bug. (Today the `dl-*` suite already treats `spec/approved` this way; devlore extends it to every label.)
 - **Versioning.** `v1` in the marker is the event schema version. The reducer reads every version it has ever written.
 
@@ -160,7 +170,7 @@ Both forges have native dependencies, but they're shaped differently. Parent/chi
 | Remove | `DELETE …/issues/{n}/dependencies`, same body | `DELETE …/dependencies/blocked_by/{issue_id}` |
 | Reverse view ("n blocks …") | `…/issues/{n}/blocks` (read and write) | `…/dependencies/blocking` (read only) |
 | Cross-repo | Yes, through `owner`/`repo` in the body | Not documented; assume same repo |
-| Needs enabling | Yes: repo setting "Enable issue dependencies". `devlore doctor` checks it | Always on |
+| Needs enabling | Yes: repo setting "Enable issue dependencies". `devlore forge setup` and `devlore doctor` check it | Always on |
 | Parent/child | **None native** | Native sub-issues: `POST …/issues/{p}/sub_issues {sub_issue_id}` (global id; same owner) |
 
 **What devlore does:**
@@ -179,6 +189,7 @@ Mockups and QA media are committed to a dedicated orphan branch, **`devlore-asse
   - Gitea: `<url>/<o>/<r>/raw/branch/devlore-assets/<path>`
   - GitHub: `https://github.com/<o>/<r>/blob/devlore-assets/<path>?raw=true` (renders for anyone who can see the repo, including private repos)
 - `devlore asset put <n> <file> --role designer` uploads the file and prints the markdown to embed. `devlore asset get <url>` fetches with the right token, so an agent can look at an image in a private repo.
+- **Creating it:** `devlore forge setup` makes the branch when it's missing, as an orphan with a README. On GitHub through the git data API; on Gitea, whose API can't make a parentless commit, with git from the human's checkout (`origin` must be the configured repository).
 - **Large files:** the contents API suits screenshots and short clips. For large videos, devlore falls back to a git push to the assets branch.
 - The branch is never rewritten. Pruning assets of long-closed issues is an optional later command.
 
@@ -246,12 +257,41 @@ flowchart LR
 
 ### Native protection as a backstop
 
-`devlore forge protect` writes the merge rules into the forge, so a stray `git push` or API call can't skip devlore:
+`devlore forge protect` (or `devlore forge setup --protect`) writes the merge rules into the forge, so a stray `git push` or API call by an agent can't skip devlore. It is the real boundary behind the launched-run guard ([launcher.md](launcher.md#launched-runs-cant-record-the-humans-decisions)): an agent that gets past devlore still meets the forge's own rules, and only a human's native approval satisfies them.
 
-- **Gitea:** branch protection per rule. `main` gets a merge whitelist of human accounts only; `milestone/*` allows the agent account.
-- **GitHub:** rulesets. `main` gets a `pull_request` rule requiring one approval. Because the machine account authors every PR and can't approve its own, GitHub itself then requires a human for `main`.
+**Who runs it.** Protection needs repository admin rights, so `forge protect` acts as **the human** (`human.user`, with the human's token), never as an identity. No identity should be a repository admin: `forge setup` warns when one is, because an admin agent could change protection itself. The humans protection allows are `human.user` plus any `--human <login>`; an identity can't be one of them.
 
-The backstop is optional, and `devlore doctor` reports when the forge's protection doesn't match config.
+**What it writes.** The merge rules are read from the default branch's `.devlore/config.yaml` (ADR 0020), first match per pattern, as `devlore_core::protect::desired` computes:
+
+| Rule | Direct pushes | Merges | Approvals | Also |
+| --- | --- | --- | --- | --- |
+| `merger: human` (e.g. `main`) | no one, humans included: everything arrives through a PR | the humans only | 1, counted only from the humans | stale approvals dismissed on push; a rejecting review blocks; the last push must be approved by someone other than its pusher (GitHub); no force pushes; no deletion |
+| `merger: agent` (e.g. `milestone/*`), or a `human` rule with `allow_agent_when` | the humans and the agent identity | the humans and the agent identity | not required by the forge (devlore's own gates hold) | no force pushes; no deletion |
+| A pattern that matches agents' own branches (`*`, `task/*`) | not protected: protecting it would stop agents pushing their work | | | |
+
+**Never looser.** `forge protect` reads what the forge has for each pattern and merges (`devlore_core::protect::tighten`): every setting ends at least as strict as it was. An identity loses rights a rule doesn't give it; anyone else keeps theirs; a stricter setting (more approvals, a shorter list) is kept and reported; a change that would loosen something (adding the human to an existing list that doesn't have them) isn't made, and is reported with `!`. Running it again changes nothing, and a run interrupted halfway is finished by the next one (each pattern is written on its own, created or replaced as a whole).
+
+| | Gitea | GitHub |
+| --- | --- | --- |
+| Where | Branch protection rule named after the pattern | Repository ruleset named `devlore: <pattern>`, targeting `refs/heads/<pattern>` |
+| Push rule | `enable_push` off (no one), or the push whitelist | a `pull_request` rule (no direct pushes) |
+| Merge rule | merge whitelist | none: rulesets can't name who merges |
+| Approvals | `required_approvals` with the approvals whitelist; `block_on_rejected_reviews`; `dismiss_stale_approvals` | `pull_request` with `required_approving_review_count: 1`, `dismiss_stale_reviews_on_push`, `require_last_push_approval` |
+| Force push / deletion | `enable_force_push` off; Gitea never deletes a protected branch | `non_fast_forward` and `deletion` rules |
+| Bypass | the bypass allowlist: devlore removes identities and adds no one | `bypass_actors`: devlore adds none, keeps existing ones and reports them |
+| Not touched | every other field (status checks, signed commits, file patterns, admin override) | other rulesets and classic branch protection, which stack on top and can only add rules; rules in devlore's ruleset that it doesn't model |
+
+**Gaps, per forge.** What protection can't stop, and what devlore does about it:
+
+- **GitHub: one machine account, and approvals from other accounts.** Every identity acts as the one machine account, which authors every PR and can't approve its own, so on `main` GitHub itself requires another account's approval. But any other account with write access counts: a second bot or token with write access could approve an agent's PR, and rulesets can't restrict whose approvals count or who merges. devlore sets `require_last_push_approval` (the last push needs someone else's approval) and dismisses stale approvals; the rest is a gap. To close it, keep the machine account the only non-human writer, or add a `CODEOWNERS` file naming only humans and turn on "Require review from Code Owners" in the ruleset (devlore keeps that setting once it's on; it doesn't write `CODEOWNERS` itself).
+- **GitHub: rulesets need a public repository or a paid plan.** On a private repository on GitHub Free, the rulesets API answers 404 or 403; `forge protect` reports it and nothing is protected.
+- **GitHub: a solo maintainer can't approve their own PR.** With one approval required and no bypass, the human's own PRs to `main` need another reviewer. Add the repository admin role as a bypass actor ("pull requests only") by hand if you work alone; devlore keeps it and lists it, and the machine account must never be an admin.
+- **Gitea: admins override.** A repository or site admin can merge past the whitelists unless "block admin merge override" is on. devlore leaves that setting as it is (the human is usually the owner); no identity may be an admin.
+- **Gitea: forge approval lines.** The approvals whitelist makes only the humans' native approvals count, so the reviewer identity's native `APPROVED` review never satisfies `main`. The devlore approval-line rule is separate (forge.md, trust rules): on Gitea, approve in chat or natively.
+- **Agent rules are loose by design.** On `milestone/*` the agent may push and merge (that's what the rule says), so protection there only keeps the reviewer identity and other accounts out and stops force pushes. devlore's own gates decide when the agent merges.
+- **Git credentials (SSH keys, credential helpers).** Agents run as the human's OS user, so a `git push` from a worktree uses whatever credentials that user's git has: usually the human's own SSH key or token, not the agent identity's. Protection is what makes that safe: on a `human` rule no one may push directly, humans included, so a push to `main` with the human's credentials is refused too, and a merge still needs the human's native approval, which a git credential can't give. On an `agent` rule a push with the human's credentials is allowed (the humans are on the push list), which is no more than the rule already lets the agent do. To attribute agents' pushes to the agent account, give worktrees the agent's credentials (an HTTPS remote with the agent's token through a credential helper, or a separate SSH key with `core.sshCommand`); devlore doesn't set that up yet.
+
+The backstop is optional. `devlore doctor` compares the forge's protection with what `forge protect` would write and reports each looser setting (`! main: forge allows agent merges, config says human. Run devlore forge protect`). Reading protection also needs admin rights, so doctor checks it with the human's token; without one it says it couldn't check.
 
 ## Testing
 

@@ -110,7 +110,7 @@ A process is in a launched run when any of these holds:
 
 The check fails closed: when that scan can't tell (the worktrees directory can't be read, or a run counts as live without a record that names its supervisor), the command refuses too. Without `paths.worktrees` there is nothing to scan, and the first two checks decide.
 
-This is hardening against an agent that a prompt injection (text in an issue, a PR or a file) or plain confusion talks into "approving", not a security boundary. A same-user process set on evading it can detach from the supervisor (a daemon in a session of its own) and drop the variable, or read the human's token itself. The real boundary is the human's own approval on the forge, with branch protection requiring it (stage 6).
+This is hardening against an agent that a prompt injection (text in an issue, a PR or a file) or plain confusion talks into "approving", not a security boundary. A same-user process set on evading it can detach from the supervisor (a daemon in a session of its own) and drop the variable, or read the human's token itself. The real boundary is the human's own approval on the forge, with branch protection requiring it: `devlore forge protect` ([forge.md](forge.md#native-protection-as-a-backstop), which also lists what protection can't stop on each forge).
 
 ## Commands
 

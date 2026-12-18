@@ -77,7 +77,7 @@ State is a pure function (a reducer) over the issue's and PR's event history. Th
 
 **Today:** roles end with "Return exactly: VERDICT: …", and the orchestrator parses the sub-agent's reply. That only works when the orchestrator spawned the sub-agent itself, so Codex can't review for a Claude orchestrator.
 
-**devlore:** a role submits its result with a command, such as `devlore review submit 57 --findings findings.json` or `devlore drift submit 42 --verdict minor --notes notes.md`. devlore checks it against a schema (finding ids, severities, file and line), writes the forge comment and inline comments, and records the event. The orchestrator then reads `next`. A role can run as a sub-agent of the orchestrator or as a separate agent of a different kind, started by a launcher; the protocol is the same either way.
+**devlore:** a role submits its result with a command, such as `devlore review submit 57 --head 3f2a9c1 --findings findings.json` or `devlore drift submit 42 --verdict minor --notes notes.md`. devlore checks it against a schema (finding ids, severities, file and line), writes the forge comment and inline comments, and records the event. The orchestrator then reads `next`. A role can run as a sub-agent of the orchestrator or as a separate agent of a different kind, started by a launcher; the protocol is the same either way.
 
 ### 4. Findings are first-class
 

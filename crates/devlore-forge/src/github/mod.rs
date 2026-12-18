@@ -34,6 +34,8 @@
 //! - **CI** is the combined commit status plus check runs (GitHub Actions
 //!   reports through check runs). A fine-grained token needs read access to
 //!   commit statuses and checks.
+//! - **Files** are `GET /contents/{path}?ref={branch}` (base64), through the
+//!   ETag cache; a 404 is `None`.
 //!
 //! The live contract suite is `tests/contract_github.rs`.
 
@@ -858,6 +860,18 @@ impl Forge for GitHubForge {
     }
 
     // Labels
+
+    fn file_get(&self, branch: &str, path: &str) -> Result<Option<String>> {
+        let rest = crate::contents::request_path(branch, path, segment)?;
+        // Through the ETag cache: rereading an unchanged config is a 304.
+        let response = match self.get(&self.repo_path(&rest)) {
+            Ok(response) => response,
+            Err(ForgeError::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let value: serde_json::Value = self.http.json(&response)?;
+        crate::contents::decode(path, value).map(Some)
+    }
 
     fn labels_ensure(&self, labels: &[LabelSpec]) -> Result<LabelsEnsured> {
         let existing: Vec<GhLabel> = self.get_all(&self.repo_path("/labels"))?;

@@ -1,0 +1,114 @@
+{
+  "name": "Push after approval",
+  "issue": 42,
+  "body_hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+  "config": {
+    "workflow": {
+      "qa": false
+    }
+  },
+  "steps": [
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "review_request",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "round": 1
+      }
+    },
+    {
+      "comment": {
+        "author": "david",
+        "kind": "spec_approval",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "by": "david"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "drift-check",
+        "agent": "claude"
+      },
+      "label": "approved"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "drift",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "verdict": "minor",
+        "agent": "claude"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "build",
+        "agent": "claude",
+        "via": "launcher"
+      },
+      "label": "drift minor"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "pr_open",
+        "pr": 57,
+        "branch": "task/42-export",
+        "base": "milestone/v1",
+        "head": "abc",
+        "agent": "claude"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "full",
+        "agent": "codex",
+        "pr": 57,
+        "head": "abc"
+      },
+      "label": "pr open"
+    },
+    {
+      "comment": {
+        "author": "reviewer",
+        "kind": "review",
+        "round": 1,
+        "verdict": "approved",
+        "head": "abc",
+        "findings": []
+      },
+      "expect": {
+        "action": "merge",
+        "head": "abc",
+        "merger": "agent"
+      },
+      "label": "approved at abc"
+    },
+    {
+      "forge": {
+        "head": "def"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "fix-check",
+        "head": "def"
+      },
+      "label": "push def"
+    },
+    {
+      "comment": {
+        "author": "reviewer",
+        "kind": "fix_check",
+        "round": 2,
+        "head": "def",
+        "results": []
+      },
+      "expect": {
+        "action": "merge",
+        "head": "def",
+        "merger": "agent"
+      },
+      "label": "fix check at def"
+    }
+  ]
+}

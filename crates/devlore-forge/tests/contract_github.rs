@@ -396,3 +396,10 @@ fn github_own_permission_allows_writes() {
     contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::own_permission_allows_writes(&fx());
 }
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
+fn github_file_get_reads_one_branch() {
+    contract::require_live("DEVLORE_LIVE_GITHUB");
+    contract::file_get_reads_one_branch(&fx());
+}

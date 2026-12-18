@@ -1,0 +1,147 @@
+{
+  "name": "Human merge on main",
+  "issue": 42,
+  "body_hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+  "config": {
+    "merge": {
+      "required_checks": [
+        "test",
+        "lint"
+      ]
+    }
+  },
+  "steps": [
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "review_request",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "round": 1
+      }
+    },
+    {
+      "comment": {
+        "author": "david",
+        "kind": "spec_approval",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "by": "david"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "drift-check",
+        "agent": "claude"
+      },
+      "label": "approved"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "drift",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "verdict": "minor",
+        "agent": "claude"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "build",
+        "agent": "claude",
+        "via": "launcher"
+      },
+      "label": "drift minor"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "pr_open",
+        "pr": 57,
+        "branch": "task/42-export",
+        "base": "main",
+        "head": "3f2a9c1aa0",
+        "agent": "claude"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "full",
+        "agent": "codex",
+        "pr": 57,
+        "head": "3f2a9c1aa0"
+      },
+      "label": "pr open"
+    },
+    {
+      "comment": {
+        "author": "reviewer",
+        "kind": "review",
+        "round": 1,
+        "verdict": "approved",
+        "head": "3f2a9c1aa0",
+        "findings": []
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "qa",
+        "head": "3f2a9c1aa0"
+      }
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "qa",
+        "head": "3f2a9c1aa0",
+        "verdict": "pass"
+      },
+      "expect": {
+        "action": "wait",
+        "on": "ci",
+        "checks": [
+          "test",
+          "lint"
+        ]
+      }
+    },
+    {
+      "forge": {
+        "checks": {
+          "test": "success",
+          "lint": "success"
+        }
+      },
+      "expect": {
+        "action": "ask-human",
+        "issue": 42,
+        "reason": "merge_approval",
+        "link": "https://github.com/acme/app/pull/57"
+      },
+      "label": "gates pass"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "merge_approval",
+        "head": "3f2a9c1aa0",
+        "by": "david",
+        "via": "chat"
+      },
+      "expect": {
+        "action": "merge",
+        "issue": 42,
+        "pr": 57,
+        "head": "3f2a9c1aa0",
+        "merger": "human",
+        "method": "squash"
+      },
+      "label": "approved in chat"
+    },
+    {
+      "forge": {
+        "state": "merged"
+      },
+      "expect": {
+        "action": "done"
+      },
+      "label": "merged"
+    }
+  ]
+}

@@ -92,6 +92,9 @@ pub struct Trust {
     pub identities: BTreeSet<String>,
     /// `identities.agent.user`, lowercased, when configured.
     pub agent: Option<String>,
+    /// `identities.reviewer.user`, lowercased, when configured: the account
+    /// that writes reviews, fix checks and rulings (forge.md, "Identities").
+    pub reviewer: Option<String>,
     /// Repo permission by lowercased login. A login missing here counts as
     /// [`Permission::Unknown`]. [`permission_lookups`] lists the logins to
     /// look up.
@@ -111,8 +114,15 @@ impl Trust {
                 .map(|s| s.as_ref().to_lowercase())
                 .collect(),
             agent: agent.map(str::to_lowercase),
+            reviewer: None,
             permissions: BTreeMap::new(),
         }
+    }
+
+    /// Names the reviewer identity's login (case is ignored).
+    pub fn with_reviewer(mut self, login: Option<&str>) -> Self {
+        self.reviewer = login.map(str::to_lowercase);
+        self
     }
 
     /// Records a login's repo permission (case is ignored).
@@ -140,14 +150,27 @@ impl Trust {
         let agent = identities
             .and_then(|ids| ids.get("agent"))
             .and_then(|id| id.user.as_deref());
-        Trust::new(logins, agent)
+        let reviewer = identities
+            .and_then(|ids| ids.get("reviewer"))
+            .and_then(|id| id.user.as_deref());
+        Trust::new(logins, agent).with_reviewer(reviewer)
     }
 
-    fn is_identity(&self, login: &str) -> bool {
+    /// Whether `login` is a devlore identity (case is ignored).
+    pub fn is_identity(&self, login: &str) -> bool {
         self.identities.contains(&login.to_lowercase())
     }
 
-    fn is_agent(&self, login: &str) -> bool {
+    /// Whether `login` is the reviewer identity (case is ignored); with no
+    /// reviewer configured, the agent identity writes the reviewer's
+    /// events.
+    pub fn is_reviewer(&self, login: &str) -> bool {
+        let reviewer = self.reviewer.as_deref().or(self.agent.as_deref());
+        reviewer == Some(login.to_lowercase().as_str())
+    }
+
+    /// Whether `login` is the agent identity (case is ignored).
+    pub fn is_agent(&self, login: &str) -> bool {
         self.agent.as_deref() == Some(login.to_lowercase().as_str())
     }
 }

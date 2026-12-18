@@ -381,3 +381,11 @@ fn gitea_own_permission_allows_writes() {
     let fx = GiteaFixture::live();
     contract::own_permission_allows_writes(&fx);
 }
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
+fn gitea_file_get_reads_one_branch() {
+    contract::require_live(LIVE);
+    let fx = GiteaFixture::live();
+    contract::file_get_reads_one_branch(&fx);
+}

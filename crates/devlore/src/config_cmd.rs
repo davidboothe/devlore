@@ -23,6 +23,8 @@ use devlore_core::config::{
     Resolved, render,
 };
 
+use devlore_forge::Forge;
+
 use crate::content::{ContentError, Source};
 
 /// A failed config command.
@@ -210,6 +212,129 @@ pub fn resolve(flags: Vec<String>) -> Result<Resolved, Failure> {
     Ok(config::resolve(&inputs, &presets)?)
 }
 
+/// The config with the shared file of target branch `branch` (`text`, its
+/// `.devlore/config.yaml`, or `None` when it has none) as the project layer
+/// in place of the worktree's (ADR 0020). The personal layers stay: they
+/// can't set shared keys. Local presets the branch's file extends are read
+/// from that branch on the forge ([`BranchPresets`]), never from disk.
+pub fn resolve_for_branch(
+    forge: &dyn Forge,
+    branch: &str,
+    text: Option<&str>,
+) -> Result<Resolved, Failure> {
+    let (inputs, presets) = gather(Vec::new())?;
+    resolve_branch(inputs, presets, forge, branch, text)
+}
+
+/// [`resolve_for_branch`] with the personal layers given (tests pass
+/// none), bundled presets from `content` and personal local presets
+/// relative to `root`.
+pub fn resolve_for_branch_with(
+    inputs: Inputs,
+    root: &Path,
+    content: Source,
+    forge: &dyn Forge,
+    branch: &str,
+    text: Option<&str>,
+) -> Result<Resolved, Failure> {
+    let presets = FsPresets {
+        root: root.to_path_buf(),
+        content,
+    };
+    resolve_branch(inputs, presets, forge, branch, text)
+}
+
+fn resolve_branch(
+    mut inputs: Inputs,
+    disk: FsPresets,
+    forge: &dyn Forge,
+    branch: &str,
+    text: Option<&str>,
+) -> Result<Resolved, Failure> {
+    inputs.project = text.map(|text| FileInput {
+        path: format!("{PROJECT_CONFIG} on {branch}"),
+        id: branch_id(branch, PROJECT_CONFIG),
+        text: text.to_string(),
+    });
+    let presets = BranchPresets {
+        forge,
+        branch: branch.to_string(),
+        disk,
+    };
+    Ok(config::resolve(&inputs, &presets)?)
+}
+
+/// The shared config file, relative to the repository root.
+const PROJECT_CONFIG: &str = ".devlore/config.yaml";
+
+/// The loader handle of `path` (relative to the repository root) on
+/// `branch`. Git refuses `:` in branch names, so the prefix is unambiguous.
+fn branch_id(branch: &str, path: &str) -> String {
+    format!("branch:{branch}:{path}")
+}
+
+/// Joins `rel` onto the directory of `from` (both relative to the
+/// repository root), folding `.` and `..`; `None` when the result would
+/// leave the repository or `rel` is absolute.
+pub fn repo_join(from: &str, rel: &str) -> Option<String> {
+    if rel.starts_with('/') || rel.contains('\\') {
+        return None;
+    }
+    let mut parts: Vec<&str> = from.split('/').filter(|p| !p.is_empty()).collect();
+    parts.pop();
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            seg => parts.push(seg),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Loads presets for a target branch's config: a local preset named by a
+/// file on the branch is fetched from that branch with
+/// [`Forge::file_get`]; a preset missing there, or a path leaving the
+/// repository, is an error (fail closed). Bundled presets, and presets
+/// named by the personal layers, load as [`FsPresets`] does.
+struct BranchPresets<'a> {
+    forge: &'a dyn Forge,
+    branch: String,
+    disk: FsPresets,
+}
+
+impl PresetLoader for BranchPresets<'_> {
+    fn load(&self, from: &str, reference: &PresetRef) -> Result<PresetFile, String> {
+        let PresetRef::Path(rel) = reference else {
+            return self.disk.load(from, reference);
+        };
+        let prefix = branch_id(&self.branch, "");
+        let Some(from_path) = from.strip_prefix(&prefix) else {
+            return self.disk.load(from, reference);
+        };
+        let path = repo_join(from_path, rel).ok_or_else(|| {
+            format!(
+                "`{rel}` (from {from_path} on {}) leaves the repository",
+                self.branch
+            )
+        })?;
+        let text = self
+            .forge
+            .file_get(&self.branch, &path)
+            .map_err(|e| format!("could not read {path} on {}: {e}", self.branch))?
+            .ok_or_else(|| format!("{path} is not on {}", self.branch))?;
+        Ok(PresetFile {
+            id: branch_id(&self.branch, &path),
+            origin: PresetOrigin::File {
+                path: format!("{path} on {}", self.branch),
+            },
+            text,
+        })
+    }
+}
+
 /// Resolves `inputs`, loading bundled presets from `content` and local ones
 /// relative to `root`. For callers (and tests) that gather inputs
 /// themselves.
@@ -252,4 +377,29 @@ pub fn schema() -> String {
         "{}\n",
         serde_json::to_string_pretty(&schema).expect("a JSON value serializes")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repo_join;
+
+    #[test]
+    fn preset_paths_stay_inside_the_repository() {
+        let from = ".devlore/config.yaml";
+        assert_eq!(
+            repo_join(from, "./presets/x.yaml").as_deref(),
+            Some(".devlore/presets/x.yaml")
+        );
+        assert_eq!(
+            repo_join(from, "../presets/house.yaml").as_deref(),
+            Some("presets/house.yaml")
+        );
+        assert_eq!(repo_join(from, "../../up.yaml"), None);
+        assert_eq!(repo_join(from, "/etc/x.yaml"), None);
+        assert_eq!(repo_join(from, ".."), None);
+        assert_eq!(
+            repo_join(".devlore/presets/x.yaml", "y.yaml").as_deref(),
+            Some(".devlore/presets/y.yaml")
+        );
+    }
 }

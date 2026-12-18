@@ -133,6 +133,21 @@ pub trait Forge {
     /// and the PR stays open.
     fn merge(&self, n: u64, method: MergeMethod, expected_head: &str) -> Result<MergeResult>;
 
+    // Files
+
+    /// The text of the file at `path` (relative to the repository root, e.g.
+    /// `.devlore/config.yaml`) on `branch`, or `None` when the file isn't
+    /// there. devlore reads merge policy from a PR's target branch this way
+    /// (ADR 0020), never from the PR's own branch.
+    ///
+    /// The forge answers "no such file" and "no such branch" alike, so both
+    /// are `None`. A path that is empty, absolute or has a `.`/`..` segment
+    /// is [`ForgeError::Invalid`](crate::ForgeError::Invalid) before any
+    /// request; so is a path naming a directory or anything else that isn't
+    /// a regular file. A file that isn't UTF-8 text is
+    /// [`ForgeError::Decode`](crate::ForgeError::Decode).
+    fn file_get(&self, branch: &str, path: &str) -> Result<Option<String>>;
+
     // Labels
 
     /// Creates missing labels and updates ones whose color or description

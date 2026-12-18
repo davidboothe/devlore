@@ -1,0 +1,113 @@
+{
+  "name": "Clean pass",
+  "issue": 42,
+  "body_hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+  "steps": [
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "review_request",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "round": 1
+      }
+    },
+    {
+      "comment": {
+        "author": "david",
+        "kind": "spec_approval",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "by": "david"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "drift-check",
+        "agent": "claude"
+      },
+      "label": "approved"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "drift",
+        "hash": "9c41e07b2f6d0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293",
+        "verdict": "minor",
+        "agent": "claude"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "developer",
+        "mode": "build",
+        "agent": "claude",
+        "via": "launcher"
+      },
+      "label": "drift minor"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "pr_open",
+        "pr": 57,
+        "branch": "task/42-export",
+        "base": "milestone/v1",
+        "head": "3f2a9c1aa0",
+        "agent": "claude"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "reviewer",
+        "mode": "full",
+        "agent": "codex",
+        "pr": 57,
+        "head": "3f2a9c1aa0"
+      },
+      "label": "pr open"
+    },
+    {
+      "comment": {
+        "author": "reviewer",
+        "kind": "review",
+        "round": 1,
+        "verdict": "approved",
+        "head": "3f2a9c1aa0",
+        "findings": [],
+        "agent": "codex"
+      },
+      "expect": {
+        "action": "run-role",
+        "role": "qa",
+        "pr": 57,
+        "head": "3f2a9c1aa0"
+      },
+      "label": "review approved"
+    },
+    {
+      "comment": {
+        "author": "agent",
+        "kind": "qa",
+        "head": "3f2a9c1aa0",
+        "verdict": "pass",
+        "agent": "claude"
+      },
+      "expect": {
+        "action": "merge",
+        "issue": 42,
+        "pr": 57,
+        "head": "3f2a9c1aa0",
+        "merger": "agent",
+        "method": "squash"
+      },
+      "label": "qa pass"
+    },
+    {
+      "forge": {
+        "state": "merged",
+        "issue_closed": true
+      },
+      "expect": {
+        "action": "done",
+        "issue": 42
+      },
+      "label": "merged"
+    }
+  ]
+}

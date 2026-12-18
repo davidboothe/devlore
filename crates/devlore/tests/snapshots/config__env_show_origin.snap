@@ -19,6 +19,8 @@ workflow:
   brainstorm: true                                                        # preset base
   drift_check: true                                                       # preset base
   qa: true                                                                # preset base
+  review:
+    fix_check_limit: 2                                                    # default
 spec:
   ai_review: required                                                     # preset base
   ac:

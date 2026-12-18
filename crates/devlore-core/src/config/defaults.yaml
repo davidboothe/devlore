@@ -5,3 +5,7 @@ launcher: auto
 presence: auto
 assets:
   branch: devlore-assets
+workflow:
+  review:
+    # Escalate to the human after this many failed fix checks on one finding.
+    fix_check_limit: 2

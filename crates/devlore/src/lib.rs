@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod build_cmd;
 pub mod config_cmd;
 pub mod content;
 pub mod spec_cmd;

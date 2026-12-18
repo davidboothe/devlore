@@ -1584,3 +1584,76 @@ fn an_unknown_permission_is_a_decode_error() {
     let err = gh.permission("reviewer").unwrap_err();
     assert!(matches!(err, ForgeError::Decode { .. }), "{err:?}");
 }
+
+// Files
+
+#[test]
+fn file_get_decodes_base64_and_rereads_through_the_etag_cache() {
+    let script = fixture("file_get_etag.json");
+    let (gh, _) = forge(&script);
+    let want = "merge:\n  rules:\n    - branch: main\n      merger: human\n";
+    assert_eq!(
+        gh.file_get("main", ".devlore/config.yaml")
+            .unwrap()
+            .as_deref(),
+        Some(want)
+    );
+    // The second read is a 304 answered from the cache.
+    assert_eq!(
+        gh.file_get("main", ".devlore/config.yaml")
+            .unwrap()
+            .as_deref(),
+        Some(want)
+    );
+    // A branch without the file is a 404: `None`, not an error.
+    assert_eq!(
+        gh.file_get("milestone/v1", ".devlore/config.yaml").unwrap(),
+        None
+    );
+    script.assert_done();
+    let sent = script.requests();
+    assert_eq!(sent[0].header_value("If-None-Match"), None);
+    assert_eq!(
+        sent[1].header_value("If-None-Match"),
+        Some("W/\"7c9e2b0f4a1d\"")
+    );
+}
+
+#[test]
+fn file_get_refuses_a_directory_and_a_bad_path_without_guessing() {
+    let script = scripted();
+    script.expect(
+        Method::Get,
+        &format!("{REPO}/contents/.devlore?ref=main"),
+        Reply::json(200, json!([{ "type": "file", "name": "config.yaml" }])),
+    );
+    let (gh, _) = forge(&script);
+    assert!(matches!(
+        gh.file_get("main", ".devlore"),
+        Err(ForgeError::Invalid { .. })
+    ));
+    // Refused before any request.
+    assert!(matches!(
+        gh.file_get("main", "../secrets"),
+        Err(ForgeError::Invalid { .. })
+    ));
+    script.assert_done();
+}
+
+#[test]
+fn file_get_passes_other_errors_through() {
+    let script = scripted();
+    script.expect(
+        Method::Get,
+        &format!("{REPO}/contents/a.txt?ref=main"),
+        Reply::json(
+            403,
+            json!({ "message": "Resource not accessible by integration" }),
+        ),
+    );
+    let (gh, _) = forge(&script);
+    assert!(matches!(
+        gh.file_get("main", "a.txt"),
+        Err(ForgeError::Forbidden { .. })
+    ));
+}

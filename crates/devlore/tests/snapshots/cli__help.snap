@@ -7,12 +7,22 @@ Take work from an idea to a merged pull request
 Usage: devlore <COMMAND>
 
 Commands:
-  auth    Store and check forge tokens
-  config  Show, query and check the resolved config
-  skill   Show bundled skills, or load one with config values filled in
-  role    Show a role's text with the project's override applied
-  spec    Write, review, hand off and approve specs
-  help    Print this message or the help of the given subcommand(s)
+  auth        Store and check forge tokens
+  config      Show, query and check the resolved config
+  skill       Show bundled skills, or load one with config values filled in
+  role        Show a role's text with the project's override applied
+  spec        Write, review, hand off and approve specs
+  pr          Open, approve and merge an issue's PR
+  review      Submit the PR's full review, or the developer's response to it
+  drift       Submit a drift check of an approved spec
+  fixcheck    Submit a fix check
+  ruling      Submit the tie-breaker's rulings
+  qa          Submit a QA result
+  escalation  Resolve escalations with the human's decision
+  next        Print the one next action for an issue (never writes)
+  findings    List a PR's review findings and where each stands
+  stage       Move an issue to a stage, if the stage's guards pass
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help

@@ -65,11 +65,14 @@ pub enum EventKind {
     SpecSubmit,
     /// The AI spec review's result at a body hash: passed, or gaps.
     SpecReview,
+    /// The developer opened the issue's PR: records its number, branch,
+    /// target branch and head (issue #11).
+    PrOpen,
 }
 
 impl EventKind {
     /// Every known kind.
-    pub const ALL: [EventKind; 15] = [
+    pub const ALL: [EventKind; 16] = [
         EventKind::ReviewRequest,
         EventKind::ChangeRequest,
         EventKind::SpecApproval,
@@ -85,6 +88,7 @@ impl EventKind {
         EventKind::SpecStart,
         EventKind::SpecSubmit,
         EventKind::SpecReview,
+        EventKind::PrOpen,
     ];
 
     /// The `kind` value in the marker JSON.
@@ -105,6 +109,7 @@ impl EventKind {
             EventKind::SpecStart => "spec_start",
             EventKind::SpecSubmit => "spec_submit",
             EventKind::SpecReview => "spec_review",
+            EventKind::PrOpen => "pr_open",
         }
     }
 

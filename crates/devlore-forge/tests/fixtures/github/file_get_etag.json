@@ -1,0 +1,46 @@
+[
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/contents/.devlore/config.yaml?ref=main",
+    "status": 200,
+    "headers": {
+      "etag": "W/\"7c9e2b0f4a1d\""
+    },
+    "body": {
+      "name": "config.yaml",
+      "path": ".devlore/config.yaml",
+      "sha": "5b1d3c6f0e8a4f6a0b5e3a9d4c2f1e0d9c8b7a65",
+      "size": 55,
+      "url": "https://api.github.com/repos/octo/devlore-scratch/contents/.devlore/config.yaml?ref=main",
+      "html_url": "https://github.com/octo/devlore-scratch/blob/main/.devlore/config.yaml",
+      "git_url": "https://api.github.com/repos/octo/devlore-scratch/git/blobs/5b1d3c6f0e8a4f6a0b5e3a9d4c2f1e0d9c8b7a65",
+      "download_url": "https://raw.githubusercontent.com/octo/devlore-scratch/main/.devlore/config.yaml",
+      "type": "file",
+      "content": "bWVyZ2U6CiAgcnVsZXM6CiAgICAtIGJyYW5jaDogbWFpbgogICAgICBtZXJn\nZXI6IGh1bWFuCg==\n",
+      "encoding": "base64",
+      "_links": {
+        "self": "https://api.github.com/repos/octo/devlore-scratch/contents/.devlore/config.yaml?ref=main",
+        "git": "https://api.github.com/repos/octo/devlore-scratch/git/blobs/5b1d3c6f0e8a4f6a0b5e3a9d4c2f1e0d9c8b7a65",
+        "html": "https://github.com/octo/devlore-scratch/blob/main/.devlore/config.yaml"
+      }
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/contents/.devlore/config.yaml?ref=main",
+    "status": 304,
+    "headers": {
+      "etag": "W/\"7c9e2b0f4a1d\""
+    }
+  },
+  {
+    "method": "GET",
+    "path": "/repos/octo/devlore-scratch/contents/.devlore/config.yaml?ref=milestone%2Fv1",
+    "status": 404,
+    "body": {
+      "message": "Not Found",
+      "documentation_url": "https://docs.github.com/rest/repos/contents#get-repository-content",
+      "status": "404"
+    }
+  }
+]

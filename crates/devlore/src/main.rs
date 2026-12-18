@@ -11,7 +11,8 @@ use clap::{Args, Parser, Subcommand};
 
 use devlore::config_cmd::{self, Failure};
 use devlore::content::{self, ContentError, Source};
-use devlore::{InputFile, Output, spec_cmd, text_cmd};
+use devlore::{InputFile, Output, build_cmd, spec_cmd, text_cmd};
+use devlore_core::build::events::{DriftVerdict, QaVerdict};
 use devlore_core::config::Config;
 use devlore_forge::Forge;
 
@@ -55,6 +56,196 @@ enum Command {
         #[command(subcommand)]
         command: SpecCommand,
     },
+    /// Open, approve and merge an issue's PR
+    Pr {
+        #[command(subcommand)]
+        command: PrCommand,
+    },
+    /// Submit the PR's full review, or the developer's response to it
+    Review {
+        #[command(subcommand)]
+        command: BuildReviewCommand,
+    },
+    /// Submit a drift check of an approved spec
+    Drift {
+        #[command(subcommand)]
+        command: DriftCommand,
+    },
+    /// Submit a fix check
+    Fixcheck {
+        #[command(subcommand)]
+        command: FixcheckCommand,
+    },
+    /// Submit the tie-breaker's rulings
+    Ruling {
+        #[command(subcommand)]
+        command: FileSubmitCommand,
+    },
+    /// Submit a QA result
+    Qa {
+        #[command(subcommand)]
+        command: QaCommand,
+    },
+    /// Resolve escalations with the human's decision
+    Escalation {
+        #[command(subcommand)]
+        command: EscalationCommand,
+    },
+    /// Print the one next action for an issue (never writes)
+    Next {
+        issue: u64,
+        /// Print the action as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List a PR's review findings and where each stands
+    Findings { pr: u64 },
+    /// Move an issue to a stage, if the stage's guards pass
+    Stage {
+        #[command(subcommand)]
+        command: StageCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PrCommand {
+    /// Open the issue's PR from the current branch and record it
+    Open {
+        issue: u64,
+        /// The branch to open the PR from (default: the checked-out branch)
+        #[arg(long)]
+        branch: Option<String>,
+        /// The target branch (default: `forge.default_branch`, else `main`)
+        #[arg(long)]
+        base: Option<String>,
+        /// Markdown added to the PR body, e.g. what you assumed
+        #[arg(long)]
+        body: Option<String>,
+    },
+    /// Record the human's merge approval given in chat, pinned to the head
+    Approve {
+        pr: u64,
+        /// The PR head you worked at, as `devlore next <issue> --json`
+        /// printed it (at least 7 hex digits); a push since refuses
+        #[arg(long)]
+        head: String,
+        /// The human's forge login
+        #[arg(long)]
+        by: String,
+    },
+    /// Check every merge gate and who may merge, then merge at that head
+    Merge {
+        pr: u64,
+        /// The head to merge (as `next` printed it); default: the PR head
+        #[arg(long)]
+        head: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BuildReviewCommand {
+    /// Submit the full review's findings: `{"findings": [...]}`
+    Submit {
+        pr: u64,
+        /// The PR head you worked at, as `devlore next <issue> --json`
+        /// printed it (at least 7 hex digits); a push since refuses
+        #[arg(long)]
+        head: String,
+        #[arg(long)]
+        findings: String,
+    },
+    /// Submit the developer's response: `{"responses": [...]}`
+    Respond {
+        pr: u64,
+        #[arg(long)]
+        file: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FixcheckCommand {
+    /// Submit the fix check: `{"results": [...]}`
+    Submit {
+        pr: u64,
+        /// The PR head you worked at, as `devlore next <issue> --json`
+        /// printed it (at least 7 hex digits); a push since refuses
+        #[arg(long)]
+        head: String,
+        #[arg(long)]
+        file: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FileSubmitCommand {
+    /// Submit the JSON file
+    Submit {
+        pr: u64,
+        #[arg(long)]
+        file: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum DriftArg {
+    Minor,
+    Major,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum QaArg {
+    Pass,
+    Fail,
+}
+
+#[derive(Debug, Subcommand)]
+enum DriftCommand {
+    /// Submit the drift check at the approved spec hash
+    Submit {
+        issue: u64,
+        #[arg(long, value_enum)]
+        verdict: DriftArg,
+        /// The drift check's notes (markdown)
+        #[arg(long)]
+        notes: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum QaCommand {
+    /// Submit QA at the PR head
+    Submit {
+        pr: u64,
+        /// The PR head you worked at, as `devlore next <issue> --json`
+        /// printed it (at least 7 hex digits); a push since refuses
+        #[arg(long)]
+        head: String,
+        #[arg(long, value_enum)]
+        verdict: QaArg,
+        /// The QA notes (markdown)
+        #[arg(long)]
+        notes: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EscalationCommand {
+    /// Resolve every open escalation (and major drift) as the human decided in chat
+    Resolve {
+        issue: u64,
+        /// The human's forge login
+        #[arg(long)]
+        by: String,
+        /// The human's decision (markdown)
+        #[arg(long)]
+        notes: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum StageCommand {
+    /// Set the issue's stage, checking the stage's guards
+    Set { issue: u64, stage: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -260,6 +451,7 @@ fn main() -> ExitCode {
             })
             .and_then(print),
         Command::Spec { command } => spec(command).and_then(print),
+        other => build(other).and_then(print),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -404,6 +596,185 @@ fn spec(command: SpecCommand) -> Result<Output, Failure> {
             spec_cmd::approve_pinned(agent(config)?.as_ref(), config, n, &by, &children, &hashes)
         }
         SpecCommand::Hash { n } => spec_cmd::hash(agent(config)?.as_ref(), n),
+    }
+}
+
+/// The target branch's shared config, resolved as the project layer.
+fn policy(forge: &dyn Forge, branch: &str, text: Option<&str>) -> Result<Config, Failure> {
+    Ok(config_cmd::resolve_for_branch(forge, branch, text)?.config)
+}
+
+/// The branch checked out in the working directory.
+fn current_branch() -> Result<String, Failure> {
+    let out = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .map_err(|e| Failure::Message(format!("could not run git: {e}")))?;
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || branch.is_empty() || branch == "HEAD" {
+        return Err(Failure::Message(
+            "could not tell the checked-out branch: pass --branch".into(),
+        ));
+    }
+    Ok(branch)
+}
+
+fn reviewer(config: &Config) -> Result<Box<dyn Forge>, Failure> {
+    auth_cmd::identity_forge(config, spec_cmd::REVIEWER)
+}
+
+fn build(command: Command) -> Result<Output, Failure> {
+    let config = config_cmd::resolve(Vec::new())?.config;
+    let config = &config;
+    let policy: build_cmd::PolicyFn<'_> = &policy;
+    match command {
+        Command::Pr { command } => match command {
+            PrCommand::Open {
+                issue,
+                branch,
+                base,
+                body,
+            } => {
+                let branch = match branch {
+                    Some(b) => b,
+                    None => current_branch()?,
+                };
+                let body = body.as_deref().map(InputFile::read).transpose()?;
+                build_cmd::pr_open(
+                    agent(config)?.as_ref(),
+                    config,
+                    policy,
+                    issue,
+                    &branch,
+                    base.as_deref(),
+                    body.as_ref(),
+                )
+            }
+            PrCommand::Approve { pr, head, by } => {
+                build_cmd::pr_approve(agent(config)?.as_ref(), config, policy, pr, &head, &by)
+            }
+            PrCommand::Merge { pr, head } => {
+                build_cmd::pr_merge(agent(config)?.as_ref(), config, policy, pr, head.as_deref())
+            }
+        },
+        Command::Review { command } => match command {
+            BuildReviewCommand::Submit { pr, head, findings } => {
+                let file = InputFile::read(&findings)?;
+                build_cmd::review_submit(
+                    agent(config)?.as_ref(),
+                    reviewer(config)?.as_ref(),
+                    config,
+                    policy,
+                    pr,
+                    &head,
+                    &file,
+                )
+            }
+            BuildReviewCommand::Respond { pr, file } => {
+                let file = InputFile::read(&file)?;
+                build_cmd::review_respond(agent(config)?.as_ref(), config, policy, pr, &file)
+            }
+        },
+        Command::Fixcheck {
+            command: FixcheckCommand::Submit { pr, head, file },
+        } => {
+            let file = InputFile::read(&file)?;
+            build_cmd::fixcheck_submit(
+                agent(config)?.as_ref(),
+                reviewer(config)?.as_ref(),
+                config,
+                policy,
+                pr,
+                &head,
+                &file,
+            )
+        }
+        Command::Ruling {
+            command: FileSubmitCommand::Submit { pr, file },
+        } => {
+            let file = InputFile::read(&file)?;
+            build_cmd::ruling_submit(
+                agent(config)?.as_ref(),
+                reviewer(config)?.as_ref(),
+                config,
+                policy,
+                pr,
+                &file,
+            )
+        }
+        Command::Drift {
+            command:
+                DriftCommand::Submit {
+                    issue,
+                    verdict,
+                    notes,
+                },
+        } => {
+            let notes = InputFile::read(&notes)?;
+            let verdict = match verdict {
+                DriftArg::Minor => DriftVerdict::Minor,
+                DriftArg::Major => DriftVerdict::Major,
+            };
+            build_cmd::drift_submit(
+                agent(config)?.as_ref(),
+                config,
+                policy,
+                issue,
+                verdict,
+                &notes,
+            )
+        }
+        Command::Qa {
+            command:
+                QaCommand::Submit {
+                    pr,
+                    head,
+                    verdict,
+                    notes,
+                },
+        } => {
+            let notes = InputFile::read(&notes)?;
+            let verdict = match verdict {
+                QaArg::Pass => QaVerdict::Pass,
+                QaArg::Fail => QaVerdict::Fail,
+            };
+            build_cmd::qa_submit(
+                agent(config)?.as_ref(),
+                config,
+                policy,
+                pr,
+                &head,
+                verdict,
+                &notes,
+            )
+        }
+        Command::Escalation {
+            command: EscalationCommand::Resolve { issue, by, notes },
+        } => {
+            let notes = InputFile::read(&notes)?;
+            build_cmd::escalation_resolve(
+                agent(config)?.as_ref(),
+                config,
+                policy,
+                issue,
+                &by,
+                &notes,
+            )
+        }
+        Command::Next { issue, json } => {
+            build_cmd::next_cmd(agent(config)?.as_ref(), config, policy, issue, json)
+        }
+        Command::Findings { pr } => {
+            build_cmd::findings(agent(config)?.as_ref(), config, policy, pr)
+        }
+        Command::Stage {
+            command: StageCommand::Set { issue, stage },
+        } => build_cmd::stage_set(agent(config)?.as_ref(), config, policy, issue, &stage),
+        Command::Auth(_)
+        | Command::Config(_)
+        | Command::Skill { .. }
+        | Command::Role { .. }
+        | Command::Spec { .. } => unreachable!("dispatched in main"),
     }
 }
 

@@ -1,0 +1,27 @@
+{
+  "identities": {
+    "agent": { "user": "agent" },
+    "reviewer": { "user": "reviewer" }
+  },
+  "workflow": {
+    "drift_check": true,
+    "qa": true,
+    "review": { "fix_check_limit": 2 }
+  },
+  "roles": {
+    "developer": { "agent": "claude", "via": "launcher" },
+    "reviewer": { "agent": "codex", "via": "launcher" },
+    "tie-breaker": { "agent": "claude", "via": "subagent" },
+    "qa": { "agent": "claude", "via": "launcher" },
+    "drift-check": { "agent": "claude", "via": "subagent" }
+  },
+  "merge": {
+    "method": "squash",
+    "rules": [
+      { "target": "milestone/*", "merger": "agent" },
+      { "target": "main", "merger": "human", "allow_agent_when": [] },
+      { "target": "*", "merger": "human" }
+    ],
+    "required_checks": []
+  }
+}

@@ -1118,3 +1118,136 @@ fn describe_reads_like_the_visual() {
         "reviewer (codex) runs a fix check on R1.1, R1.2"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review round 2 of PR #20.
+
+/// The review gate means the reviewer has nothing pending at the head: an
+/// unresolved must_fix finding fails the blocking-findings gate alone
+/// (#11's `pr merge` Visual).
+#[test]
+fn a_must_fix_finding_fails_the_blocking_gate_not_the_review_gate() {
+    let h = History::parse(DISPUTED_BLOCKER);
+    let world = world_at(&h, "rulings");
+    let gates = world.with_context(|ctx| {
+        let head = ctx.build.last_reviewed_head.clone().unwrap();
+        devlore_core::build::merge::gates(ctx, &head)
+    });
+    let review = gates
+        .iter()
+        .find(|g| g.gate == Gate::ReviewApproved)
+        .unwrap();
+    assert!(review.pass, "{}", review.text);
+    let blocking = gates
+        .iter()
+        .find(|g| g.gate == Gate::BlockingFindings)
+        .unwrap();
+    assert!(!blocking.pass);
+    assert_eq!(blocking.text, "blocking findings: R1.2 is must_fix");
+    // Nothing else changes for `next`: the developer fixes R1.2.
+    assert_eq!(describe(&world.next().to_json()), "developer fix");
+}
+
+/// A nit a fix check reopened goes back to the developer.
+#[test]
+fn a_nit_reopened_by_a_fix_check_goes_back_to_the_developer() {
+    let h = History::parse(TYPICAL_REVIEW);
+    let mut world = world_at(&h, "review");
+    world.apply(&json!({"forge": {"head": "h2"}}));
+    world.apply(
+        &json!({"comment": {"author": "agent", "kind": "response", "head": "h2",
+        "responses": [
+            {"id": "R1.1", "action": "fixed", "note": "slug"},
+            {"id": "R1.2", "action": "fixed", "note": "zip"},
+            {"id": "R1.3", "action": "fixed", "note": "renamed"}]}}),
+    );
+    world.apply(
+        &json!({"comment": {"author": "reviewer", "kind": "fix_check", "round": 2,
+        "head": "h2", "results": [
+            {"id": "R1.1", "result": "verified"},
+            {"id": "R1.2", "result": "verified"},
+            {"id": "R1.3", "result": "not_done", "note": "Still `mk`."}]}}),
+    );
+    assert!(
+        world.build().ignored.is_empty(),
+        "{:?}",
+        world.build().ignored
+    );
+    let r = run_role(&world.next()).clone();
+    assert_eq!((r.role, r.mode), (Role::Developer, Some(Mode::Fix)));
+    assert_eq!(r.findings, ["R1.3"]);
+}
+
+/// Reviews, fix checks and rulings count only from the reviewer identity.
+#[test]
+fn reviewer_events_count_only_from_the_reviewer_identity() {
+    let h = History::parse(DISPUTED_BLOCKER);
+    let mut world = world_at(&h, "disputes");
+    world.apply(&json!({"comment": {"author": "agent", "kind": "ruling",
+        "rulings": [{"id": "R1.1", "ruling": "drop", "reason": "r"},
+                    {"id": "R1.2", "ruling": "fix", "reason": "r"}]}}));
+    let b = world.build();
+    assert_eq!(b.finding("R1.1").unwrap().status, FindingStatus::Disputed);
+    assert!(
+        b.ignored
+            .iter()
+            .any(|i| i.reason.contains("not the reviewer identity")),
+        "{:?}",
+        b.ignored
+    );
+    assert_eq!(describe(&world.next().to_json()), "tie-breaker");
+
+    let clean = History::parse(CLEAN_PASS);
+    let mut world = world_at(&clean, "pr open");
+    world.apply(
+        &json!({"comment": {"author": "agent", "kind": "review", "round": 1,
+        "verdict": "approved", "head": "3f2a9c1aa0", "findings": []}}),
+    );
+    assert!(world.build().review.is_none());
+    assert_eq!(describe(&world.next().to_json()), "reviewer full");
+}
+
+/// An escalation resolution covers only what happened before it: it can't
+/// resolve fix check failures, escalations or drift still to come.
+#[test]
+fn a_resolution_cannot_resolve_future_escalations() {
+    let h = History::parse(FIX_CHECK_LIMIT);
+    let once = h
+        .steps
+        .iter()
+        .position(|s| s.get("label").and_then(Value::as_str) == Some("fails once"))
+        .unwrap();
+    let twice = h
+        .steps
+        .iter()
+        .position(|s| s.get("label").and_then(Value::as_str) == Some("fails twice"))
+        .unwrap();
+    let mut world = world_at(&h, "fails once");
+    world.apply(&json!({"comment": {"author": "david", "kind": "escalation",
+        "action": "resolve", "by": "david", "findings": {"R1.1": 5},
+        "escalations": ["ev_future"], "drift": [H2]}}));
+    for step in &h.steps[once + 1..=twice] {
+        world.apply(step);
+    }
+    let b = world.build();
+    assert_eq!(b.resolved_findings.get("R1.1"), Some(&1));
+    assert!(b.resolved_escalations.is_empty());
+    assert!(b.resolved_drift.is_empty());
+    let Action::AskHuman(ask) = world.next() else {
+        panic!("expected ask-human, got {}", world.next().to_json())
+    };
+    assert_eq!(ask.reason, AskReason::Escalation);
+}
+
+/// Tighten only: a milestone's `human` caps the issue's `agent`, even when
+/// the rule lets issues opt in.
+#[test]
+fn a_milestones_human_caps_the_issues_agent() {
+    let p = policy("main", "human", &["milestone", "issue"]);
+    let r = resolve_merger(&p, "main", merger("human"), merger("agent"));
+    assert_eq!(r.merger, Merger::Human);
+    assert_eq!(r.steps[1].outcome, StepOutcome::Ignored);
+    // Without the milestone's word, the issue may opt in.
+    let r = resolve_merger(&p, "main", None, merger("agent"));
+    assert_eq!(r.merger, Merger::Agent);
+}

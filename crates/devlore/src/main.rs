@@ -74,7 +74,7 @@ enum Command {
     /// Submit a fix check
     Fixcheck {
         #[command(subcommand)]
-        command: FileSubmitCommand,
+        command: FixcheckCommand,
     },
     /// Submit the tie-breaker's rulings
     Ruling {
@@ -125,6 +125,10 @@ enum PrCommand {
     /// Record the human's merge approval given in chat, pinned to the head
     Approve {
         pr: u64,
+        /// The PR head you worked at, as `devlore next <issue> --json`
+        /// printed it (at least 7 hex digits); a push since refuses
+        #[arg(long)]
+        head: String,
         /// The human's forge login
         #[arg(long)]
         by: String,
@@ -143,12 +147,30 @@ enum BuildReviewCommand {
     /// Submit the full review's findings: `{"findings": [...]}`
     Submit {
         pr: u64,
+        /// The PR head you worked at, as `devlore next <issue> --json`
+        /// printed it (at least 7 hex digits); a push since refuses
+        #[arg(long)]
+        head: String,
         #[arg(long)]
         findings: String,
     },
     /// Submit the developer's response: `{"responses": [...]}`
     Respond {
         pr: u64,
+        #[arg(long)]
+        file: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FixcheckCommand {
+    /// Submit the fix check: `{"results": [...]}`
+    Submit {
+        pr: u64,
+        /// The PR head you worked at, as `devlore next <issue> --json`
+        /// printed it (at least 7 hex digits); a push since refuses
+        #[arg(long)]
+        head: String,
         #[arg(long)]
         file: String,
     },
@@ -194,6 +216,10 @@ enum QaCommand {
     /// Submit QA at the PR head
     Submit {
         pr: u64,
+        /// The PR head you worked at, as `devlore next <issue> --json`
+        /// printed it (at least 7 hex digits); a push since refuses
+        #[arg(long)]
+        head: String,
         #[arg(long, value_enum)]
         verdict: QaArg,
         /// The QA notes (markdown)
@@ -624,15 +650,15 @@ fn build(command: Command) -> Result<Output, Failure> {
                     body.as_ref(),
                 )
             }
-            PrCommand::Approve { pr, by } => {
-                build_cmd::pr_approve(agent(config)?.as_ref(), config, policy, pr, &by)
+            PrCommand::Approve { pr, head, by } => {
+                build_cmd::pr_approve(agent(config)?.as_ref(), config, policy, pr, &head, &by)
             }
             PrCommand::Merge { pr, head } => {
                 build_cmd::pr_merge(agent(config)?.as_ref(), config, policy, pr, head.as_deref())
             }
         },
         Command::Review { command } => match command {
-            BuildReviewCommand::Submit { pr, findings } => {
+            BuildReviewCommand::Submit { pr, head, findings } => {
                 let file = InputFile::read(&findings)?;
                 build_cmd::review_submit(
                     agent(config)?.as_ref(),
@@ -640,6 +666,7 @@ fn build(command: Command) -> Result<Output, Failure> {
                     config,
                     policy,
                     pr,
+                    &head,
                     &file,
                 )
             }
@@ -649,7 +676,7 @@ fn build(command: Command) -> Result<Output, Failure> {
             }
         },
         Command::Fixcheck {
-            command: FileSubmitCommand::Submit { pr, file },
+            command: FixcheckCommand::Submit { pr, head, file },
         } => {
             let file = InputFile::read(&file)?;
             build_cmd::fixcheck_submit(
@@ -658,6 +685,7 @@ fn build(command: Command) -> Result<Output, Failure> {
                 config,
                 policy,
                 pr,
+                &head,
                 &file,
             )
         }
@@ -697,14 +725,28 @@ fn build(command: Command) -> Result<Output, Failure> {
             )
         }
         Command::Qa {
-            command: QaCommand::Submit { pr, verdict, notes },
+            command:
+                QaCommand::Submit {
+                    pr,
+                    head,
+                    verdict,
+                    notes,
+                },
         } => {
             let notes = InputFile::read(&notes)?;
             let verdict = match verdict {
                 QaArg::Pass => QaVerdict::Pass,
                 QaArg::Fail => QaVerdict::Fail,
             };
-            build_cmd::qa_submit(agent(config)?.as_ref(), config, policy, pr, verdict, &notes)
+            build_cmd::qa_submit(
+                agent(config)?.as_ref(),
+                config,
+                policy,
+                pr,
+                &head,
+                verdict,
+                &notes,
+            )
         }
         Command::Escalation {
             command: EscalationCommand::Resolve { issue, by, notes },

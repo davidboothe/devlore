@@ -347,12 +347,30 @@ pub fn reduce(comments: &[Comment], trust: &Trust) -> BuildState {
                     else {
                         unreachable!("checked above")
                     };
+                    // A resolution covers only what has happened by now:
+                    // each count is capped at the finding's failed fix
+                    // checks so far, and only escalations raised and major
+                    // drift recorded before it count, so it can't resolve
+                    // future escalations in advance.
                     for (id, n) in findings {
+                        let Some(failed) = s.finding(&id).map(|f| f.failed_fix_checks) else {
+                            continue;
+                        };
                         let entry = s.resolved_findings.entry(id).or_default();
-                        *entry = (*entry).max(n);
+                        *entry = (*entry).max(n.min(failed));
                     }
-                    s.resolved_escalations.extend(escalations);
-                    s.resolved_drift.extend(drift);
+                    let raised: BTreeSet<&str> =
+                        s.raised.iter().map(|r| r.event_id.as_str()).collect();
+                    let known: Vec<String> = escalations
+                        .into_iter()
+                        .filter(|e| raised.contains(e.as_str()))
+                        .collect();
+                    s.resolved_escalations.extend(known);
+                    let major: Vec<String> = drift
+                        .into_iter()
+                        .filter(|h| s.drift_at(h) == Some(DriftVerdict::Major))
+                        .collect();
+                    s.resolved_drift.extend(major);
                 }
             }
             continue;
@@ -362,6 +380,20 @@ pub fn reduce(comments: &[Comment], trust: &Trust) -> BuildState {
         if !trust.is_identity(&c.author) {
             let reason = format!(
                 "agent event from `{}`, which is not a devlore identity",
+                c.author
+            );
+            ignore(&mut s, kind, reason);
+            continue;
+        }
+        // The reviewer's events count only from the reviewer identity
+        // (forge.md, "Identities": reviews, rulings, fix checks).
+        let reviewer_event = matches!(
+            event.kind,
+            EventKind::Review | EventKind::FixCheck | EventKind::Ruling
+        );
+        if reviewer_event && !trust.is_reviewer(&c.author) {
+            let reason = format!(
+                "{kind} event from `{}`, which is not the reviewer identity",
                 c.author
             );
             ignore(&mut s, kind, reason);
@@ -597,16 +629,18 @@ impl BuildState {
     }
 
     /// The head the reviewer approved at: the head of the latest review or
-    /// fix check, once every blocking finding is `verified` or `dropped` and
-    /// no finding awaits a fix check. `None` while the reviewer has more to
-    /// do.
+    /// fix check, once the reviewer has nothing pending (no finding awaits
+    /// a fix check). `None` before the full review or while a fix awaits
+    /// its check. Blocking findings the developer or tie-breaker still owe
+    /// don't hold it back: the blocking-findings gate reports those
+    /// (#11's `pr merge` Visual).
     pub fn review_approved_at(&self) -> Option<&str> {
         self.review.as_ref()?;
         let pending = self
             .findings
             .iter()
             .any(|f| f.status == FindingStatus::Fixed);
-        if pending || !self.unresolved_blocking().is_empty() {
+        if pending {
             return None;
         }
         self.last_reviewed_head.as_deref()

@@ -36,8 +36,8 @@ const ROLES: &[(&str, &str, &[&str])] = &[
         "reviewer",
         include_str!("../../../content/roles/reviewer.md"),
         &[
-            "devlore review submit <pr> --findings f.json",
-            "devlore fixcheck submit <pr> --file fc.json",
+            "devlore review submit <pr> --head <sha> --findings f.json",
+            "devlore fixcheck submit <pr> --head <sha> --file fc.json",
         ],
     ),
     (
@@ -48,7 +48,7 @@ const ROLES: &[(&str, &str, &[&str])] = &[
     (
         "qa",
         include_str!("../../../content/roles/qa.md"),
-        &["devlore qa submit <pr> --verdict pass|fail --notes qa.md"],
+        &["devlore qa submit <pr> --head <sha> --verdict pass|fail --notes qa.md"],
     ),
     (
         "drift-check",

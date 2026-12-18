@@ -279,6 +279,7 @@ impl World {
             &self.config,
             POLICY,
             pr,
+            &self.head(pr),
             &file("f.json", &json!({ "findings": findings })),
         ))
     }
@@ -311,6 +312,7 @@ impl World {
             &self.config,
             POLICY,
             pr,
+            &self.head(pr),
             &file("fc.json", &json!({ "results": results })),
         ))
     }
@@ -449,6 +451,7 @@ fn submits_refuse_bad_files_before_writing_anything() {
             &w.config,
             POLICY,
             pr,
+            &w.head(pr),
             &file("f.json", &findings),
         ))
     };
@@ -507,6 +510,7 @@ fn submits_refuse_bad_files_before_writing_anything() {
         &w.config,
         POLICY,
         pr,
+        &w.head(pr),
         &file(
             "fc.json",
             &json!({"results": [{"id": "R1.1", "result": "verified"}]}),
@@ -755,8 +759,9 @@ fn every_gate_failing_in_turn_refuses_the_merge_and_leaves_the_pr_open() {
         );
     }
 
-    // A blocking finding the tie-breaker ruled FIX. (The reviewer can't
-    // have approved while a blocker is unresolved, so that gate fails too.)
+    // A blocking finding the tie-breaker ruled FIX: the reviewer has
+    // nothing pending, so only the blocking-findings gate fails (#11's
+    // Visual).
     {
         let w = world(QA_OFF, &main_yaml("agent", ""));
         let (_, pr) = w.with_pr();
@@ -778,12 +783,7 @@ fn every_gate_failing_in_turn_refuses_the_merge_and_leaves_the_pr_open() {
             json!([{"id": "R1.1", "ruling": "FIX", "reason": "AC4 needs a valid zip."}]),
         );
         let r = w.merge(pr);
-        assert_refused_on(
-            &w,
-            pr,
-            &r,
-            &["review not approved", "blocking findings: R1.1 is must_fix"],
-        );
+        assert_refused_on(&w, pr, &r, &["blocking findings: R1.1 is must_fix"]);
     }
 
     // QA on and not passed at the head.
@@ -799,6 +799,7 @@ fn every_gate_failing_in_turn_refuses_the_merge_and_leaves_the_pr_open() {
             &w.config,
             POLICY,
             pr,
+            &w.head(pr),
             QaVerdict::Fail,
             &notes("The zip doesn't open."),
         ));
@@ -920,13 +921,18 @@ merge:
     assert_eq!(
         w.next_json(n),
         json!({"action": "ask-human", "issue": n, "reason": "merge_approval",
-               "question": format!("PR #{pr} into main passes every gate at {} and needs a human to approve the merge: `devlore pr approve {pr} --by <login>`.", &head[..7]),
+               "question": format!("PR #{pr} into main passes every gate at {} and needs a human to approve the merge: `devlore pr approve {pr} --head {} --by <login>`.", &head[..7], &head[..7]),
                "link": format!("https://github.com/acme/app/pull/{pr}")})
     );
 
     // The human approves in chat: the agent merges at that head.
     let r = ok(build_cmd::pr_approve(
-        &w.agent, &w.config, POLICY, pr, "david",
+        &w.agent,
+        &w.config,
+        POLICY,
+        pr,
+        &w.head(pr),
+        "david",
     ));
     assert!(
         r.stdout.contains("Recorded david's merge approval"),
@@ -958,7 +964,12 @@ merge:
 
     // A devlore identity can't stand in for the human.
     let r = run(build_cmd::pr_approve(
-        &w.agent, &w.config, POLICY, pr, "reviewer",
+        &w.agent,
+        &w.config,
+        POLICY,
+        pr,
+        &w.head(pr),
+        "reviewer",
     ));
     assert!(r.stderr.contains("is a devlore identity"), "{}", r.stderr);
 }
@@ -1254,6 +1265,7 @@ R1.3   nit       declined   app/export.ts:10           Rename helper  (reason: m
         &w.config,
         POLICY,
         pr,
+        &w.head(pr),
         QaVerdict::Pass,
         &notes("Every AC passes."),
     ));
@@ -1266,7 +1278,12 @@ R1.3   nit       declined   app/export.ts:10           Rename helper  (reason: m
     w.hub.set_status(&fix2, "test", CheckState::Success);
     assert_eq!(w.next_json(n)["reason"], "merge_approval");
     ok(build_cmd::pr_approve(
-        &w.agent, &w.config, POLICY, pr, "david",
+        &w.agent,
+        &w.config,
+        POLICY,
+        pr,
+        &w.head(pr),
+        "david",
     ));
     assert_eq!(
         w.next_json(n),
@@ -1538,7 +1555,8 @@ fn an_identity_added_by_the_pr_branch_does_not_make_its_markers_count() {
 }
 
 /// No `.devlore/config.yaml` on the target branch: the commands that
-/// compute gates or the merger warn, and the merger is a human.
+/// compute gates or the merger warn, `next` reports the fallback (JSON
+/// and human), and `pr merge` refuses.
 #[test]
 fn a_target_branch_without_config_warns_and_needs_a_human() {
     let w = world_from(&worktree_yaml(QA_OFF), None);
@@ -1547,6 +1565,23 @@ fn a_target_branch_without_config_warns_and_needs_a_human() {
                    fall back to devlore's defaults";
     let next = ok(build_cmd::next_cmd(&w.agent, &w.config, POLICY, n, true));
     assert!(next.stderr.contains(warning), "{}", next.stderr);
+    let json: Value = serde_json::from_str(&next.stdout).unwrap();
+    assert_eq!(
+        json["warning"],
+        "main has no .devlore/config.yaml: judged with this worktree's identities and \
+         devlore's default merge policy; `pr merge` refuses until main has one"
+    );
+    let human = ok(build_cmd::next_cmd(&w.agent, &w.config, POLICY, n, false));
+    assert!(
+        human
+            .stdout
+            .lines()
+            .nth(2)
+            .unwrap()
+            .starts_with("Warning: main has no"),
+        "{}",
+        human.stdout
+    );
     let stage = run(build_cmd::stage_set(
         &w.agent, &w.config, POLICY, n, "review",
     ));
@@ -1560,7 +1595,162 @@ fn a_target_branch_without_config_warns_and_needs_a_human() {
         r.stdout
     );
     assert_eq!(r.code, 1);
+    assert!(
+        r.stdout.ends_with(
+            "Refused: main has no .devlore/config.yaml (or no such branch), so there is no \
+             merge policy to merge by: commit the shared config to main first.\n"
+        ),
+        "{}",
+        r.stdout
+    );
+    w.assert_open_and_unmerged(pr);
     // Commands that compute no gates don't warn.
     let f = ok(build_cmd::findings(&w.agent, &w.config, POLICY, pr));
     assert!(!f.stderr.contains("warning"), "{}", f.stderr);
+}
+
+// ---------------------------------------------------------------------------
+// Review round 2 of PR #20.
+
+/// The reviewer, QA and the human act on the head `next` showed them: a
+/// push in between refuses each of the four commands, and nothing is
+/// written.
+#[test]
+fn a_push_after_next_refuses_review_fixcheck_qa_and_approve() {
+    let w = world(QA_ON, &main_yaml("human", ""));
+    let (n, pr) = w.with_pr();
+    let attempt = |w: &World, cmd: &str, seen: &str| -> Run {
+        match cmd {
+            "review" => run(build_cmd::review_submit(
+                &w.agent,
+                &w.reviewer,
+                &w.config,
+                POLICY,
+                pr,
+                seen,
+                &file("f.json", &json!({"findings": []})),
+            )),
+            "fixcheck" => run(build_cmd::fixcheck_submit(
+                &w.agent,
+                &w.reviewer,
+                &w.config,
+                POLICY,
+                pr,
+                seen,
+                &file("fc.json", &json!({"results": []})),
+            )),
+            "qa" => run(build_cmd::qa_submit(
+                &w.agent,
+                &w.config,
+                POLICY,
+                pr,
+                seen,
+                QaVerdict::Pass,
+                &notes("All good."),
+            )),
+            _ => run(build_cmd::pr_approve(
+                &w.agent, &w.config, POLICY, pr, seen, "david",
+            )),
+        }
+    };
+    let refused_after_push = |w: &World, cmd: &str| {
+        let seen = w.next_json(n)["head"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| w.head(pr));
+        w.hub.push_commit(BRANCH).unwrap();
+        let before = w.writes(n, pr);
+        let r = attempt(w, cmd, &seen);
+        assert_eq!(r.code, 1, "{cmd}: {r:?}");
+        assert!(
+            r.stderr.contains("the head moved since you read it"),
+            "{cmd}: {}",
+            r.stderr
+        );
+        assert_eq!(w.writes(n, pr), before, "{cmd} wrote");
+    };
+
+    // Full review.
+    refused_after_push(&w, "review");
+    let r = attempt(&w, "review", &w.head(pr)[..7]);
+    assert_eq!(r.code, 0, "{r:?}");
+    // Fix check (the push after approval needs one).
+    refused_after_push(&w, "fixcheck");
+    assert_eq!(attempt(&w, "fixcheck", &w.head(pr)).code, 0);
+    // QA.
+    refused_after_push(&w, "qa");
+    assert_eq!(attempt(&w, "fixcheck", &w.head(pr)).code, 0);
+    assert_eq!(attempt(&w, "qa", &w.head(pr)).code, 0);
+    // The human's approval.
+    assert_eq!(w.next_json(n)["reason"], "merge_approval");
+    let seen = w.head(pr);
+    w.hub.push_commit(BRANCH).unwrap();
+    let before = w.writes(n, pr);
+    let r = attempt(&w, "approve", &seen);
+    assert!(
+        r.stderr.contains("the head moved since you read it"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(w.writes(n, pr), before);
+
+    // A --head too short to name a commit.
+    let r = attempt(&w, "approve", "abc");
+    assert!(
+        r.stderr.contains("at least its first 7 hex digits"),
+        "{}",
+        r.stderr
+    );
+    let r = run(build_cmd::pr_merge(
+        &w.agent,
+        &w.config,
+        POLICY,
+        pr,
+        Some("abc"),
+    ));
+    assert!(
+        r.stderr.contains("at least its first 7 hex digits"),
+        "{}",
+        r.stderr
+    );
+    assert!(w.hub.merges().is_empty());
+}
+
+/// PRs target the default branch until milestone branches exist.
+#[test]
+fn pr_open_refuses_a_base_other_than_the_default_branch() {
+    let w = world(QA_OFF, &main_yaml("human", ""));
+    let n = w.approved_issue();
+    w.hub
+        .branch_with_commit(BRANCH, "main", "app/export.ts", 10)
+        .unwrap();
+    w.hub
+        .branch_with_commit("milestone/v1", "main", "x.ts", 1)
+        .unwrap();
+    let before = w.agent.comments(n).unwrap().len();
+    let r = run(build_cmd::pr_open(
+        &w.agent,
+        &w.config,
+        POLICY,
+        n,
+        BRANCH,
+        Some("milestone/v1"),
+        None,
+    ));
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr.contains("target the default branch `main`"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(w.agent.comments(n).unwrap().len(), before);
+    ok(build_cmd::pr_open(
+        &w.agent,
+        &w.config,
+        POLICY,
+        n,
+        BRANCH,
+        Some("main"),
+        None,
+    ));
 }

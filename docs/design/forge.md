@@ -221,7 +221,7 @@ merge:
 - **A milestone or issue can only tighten it**, never loosen it, unless the rule lists that level in `allow_agent_when`.
   - A milestone stores its setting in its description: `<!-- devlore:milestone v1 {"merge":"agent","branch":"milestone/v1-editor"} -->`, set with `devlore milestone configure`.
   - An issue stores its setting in its spec header (`merge: human`). Because that's inside the approved body, the human approves the merge mode together with the spec.
-- **When the merger is `human`:** devlore needs a human merge-approval event at the current head, either from chat through `devlore pr approve --by <login>` or from a human account's native approval on the forge. Until then, `devlore pr merge` refuses, and devlore moves the issue to `awaiting-merge` and tells the presence backend, which with Orca marks the card unread and opens the PR tab. Once approved, the agent runs the merge through devlore.
+- **When the merger is `human`:** devlore needs a human merge-approval event at the current head, either from chat through `devlore pr approve <pr> --head <sha> --by <login>` (pinned to the head the human saw; a push since refuses) or from a human account's native approval on the forge. Until then, `devlore pr merge` refuses, and devlore moves the issue to `awaiting-merge` and tells the presence backend, which with Orca marks the card unread and opens the PR tab. Once approved, the agent runs the merge through devlore.
 
 ### Milestone branches
 

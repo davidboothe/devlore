@@ -117,6 +117,10 @@ pub struct Gathered {
     /// Set when the target branch has no `.devlore/config.yaml` but the
     /// worktree has a config: gates and the merger fall back to defaults.
     pub policy_warning: Option<String>,
+    /// The target branch, when it has no `.devlore/config.yaml` (or doesn't
+    /// exist): devlore is bootstrapping there, with no shared merge
+    /// policy, and `pr merge` refuses.
+    pub bootstrap: Option<String>,
     pub settings: MergeSettings,
     pub links: BTreeMap<String, String>,
     /// Warnings for stderr: permission lookups that failed.
@@ -294,6 +298,7 @@ pub fn gather(
              checks), and devlore identities are taken from this worktree's config\n"
         )
     });
+    let bootstrap = (!has_file).then(|| policy_branch.clone());
     let (pr_comments, reviews) = match &pr {
         Some(p) => (
             forge.comments(p.number).map_err(forge_err)?,
@@ -405,6 +410,7 @@ pub fn gather(
         warnings,
         trust,
         policy_warning,
+        bootstrap,
     })
 }
 
@@ -524,6 +530,36 @@ fn refused(file: &str, errors: Vec<ValidationError>) -> Failure {
         text.push_str(&format!("\n  {e}"));
     }
     Failure::Rendered(text)
+}
+
+/// At least 7 hex digits, lowercased: a `--head` argument.
+fn head_arg(arg: &str) -> Result<String, Failure> {
+    let h = arg.trim().to_ascii_lowercase();
+    if h.len() < HEAD || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(fail(format!(
+            "--head `{}`: give the head SHA `devlore next <issue> --json` printed, or at \
+             least its first {HEAD} hex digits",
+            arg.trim()
+        )));
+    }
+    Ok(h)
+}
+
+/// The PR head, once it matches the `--head` the caller saw: a push since
+/// then refuses, so nothing is recorded for a head nobody looked at.
+fn pinned_head(g: &Gathered, arg: &str) -> Result<String, Failure> {
+    let seen = head_arg(arg)?;
+    let pr = g.open_pr()?;
+    if !pr.head.starts_with(&seen) {
+        return Err(fail(format!(
+            "PR #{} is at {}, not {seen}: the head moved since you read it; run \
+             `devlore next {} --json` again; nothing was written",
+            pr.number,
+            short(&pr.head, HEAD),
+            g.issue.number
+        )));
+    }
+    Ok(pr.head.clone())
 }
 
 /// Refuses a `--by` that is empty or names a devlore identity.
@@ -669,7 +705,16 @@ pub fn pr_open(
         .as_ref()
         .and_then(|f| f.default_branch.clone())
         .unwrap_or_else(|| "main".into());
-    let base = base.map(str::to_string).unwrap_or(default_base);
+    let base = match base.map(str::trim) {
+        None => default_base,
+        Some(b) if b == default_base => default_base,
+        Some(b) => {
+            return Err(fail(format!(
+                "--base `{b}`: PRs target the default branch `{default_base}` for now \
+                 (milestone branches come later); nothing was opened"
+            )));
+        }
+    };
     if branch == base {
         return Err(fail(format!(
             "the PR's branch is `{branch}`, its target: build on the issue's task branch"
@@ -853,17 +898,19 @@ pub fn drift_submit(
 /// `devlore review submit <pr> --findings f.json`: the one full review, at
 /// the PR head, as the reviewer identity, with an inline comment per
 /// finding.
+#[allow(clippy::too_many_arguments)]
 pub fn review_submit(
     agent: &dyn Forge,
     reviewer: &dyn Forge,
     config: &Config,
     policy: PolicyFn<'_>,
     pr: u64,
+    head: &str,
     file: &InputFile,
 ) -> Result<Output, Failure> {
     let findings = parse_findings_file(&file.text).map_err(|e| refused(&file.name, e))?;
     let g = gather_pr(agent, config, policy, pr)?;
-    let head = g.open_pr()?.head.clone();
+    let head = pinned_head(&g, head)?;
     let who = role_agent(config, REVIEWER_ROLE);
     let review = Review::new(head.clone(), findings, who.map(str::to_string));
     validate_review(&review, &g.build).map_err(|e| refused(&file.name, e))?;
@@ -899,18 +946,20 @@ pub fn review_submit(
 
 /// `devlore fixcheck submit <pr> --file fc.json`: a fix check at the PR
 /// head, in the PR's next round.
+#[allow(clippy::too_many_arguments)]
 pub fn fixcheck_submit(
     agent: &dyn Forge,
     reviewer: &dyn Forge,
     config: &Config,
     policy: PolicyFn<'_>,
     pr: u64,
+    head: &str,
     file: &InputFile,
 ) -> Result<Output, Failure> {
     let (results, findings) =
         parse_fix_check_file(&file.text).map_err(|e| refused(&file.name, e))?;
     let g = gather_pr(agent, config, policy, pr)?;
-    let head = g.open_pr()?.head.clone();
+    let head = pinned_head(&g, head)?;
     let who = role_agent(config, REVIEWER_ROLE);
     let fc = FixCheck {
         round: g.build.next_round,
@@ -1057,13 +1106,16 @@ pub fn qa_submit(
     config: &Config,
     policy: PolicyFn<'_>,
     pr: u64,
+    head: &str,
     verdict: QaVerdict,
     notes: &InputFile,
 ) -> Result<Output, Failure> {
     let text = notes_text(notes)?;
     let g = gather_pr(agent, config, policy, pr)?;
-    let head = g.open_pr()?.head.clone();
-    if g.build.review_approved_at() != Some(head.as_str()) {
+    let head = pinned_head(&g, head)?;
+    if g.build.review_approved_at() != Some(head.as_str())
+        || !g.build.unresolved_blocking().is_empty()
+    {
         return Err(fail(format!(
             "the reviewer hasn't approved PR #{pr} at {}: QA runs at a reviewed head; \
              nothing was written",
@@ -1108,12 +1160,13 @@ pub fn pr_approve(
     config: &Config,
     policy: PolicyFn<'_>,
     pr: u64,
+    head: &str,
     by: &str,
 ) -> Result<Output, Failure> {
     let by = check_by(config, by)?;
     let g = gather_pr(agent, config, policy, pr)?;
     g.check_by(&by)?;
-    let head = g.open_pr()?.head.clone();
+    let head = pinned_head(&g, head)?;
     let payload = MergeApproval {
         head: head.clone(),
         by: by.clone(),
@@ -1246,8 +1299,20 @@ pub fn next_cmd(
     let g = gather(agent, config, policy, n)?;
     let ctx = g.ctx(config);
     let action = next(&ctx);
+    let bootstrap = g.bootstrap.as_ref().map(|branch| {
+        format!(
+            "{branch} has no {CONFIG_PATH}: judged with this worktree's identities and \
+             devlore's default merge policy; `pr merge` refuses until {branch} has one"
+        )
+    });
     let stdout = if json {
-        format!("{}\n", action_json(&action))
+        let mut text = action_json(&action);
+        if let Some(w) = &bootstrap {
+            let w = serde_json::to_string(w).expect("a string serializes");
+            text.truncate(text.len() - 2);
+            text.push_str(&format!(", \"warning\": {w} }}"));
+        }
+        format!("{text}\n")
     } else {
         let mut line = format!("#{n} {} · stage {}", g.issue.title, stage(&ctx));
         if let Some(pr) = &g.pr {
@@ -1261,7 +1326,11 @@ pub fn next_cmd(
                 CorePrState::Closed => line.push_str(&format!(" · PR #{} closed", pr.number)),
             }
         }
-        format!("{line}\nNext: {}\n", action.describe())
+        let mut text = format!("{line}\nNext: {}\n", action.describe());
+        if let Some(w) = &bootstrap {
+            text.push_str(&format!("Warning: {w}\n"));
+        }
+        text
     };
     Ok(Output {
         stdout,
@@ -1445,9 +1514,9 @@ pub fn pr_merge(
     let g = gather_pr(agent, config, policy, pr)?;
     let ctx = g.ctx(config);
     let info = g.pr.as_ref().expect("gather_pr found the PR");
-    let expected = match head.map(str::trim).filter(|h| !h.is_empty()) {
-        Some(h) if info.head.starts_with(h) => info.head.clone(),
-        Some(h) => h.to_string(),
+    let expected = match head.map(head_arg).transpose()? {
+        Some(h) if info.head.starts_with(&h) => info.head.clone(),
+        Some(h) => h,
         None => info.head.clone(),
     };
     let decision = merge_decision(&ctx, &expected);
@@ -1472,6 +1541,17 @@ pub fn pr_merge(
         ));
     }
     let mut stderr = g.policy_stderr();
+    if let Some(branch) = &g.bootstrap {
+        stdout.push_str(&format!(
+            "Refused: {branch} has no {CONFIG_PATH} (or no such branch), so there is no \
+             merge policy to merge by: commit the shared config to {branch} first.\n"
+        ));
+        return Ok(Output {
+            stdout,
+            stderr,
+            success: false,
+        });
+    }
     if let Some(refusal) = decision.refusal() {
         stdout.push_str(&refusal.message());
         stdout.push('\n');

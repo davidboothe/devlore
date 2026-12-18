@@ -15,7 +15,8 @@
 //! 7. Findings never responded to: `run-role developer respond`.
 //! 8. Disputed findings without a ruling: `run-role tie-breaker`.
 //! 9. Fixed findings: `run-role reviewer fix-check`. Blocking findings
-//!    `open` again or `must_fix`: `run-role developer fix`. The review
+//!    `open` again or `must_fix`, or a nit a fix check reopened: `run-role
+//!    developer fix`. The review
 //!    approved at another head than the PR's: `run-role reviewer
 //!    fix-check` at the new head.
 //! 10. QA enabled and no pass at the head: `run-role qa`, or after a fail,
@@ -411,7 +412,11 @@ pub(crate) fn route(ctx: &Context<'_>, escalations: bool) -> Action {
         .findings
         .iter()
         .filter(|f| {
-            f.is_blocking() && matches!(f.status, FindingStatus::Open | FindingStatus::MustFix)
+            let blocking =
+                f.is_blocking() && matches!(f.status, FindingStatus::Open | FindingStatus::MustFix);
+            // A nit a fix check reopened goes back to the developer too.
+            let reopened = f.status == FindingStatus::Open && f.failed_fix_checks > 0;
+            blocking || reopened
         })
         .collect();
     if !to_fix.is_empty() {
@@ -485,11 +490,12 @@ pub(crate) fn route(ctx: &Context<'_>, escalations: bool) -> Action {
             issue,
             reason: AskReason::MergeApproval,
             question: format!(
-                "PR #{} into {} passes every gate at {} and needs a human to approve the merge: `devlore pr approve {} --by <login>`.",
+                "PR #{} into {} passes every gate at {} and needs a human to approve the merge: `devlore pr approve {} --head {} --by <login>`.",
                 pr.number,
                 pr.base,
                 short(&pr.head, 7),
-                pr.number
+                pr.number,
+                short(&pr.head, 7)
             ),
             link: pr.url.clone(),
         });

@@ -143,7 +143,8 @@ impl MergerResolution {
 /// first rule in the target branch's `merge.rules` whose `target` matches
 /// is the ceiling; the milestone's setting, then the issue's, may tighten
 /// it to `human`, and may loosen it to `agent` only when the rule lists
-/// that level in `allow_agent_when`.
+/// that level in `allow_agent_when` and no earlier level said `human` (a
+/// milestone's `human` caps its issues).
 pub fn resolve_merger(
     policy: &Config,
     target_branch: &str,
@@ -170,14 +171,20 @@ pub fn resolve_merger(
         .map(|r| r.allow_agent_when.clone())
         .unwrap_or_default();
     let mut steps = Vec::new();
+    // Once a level says `human`, a later level can only keep it: tighten
+    // only, whatever `allow_agent_when` lists.
+    let mut capped = false;
     for (level, setting) in [
         (MergeLevel::Milestone, milestone),
         (MergeLevel::Issue, issue),
     ] {
         let Some(setting) = setting else { continue };
+        if setting == Merger::Human {
+            capped = true;
+        }
         let outcome = if setting == merger {
             StepOutcome::Unchanged
-        } else if setting == Merger::Human || allowed.contains(&level) {
+        } else if setting == Merger::Human || (allowed.contains(&level) && !capped) {
             merger = setting;
             StepOutcome::Applied
         } else {

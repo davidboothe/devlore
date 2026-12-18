@@ -9,7 +9,7 @@ devlore spec read <issue> --json
 devlore next <issue> --json
 ```
 
-The spec's ACs say what must work. `next` prints the PR and the head to test. Check out that head in your worktree and start the project the way a user would: `devlore config get commands` lists the project's commands (`install`, `dev`, `verify_ui`, …). If the PR head moves while you work, start again at the new head.
+The spec's ACs say what must work. `next` prints the PR and the head to test (`"head"`). Check out that head in your worktree and start the project the way a user would: `devlore config get commands` lists the project's commands (`install`, `dev`, `verify_ui`, …). If the PR head moves while you work, devlore refuses your result and records nothing: start again at the new head.
 
 ## What to check
 
@@ -35,4 +35,4 @@ Write your notes in markdown, one section per AC: what you did, what you saw, an
 
 Your result goes to devlore only through one command, never through your chat or your final message. The verdict is `pass` or `fail`; the notes file is the markdown you wrote.
 
-When you are done, run `devlore qa submit <pr> --verdict pass|fail --notes qa.md`, and stop.
+When you are done, run `devlore qa submit <pr> --head <sha> --verdict pass|fail --notes qa.md`, with the head you tested, and stop.

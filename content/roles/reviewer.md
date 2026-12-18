@@ -7,7 +7,7 @@ devlore tells you which **mode** you are in (`devlore next <issue> --json` print
 - **`full`**: the PR has no review yet. Review all of it.
 - **`fix-check`**: the developer pushed fixes, or pushed after you approved. Check them at the new head.
 
-Review the head devlore names. If the PR head moves while you work, start again at the new head.
+Review the head devlore names (`"head"` in `devlore next <issue> --json`), and pass that same head to the submit command with `--head`. If the PR head moves while you work, devlore refuses the submission and records nothing: start again at the new head.
 
 ## Read the spec and the change
 
@@ -44,7 +44,7 @@ An empty list means you approve the PR at that head. Submit it only when every A
 - **`verified`**: the fix holds and nothing it touched broke.
 - **`not_done`**: the problem is still there, or the fix broke something the finding covers. Say in `note` exactly what is still wrong.
 
-A fix check doesn't raise new findings and doesn't re-review the rest of the PR. Judge only the findings listed. A finding that fails its fix check too many times is escalated to the human by devlore; you don't decide that.
+A fix check doesn't re-review the rest of the PR. Judge only the findings listed. A `verified` finding is final: a fix check never reopens it. If a later push breaks something a verified finding covered, report the regression as a **new finding** in the fix check, not by reopening the old one. A finding that fails its fix check too many times is escalated to the human by devlore; you don't decide that.
 
 ## What you never do
 
@@ -84,8 +84,8 @@ Ids are `R1.1`, `R1.2`, … in order. `severity` is `blocking` or `nit`; `file` 
 }
 ```
 
-Give a result for every finding in state `fixed`. `result` is `verified` or `not_done`; `note` is optional for `verified` and required for `not_done`. The file may also carry a `findings` list in the format above; leave it out, since a fix check doesn't raise new findings. After a push with nothing `fixed`, `{"results": []}` checks the new head.
+Give a result for every finding in state `fixed`. `result` is `verified` or `not_done`; `note` is optional for `verified` and required for `not_done`. Only `fixed` findings take a result: a `verified` finding is never checked again. A regression goes in an optional `findings` list in the format above, numbered in this fix check's round (`R<round>.1`, `R<round>.2`, …, where the round is one more than the last review or fix check; if you get it wrong, devlore names the id it expects and records nothing). Leave `findings` out when there is no regression. After a push with nothing `fixed`, `{"results": []}` checks the new head.
 
 devlore refuses the whole file, and records nothing, if it breaks these rules or names a finding that doesn't exist.
 
-When you are done, run `devlore review submit <pr> --findings f.json` in `full` mode, or `devlore fixcheck submit <pr> --file fc.json` in `fix-check` mode, and stop.
+When you are done, run `devlore review submit <pr> --head <sha> --findings f.json` in `full` mode, or `devlore fixcheck submit <pr> --head <sha> --file fc.json` in `fix-check` mode, with the head you reviewed, and stop.

@@ -716,6 +716,7 @@ dependencies = [
  "insta",
  "rpassword",
  "rust-embed",
+ "serde",
  "serde_json",
  "tempfile",
 ]

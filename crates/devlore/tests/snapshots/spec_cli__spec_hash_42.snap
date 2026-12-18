@@ -1,0 +1,5 @@
+---
+source: crates/devlore/tests/spec_cli.rs
+expression: stdout
+---
+8b0090e6d551a0c05b12de47662503f7728b4a529db1594fca2b1e24d5535fa0

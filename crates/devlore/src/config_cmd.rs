@@ -26,6 +26,7 @@ use devlore_core::config::{
 use crate::content::{ContentError, Source};
 
 /// A failed config command.
+#[derive(Debug)]
 pub enum Failure {
     /// A one-line message, printed after `error: `.
     Message(String),
@@ -42,7 +43,7 @@ impl From<config::ConfigError> for Failure {
 }
 
 /// The directory the project's `.devlore/` lives in.
-fn project_root(cwd: &Path) -> PathBuf {
+pub fn project_root(cwd: &Path) -> PathBuf {
     cwd.ancestors()
         .find(|dir| dir.join(".devlore").is_dir())
         .unwrap_or(cwd)
@@ -207,6 +208,17 @@ impl FsPresets {
 pub fn resolve(flags: Vec<String>) -> Result<Resolved, Failure> {
     let (inputs, presets) = gather(flags)?;
     Ok(config::resolve(&inputs, &presets)?)
+}
+
+/// Resolves `inputs`, loading bundled presets from `content` and local ones
+/// relative to `root`. For callers (and tests) that gather inputs
+/// themselves.
+pub fn resolve_inputs(inputs: &Inputs, root: &Path, content: Source) -> Result<Resolved, Failure> {
+    let presets = FsPresets {
+        root: root.to_path_buf(),
+        content,
+    };
+    Ok(config::resolve(inputs, &presets)?)
 }
 
 /// `devlore config show [--resolved] [--origin]`.

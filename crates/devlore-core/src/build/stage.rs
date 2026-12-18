@@ -77,7 +77,7 @@ pub fn stage(ctx: &Context<'_>) -> Stage {
         Action::Blocked(b) => match b.reason {
             BlockReason::SpecNotApproved => Stage::Spec,
             BlockReason::PrClosed => Stage::Building,
-            BlockReason::NotMergeable => Stage::AwaitingMerge,
+            BlockReason::NotMergeable | BlockReason::IssueClosedPrOpen => Stage::AwaitingMerge,
         },
         Action::AskHuman(a) => match a.reason {
             AskReason::Drift => Stage::Ready,
@@ -87,8 +87,9 @@ pub fn stage(ctx: &Context<'_>) -> Stage {
             (Role::DriftCheck, _) => Stage::Ready,
             (Role::Developer, Some(Mode::Build)) => Stage::Building,
             (Role::Developer, _) => Stage::Fixing,
-            (Role::Reviewer | Role::TieBreaker, _) => Stage::Review,
+            (Role::Reviewer | Role::TieBreaker | Role::IntegrationReviewer, _) => Stage::Review,
             (Role::Qa, _) => Stage::Qa,
+            (Role::Sequencer, _) => Stage::Ready,
         },
         Action::Wait(_) | Action::Merge(_) => Stage::AwaitingMerge,
     }

@@ -68,11 +68,21 @@ pub enum EventKind {
     /// The developer opened the issue's PR: records its number, branch,
     /// target branch and head (issue #11).
     PrOpen,
+    /// devlore closed the issue after its PR merged into a branch other
+    /// than the default one, linking the PR (issue #14).
+    IssueClosed,
+    /// The sequencer's blocker edges were recorded for a milestone's issues
+    /// (`milestone deps submit`, issue #14).
+    Sequence,
+    /// The milestone runner started a role on the issue or PR (issue #14).
+    RunRequest,
+    /// The integration review of a milestone PR at a head (issue #14).
+    IntegrationReview,
 }
 
 impl EventKind {
     /// Every known kind.
-    pub const ALL: [EventKind; 16] = [
+    pub const ALL: [EventKind; 20] = [
         EventKind::ReviewRequest,
         EventKind::ChangeRequest,
         EventKind::SpecApproval,
@@ -89,6 +99,10 @@ impl EventKind {
         EventKind::SpecSubmit,
         EventKind::SpecReview,
         EventKind::PrOpen,
+        EventKind::IssueClosed,
+        EventKind::Sequence,
+        EventKind::RunRequest,
+        EventKind::IntegrationReview,
     ];
 
     /// The `kind` value in the marker JSON.
@@ -110,6 +124,10 @@ impl EventKind {
             EventKind::SpecSubmit => "spec_submit",
             EventKind::SpecReview => "spec_review",
             EventKind::PrOpen => "pr_open",
+            EventKind::IssueClosed => "issue_closed",
+            EventKind::Sequence => "sequence",
+            EventKind::RunRequest => "run_request",
+            EventKind::IntegrationReview => "integration_review",
         }
     }
 

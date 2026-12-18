@@ -1836,7 +1836,8 @@ fn a_push_after_next_refuses_review_fixcheck_qa_and_approve() {
     assert!(w.hub.merges().is_empty());
 }
 
-/// PRs target the default branch until milestone branches exist.
+/// An issue in no milestone targets the default branch: `--base` may only
+/// name it.
 #[test]
 fn pr_open_refuses_a_base_other_than_the_default_branch() {
     let w = world(QA_OFF, &main_yaml("human", ""));
@@ -1859,7 +1860,7 @@ fn pr_open_refuses_a_base_other_than_the_default_branch() {
     ));
     assert_eq!(r.code, 1);
     assert!(
-        r.stderr.contains("target the default branch `main`"),
+        r.stderr.contains("targets the default branch `main`"),
         "{}",
         r.stderr
     );

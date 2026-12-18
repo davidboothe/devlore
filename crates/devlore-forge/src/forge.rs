@@ -23,7 +23,7 @@ use crate::types::{
 ///
 /// Writes that carry an event id are idempotent: see
 /// [`Forge::comment_create`].
-pub trait Forge {
+pub trait Forge: Send + Sync {
     /// What this backend does natively.
     fn capabilities(&self) -> Capabilities;
 

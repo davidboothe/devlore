@@ -35,6 +35,8 @@
 
 #![cfg(debug_assertions)]
 
+#[path = "support/no_orca.rs"]
+mod no_orca;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -115,6 +117,8 @@ fn personal_yaml_with(agent_env: &str, swap: Option<(&str, &str)>) -> String {
 roles:
 {roles}agents:
 {agents}paths: {{ worktrees: ~/wt, cache: ~/cache }}
+launcher: local
+presence: none
 "
     )
 }
@@ -208,7 +212,7 @@ impl Setup {
 
         // What every fake agent sees: nothing from the test's environment.
         let bin = Path::new(DEVLORE).parent().unwrap();
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = no_orca::path();
         let path = std::env::join_paths(
             std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path)),
         )
@@ -839,6 +843,7 @@ fn a_launched_agent_cant_record_the_humans_merge_approval() {
     // The human, in a shell of their own (no `DEVLORE_RUN`, not a run's
     // session), approves with the same command.
     let out = Command::new(DEVLORE)
+        .env("PATH", no_orca::path())
         .args([
             "pr",
             "approve",

@@ -78,9 +78,23 @@ fn source_name(node: &Node) -> String {
 /// trees), in `new`'s key order, then keys only `old` has. Maps are
 /// compared key by key; a list is one value, shown as the items it gained
 /// (`+`) and lost (`-`).
+///
+/// Changes are grouped by where they come from, presets first, then the
+/// built-in defaults (as config.md's example lists them), each group in
+/// key order.
 pub fn diff(old: &Node, new: &Node) -> Vec<Change> {
     let mut out = Vec::new();
     diff_at("", Some(old), Some(new), &mut out);
+    let rank = |c: &Change| {
+        if c.source.starts_with("preset") {
+            0
+        } else if c.source == "built-in default" {
+            1
+        } else {
+            2
+        }
+    };
+    out.sort_by_key(rank);
     out
 }
 

@@ -100,12 +100,12 @@ roles:
 
 ```
 $ devlore config diff --since 0.5.0
-workflow.review.fix_check_limit  2 → 3                                              (built-in default)
 spec.types.feature.sections      + { id: risks, heading: Risks, required: false }   (preset webapp)
+workflow.review.fix_check_limit  2 → 3                                              (built-in default)
 No changes from your project, user or local files.
 ```
 
-A list is shown as the items it gained (`+`) and lost (`-`); a key that came or went as `(unset)`. The binary keeps a snapshot of every earlier release's defaults and presets it can name, in `content/releases/<version>/` (embedded with the rest of `content/`); a version it has no snapshot of is an error listing the ones it knows. Each release adds its own snapshot before it is tagged (`content/releases/README.md`). There have been no releases yet, so the binary knows none, and the tests use a snapshot of their own.
+Changes from presets come first, then those from the built-in defaults, each group in key order. A list is shown as the items it gained (`+`) and lost (`-`); a key that came or went as `(unset)`. The binary keeps a snapshot of every earlier release's defaults and presets it can name, in `content/releases/<version>/` (embedded with the rest of `content/`); a version it has no snapshot of is an error listing the ones it knows. Each release adds its own snapshot before it is tagged (`content/releases/README.md`). There have been no releases yet, so the binary knows none, and the tests use a snapshot of their own.
 
 `config migrate` rewrites a config file whose `version:` is older than this binary's schema version to the current one, one migration step at a time. Every edit is made to the text in place (keys renamed where they stand, the version number replaced), so comments, key order and formatting stay. A migration declares the keys it renames; after each step devlore checks that every other key is still there with the same value and refuses the whole migration otherwise, so a migration can never drop or weaken a shared key, a merge rule or any other policy setting. The migrated files must pass `config validate` before any is written. Schema version 1 is the only one so far, so there are no migrations yet; the framework is tested with a test-only version 0.
 

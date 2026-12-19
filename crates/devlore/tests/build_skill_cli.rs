@@ -1,6 +1,8 @@
 //! `cli` test for issue #12's `devlore-build` skill: `devlore skill load
 //! build`, the built binary run as a subprocess in a scratch project.
 
+#[path = "support/no_orca.rs"]
+mod no_orca;
 use std::fs;
 use std::path::PathBuf;
 
@@ -31,6 +33,7 @@ fn load_build_skill() -> String {
     )
     .unwrap();
     let mut cmd = Command::cargo_bin("devlore").unwrap();
+    cmd.env("PATH", no_orca::path());
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("DEVLORE_") {
             cmd.env_remove(&key);

@@ -2,6 +2,6 @@
 source: crates/devlore/tests/extras_cli.rs
 expression: text
 ---
-workflow.review.fix_check_limit  1 → 2                                              (built-in default)
 spec.types.feature.sections      + { id: risks, heading: Risks, required: false }   (preset webapp)
+workflow.review.fix_check_limit  1 → 2                                              (built-in default)
 No changes from your project, user or local files.

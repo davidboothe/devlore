@@ -2,6 +2,8 @@
 //! `devlore spec hash`, the built binary run as a subprocess in a scratch
 //! project. `spec hash` talks to a stub Gitea on a local port.
 
+#[path = "support/no_orca.rs"]
+mod no_orca;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -51,6 +53,7 @@ impl Project {
     /// `DEVLORE_*` variables or proxies.
     fn devlore(&self) -> Command {
         let mut cmd = Command::cargo_bin("devlore").unwrap();
+        cmd.env("PATH", no_orca::path());
         for (key, _) in std::env::vars_os() {
             let text = key.to_string_lossy();
             if text.starts_with("DEVLORE_") || text.to_lowercase().ends_with("_proxy") {

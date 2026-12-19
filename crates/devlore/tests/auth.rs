@@ -16,6 +16,8 @@
 
 #![cfg(debug_assertions)]
 
+#[path = "support/no_orca.rs"]
+mod no_orca;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -142,6 +144,7 @@ impl Scene {
     /// environment, the test keychain, and no proxy for the stub.
     fn devlore(&self) -> Command {
         let mut cmd = Command::cargo_bin("devlore").unwrap();
+        cmd.env("PATH", no_orca::path());
         for (key, _) in std::env::vars_os() {
             let key_text = key.to_string_lossy();
             if key_text.starts_with("DEVLORE_") || key_text.to_lowercase().ends_with("_proxy") {

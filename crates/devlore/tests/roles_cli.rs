@@ -4,6 +4,8 @@
 //! built binary run as a subprocess in a scratch project with no role
 //! overrides.
 
+#[path = "support/no_orca.rs"]
+mod no_orca;
 use std::fs;
 use std::process::Output;
 
@@ -99,6 +101,7 @@ fn role_show(role: &str) -> Output {
     fs::create_dir_all(&root).unwrap();
     fs::create_dir_all(&home).unwrap();
     let mut cmd = Command::cargo_bin("devlore").unwrap();
+    cmd.env("PATH", no_orca::path());
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("DEVLORE_") {
             cmd.env_remove(&key);

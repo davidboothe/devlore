@@ -5,6 +5,8 @@
 
 #![cfg(all(unix, debug_assertions))]
 
+#[path = "support/no_orca.rs"]
+mod no_orca;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -68,6 +70,7 @@ impl Scene {
 
     fn devlore(&self) -> Command {
         let mut cmd = Command::cargo_bin("devlore").unwrap();
+        cmd.env("PATH", no_orca::path());
         for (key, _) in std::env::vars_os() {
             let text = key.to_string_lossy();
             if text.starts_with("DEVLORE_")
@@ -303,8 +306,8 @@ fn config_diff_since_lists_what_the_bundled_presets_and_defaults_changed() {
     assert_eq!(
         text,
         "\
-workflow.review.fix_check_limit  1 → 2                                              (built-in default)
 spec.types.feature.sections      + { id: risks, heading: Risks, required: false }   (preset webapp)
+workflow.review.fix_check_limit  1 → 2                                              (built-in default)
 No changes from your project, user or local files.
 "
     );

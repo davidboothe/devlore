@@ -2712,7 +2712,6 @@ fn a_fork_pr_from_a_branch_named_main_is_never_the_sync_pr() {
     script.assert_done();
 }
 
-// [#15-AC6]
 #[test]
 fn file_create_posts_only_and_a_taken_path_is_none_with_an_encoded_link() {
     let script = Arc::new(ScriptedTransport::new());

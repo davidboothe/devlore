@@ -2097,7 +2097,6 @@ fn a_compare_at_githubs_300_file_cap_is_truncated() {
     assert_eq!(cmp.files.len(), 300);
 }
 
-// [#15-AC6]
 #[test]
 fn file_create_puts_without_a_sha_only_when_the_path_is_free() {
     let script = scripted();

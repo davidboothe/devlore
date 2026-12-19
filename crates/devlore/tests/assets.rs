@@ -432,3 +432,75 @@ fn the_push_target_is_the_configured_repository_with_the_token_in_a_header_only(
     let gh = asset_cmd::push_target(&config(GITHUB, ""), "bot", "t").unwrap();
     assert_eq!(gh.url, "https://github.com/acme/app.git");
 }
+
+#[test]
+fn a_large_file_named_by_a_relative_path_is_pushed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (remote, _, tip) = bare_remote(dir.path());
+    let target = PushTarget {
+        url: remote.to_string_lossy().into_owned(),
+        auth: None,
+    };
+    // A file named relative to this process's working directory, as
+    // `devlore asset put 42 walkthrough.mp4` names it.
+    let cwd = std::env::current_dir().unwrap();
+    let here = tempfile::tempdir_in(&cwd).unwrap();
+    fs::write(here.path().join("walkthrough.mp4"), [9u8; 2048]).unwrap();
+    let relative = here
+        .path()
+        .strip_prefix(&cwd)
+        .unwrap()
+        .join("walkthrough.mp4");
+    assert!(relative.is_relative());
+    let path = asset_cmd::git_push_large(
+        &target,
+        "devlore-assets",
+        "issues/42/qa",
+        "walkthrough.mp4",
+        &relative,
+    )
+    .unwrap();
+    assert_eq!(path, "issues/42/qa/walkthrough.mp4");
+    let new_tip = git(&remote, &["rev-parse", "devlore-assets"]);
+    assert_eq!(git(&remote, &["rev-parse", &format!("{new_tip}^")]), tip);
+    assert_eq!(
+        git(&remote, &["cat-file", "-s", &format!("{new_tip}:{path}")]),
+        "2048"
+    );
+}
+
+#[test]
+fn asset_put_refuses_a_symbolic_link_and_anything_but_a_regular_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, agent) = hub();
+    let cfg = config(GITHUB, "");
+    let real = shot(dir.path(), "real.png", PNG);
+    let link = dir.path().join("link.png");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let e = err(asset_cmd::put(
+        &agent,
+        &cfg,
+        42,
+        &link,
+        "qa",
+        CONTENTS_LIMIT,
+        &no_push,
+    ));
+    assert!(e.contains("symbolic link"), "{e}");
+    let sub = dir.path().join("dir.png");
+    fs::create_dir(&sub).unwrap();
+    let e = err(asset_cmd::put(
+        &agent,
+        &cfg,
+        42,
+        &sub,
+        "qa",
+        CONTENTS_LIMIT,
+        &no_push,
+    ));
+    assert!(e.contains("not a regular file"), "{e}");
+    assert_eq!(
+        hub.file_bytes("devlore-assets", "issues/42/qa/link.png"),
+        None
+    );
+}

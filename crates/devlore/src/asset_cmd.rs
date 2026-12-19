@@ -83,9 +83,17 @@ pub fn put(
         ))
     })?;
     assets::check_name(name).map_err(fail)?;
-    let meta = fs::metadata(file).map_err(|e| fail(format!("{}: {e}", file.display())))?;
+    // The file itself, never what a link points at, and only a regular
+    // file (not a device, a FIFO or a directory).
+    let meta = fs::symlink_metadata(file).map_err(|e| fail(format!("{}: {e}", file.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(fail(format!(
+            "{} is a symbolic link: give the file itself",
+            file.display()
+        )));
+    }
     if !meta.is_file() {
-        return Err(fail(format!("{} is not a file", file.display())));
+        return Err(fail(format!("{} is not a regular file", file.display())));
     }
     let repo = repo(config)?;
     let branch = checked_branch(forge, config)?;
@@ -247,6 +255,9 @@ fn scratch_git(
         ("commit.gpgsign".into(), "false".into()),
         ("core.hooksPath".into(), "/dev/null".into()),
         ("protocol.file.allow".into(), "always".into()),
+        // The auth header goes to the configured URL only: never follow a
+        // redirect elsewhere.
+        ("http.followRedirects".into(), "false".into()),
     ];
     if let Some(auth) = &target.auth {
         config.push((format!("http.{}.extraHeader", target.url), auth.clone()));
@@ -312,6 +323,10 @@ pub fn git_push_large(
     )?;
     let index = scratch.0.join("index");
     let index_s = index.to_string_lossy().into_owned();
+    // git runs in the scratch repository: a relative path must be made
+    // absolute against devlore's own working directory first.
+    let file =
+        std::path::absolute(file).map_err(|e| format!("can't resolve {}: {e}", file.display()))?;
     let file_s = file.to_string_lossy().into_owned();
     let blob = scratch_git(
         &repo,

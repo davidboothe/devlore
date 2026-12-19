@@ -495,30 +495,62 @@ pub fn diff(flags: Vec<String>, since: &str) -> Result<String, Failure> {
     diff_with(&inputs, &presets.root, presets.content, since)
 }
 
-/// Writes `text` to `path` through a new file in the same directory and a
-/// rename, keeping `path`'s permissions.
-fn write_in_place(path: &Path, text: &str) -> io::Result<()> {
+/// Writes every `(path, text)` or none: each text goes to a new file next
+/// to its path first (with the path's permissions, synced); only when all
+/// are written are they renamed into place. A failure before the renames
+/// removes the new files and leaves every path as it was.
+fn write_all_in_place(writes: &[(PathBuf, String)]) -> Result<(), String> {
     use std::io::Write;
-    let perms = std::fs::metadata(path)?.permissions();
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.migrate-{}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    let result = f
-        .write_all(text.as_bytes())
-        .and_then(|()| f.set_permissions(perms))
-        .and_then(|()| f.sync_all())
-        .and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    let mut temps: Vec<(PathBuf, &Path)> = Vec::new();
+    let cleanup = |temps: &[(PathBuf, &Path)]| {
+        for (tmp, _) in temps {
+            let _ = std::fs::remove_file(tmp);
+        }
+    };
+    for (path, text) in writes {
+        let made = (|| -> io::Result<PathBuf> {
+            let perms = std::fs::metadata(path)?.permissions();
+            let dir = path.parent().unwrap_or(Path::new("."));
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let tmp = dir.join(format!(".{name}.migrate-{}", std::process::id()));
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            let written = f
+                .write_all(text.as_bytes())
+                .and_then(|()| f.set_permissions(perms))
+                .and_then(|()| f.sync_all());
+            if let Err(e) = written {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            Ok(tmp)
+        })();
+        match made {
+            Ok(tmp) => temps.push((tmp, path)),
+            Err(e) => {
+                cleanup(&temps);
+                return Err(format!(
+                    "could not write {}: {e}; nothing was changed",
+                    path.display()
+                ));
+            }
+        }
     }
-    result
+    for (i, (tmp, path)) in temps.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, path) {
+            cleanup(&temps[i..]);
+            return Err(format!(
+                "could not replace {}: {e} (files before it were migrated)",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `devlore config migrate` with the migrations given (the binary passes
@@ -574,10 +606,7 @@ pub fn migrate_with(
         )),
         other => other,
     })?;
-    for (path, text) in writes {
-        write_in_place(&path, &text)
-            .map_err(|e| Failure::Message(format!("could not write {}: {e}", path.display())))?;
-    }
+    write_all_in_place(&writes).map_err(Failure::Message)?;
     out.push_str("config is valid\n");
     Ok(out)
 }
@@ -610,7 +639,7 @@ pub fn migrate(flags: Vec<String>) -> Result<String, Failure> {
 
 #[cfg(test)]
 mod tests {
-    use super::repo_join;
+    use super::{repo_join, write_all_in_place};
 
     #[test]
     fn preset_paths_stay_inside_the_repository() {
@@ -630,5 +659,25 @@ mod tests {
             repo_join(".devlore/presets/x.yaml", "y.yaml").as_deref(),
             Some(".devlore/presets/y.yaml")
         );
+    }
+
+    #[test]
+    fn migrated_files_are_written_all_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a.yaml");
+        std::fs::write(&first, "old\n").unwrap();
+        // The second can't be written (its directory is missing).
+        let second = dir.path().join("missing/b.yaml");
+        let err = write_all_in_place(&[(first.clone(), "new\n".into()), (second, "new\n".into())])
+            .unwrap_err();
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "old\n");
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "no temporary left"
+        );
+        write_all_in_place(&[(first.clone(), "new\n".into())]).unwrap();
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "new\n");
     }
 }

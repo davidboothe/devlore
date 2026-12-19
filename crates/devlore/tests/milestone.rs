@@ -220,6 +220,7 @@ impl Setup {
             content: Source::Bundled,
             default_cache: None,
             stop_grace: Duration::from_secs(5),
+            orca: None,
         };
 
         let hub = FakeHub::new();

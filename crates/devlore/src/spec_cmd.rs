@@ -928,6 +928,11 @@ pub fn handoff(forge: &dyn Forge, config: &Config, n: u64) -> Result<Output, Fai
     );
     forge.comment_create(n, &comment).map_err(forge_err)?;
     let after = settle(forge, config, n)?;
+    // The human is needed now: presence (fire-and-forget) shows it.
+    crate::presence::notify(crate::presence::Event::Handoff {
+        issue: n,
+        issue_url: crate::build_cmd::issue_url(config, n),
+    });
     Ok(Output {
         stdout: format!(
             "Handed off #{n} at {} (round {round}).\nApproval line: {}\nstate {}\n",

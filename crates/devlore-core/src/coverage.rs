@@ -121,7 +121,10 @@ pub struct AcRow {
 
 /// Every hit for `ac` among `hits` (AC number, hit).
 fn hits_for(ac: u64, hits: &[(u64, Hit)]) -> Vec<&Hit> {
-    hits.iter().filter(|(id, _)| *id == ac).map(|(_, h)| h).collect()
+    hits.iter()
+        .filter(|(id, _)| *id == ac)
+        .map(|(_, h)| h)
+        .collect()
 }
 
 /// The coverage of a spec's ACs.
@@ -158,7 +161,11 @@ pub fn table(acs: &[AcRow], hits: &[(u64, Hit)]) -> Coverage {
         .unwrap_or(5)
         + 2;
     let pad = |s: &str, w: usize| format!("{s}{}", " ".repeat(w.saturating_sub(s.chars().count())));
-    let mut out = format!("{}{}TESTS\n", pad("AC", id_width), pad("LEVEL", level_width));
+    let mut out = format!(
+        "{}{}TESTS\n",
+        pad("AC", id_width),
+        pad("LEVEL", level_width)
+    );
     let mut missing = Vec::new();
     for (ac, id) in acs.iter().zip(&ids) {
         let lead = format!("{}{}", pad(id, id_width), pad(&ac.level, level_width));

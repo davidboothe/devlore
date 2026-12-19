@@ -154,7 +154,8 @@ mod tests {
     fn the_manifest_names_the_release() {
         let m = serde_json::json!({ "announcement_tag": "v0.4.0" });
         assert_eq!(manifest_version(&m).as_deref(), Some("0.4.0"));
-        let m = serde_json::json!({ "releases": [{ "app_name": "devlore", "app_version": "0.5.1" }] });
+        let m =
+            serde_json::json!({ "releases": [{ "app_name": "devlore", "app_version": "0.5.1" }] });
         assert_eq!(manifest_version(&m).as_deref(), Some("0.5.1"));
         assert_eq!(manifest_version(&serde_json::json!({})), None);
     }

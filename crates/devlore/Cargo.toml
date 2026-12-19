@@ -36,6 +36,15 @@ fs4.workspace = true
 # Ctrl-C ends the milestone runner after its current tick: a flag set by a
 # signal handler, without `unsafe` code of our own.
 signal-hook = "0.3"
+# `asset put`'s git push authenticates with a Basic header.
+base64.workspace = true
+# `self update`: downloads dist's release archive (blocking, rustls),
+# checks its SHA-256, and unpacks the binary from the `.tar.xz`, all in
+# Rust: nothing downloaded is ever run.
+reqwest.workspace = true
+sha2.workspace = true
+lzma-rs = "0.3"
+tar = { version = "0.4", default-features = false }
 
 [dev-dependencies]
 # Builds the binary the tests run with `test-fake-forge`. Dev-dependency
@@ -51,3 +60,5 @@ insta.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 fs4.workspace = true
+lzma-rs = "0.3"
+tar = { version = "0.4", default-features = false }

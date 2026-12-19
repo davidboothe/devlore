@@ -162,9 +162,9 @@ impl OrcaCli {
                 cmd.env(var, v);
             }
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| OrcaError::Failed(format!("could not run {}: {e}", self.program.display())))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            OrcaError::Failed(format!("could not run {}: {e}", self.program.display()))
+        })?;
         let read = |pipe: Option<Box<dyn Read + Send>>| {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
@@ -174,8 +174,18 @@ impl OrcaCli {
                 buf
             })
         };
-        let out = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-        let err = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+        let out = read(
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        );
+        let err = read(
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        );
         let deadline = Instant::now() + timeout;
         let status = loop {
             match child.try_wait() {
@@ -199,7 +209,10 @@ impl OrcaCli {
             let msg = String::from_utf8_lossy(&stderr).trim().to_string();
             let msg = msg.lines().next().unwrap_or_default().to_string();
             return Err(OrcaError::Failed(if msg.is_empty() {
-                format!("`orca {}` exited with {status}", args.first().map_or("", |a| a.as_str()))
+                format!(
+                    "`orca {}` exited with {status}",
+                    args.first().map_or("", |a| a.as_str())
+                )
             } else {
                 msg
             }));
@@ -224,7 +237,12 @@ impl OrcaCli {
     }
 
     /// Opens a terminal in `cwd` titled `title` running `argv`; its id.
-    pub fn terminal_open(&self, cwd: &Path, title: &str, argv: &[String]) -> Result<String, OrcaError> {
+    pub fn terminal_open(
+        &self,
+        cwd: &Path,
+        title: &str,
+        argv: &[String],
+    ) -> Result<String, OrcaError> {
         let mut args = Self::words(&["terminal", "open", "--json"]);
         args.push(opt("cwd", &cwd.to_string_lossy()));
         args.push(opt("title", title));
@@ -885,11 +903,17 @@ fn run_agent(req: &OrcaAgentRequest) -> Outcome {
         })
     };
     let out = tee(
-        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
         false,
     );
     let err = tee(
-        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
         true,
     );
     let status = child.wait();

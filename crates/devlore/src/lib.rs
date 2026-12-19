@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ac_cmd;
+pub mod asset_cmd;
 pub mod build_cmd;
 pub mod config_cmd;
 pub mod content;
@@ -15,8 +17,10 @@ pub mod doctor_cmd;
 pub mod forge_cmd;
 pub mod init_cmd;
 pub mod milestone_cmd;
+pub mod presence;
 pub mod report;
 pub mod run_cmd;
+pub mod self_cmd;
 pub mod spec_cmd;
 pub mod text_cmd;
 

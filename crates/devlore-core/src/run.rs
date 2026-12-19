@@ -596,15 +596,27 @@ mod tests {
     fn auto_picks_orca_only_when_its_app_answers() {
         use crate::config::model::{Launcher, Presence};
         let l = pick_launcher(None, OrcaState::NotOnPath);
-        assert_eq!((l.name, l.reason.as_str()), ("local", "orca CLI not on PATH"));
+        assert_eq!(
+            (l.name, l.reason.as_str()),
+            ("local", "orca CLI not on PATH")
+        );
         let l = pick_launcher(Some(Launcher::Auto), OrcaState::NotRunning);
-        assert_eq!((l.name, l.reason.as_str()), ("local", "orca app not running"));
+        assert_eq!(
+            (l.name, l.reason.as_str()),
+            ("local", "orca app not running")
+        );
         assert_eq!(pick_launcher(None, OrcaState::Answering).name, "orca");
         assert!(pick_launcher(Some(Launcher::Orca), OrcaState::NotRunning).unusable);
         assert!(!pick_launcher(Some(Launcher::Orca), OrcaState::Answering).unusable);
-        assert_eq!(pick_launcher(Some(Launcher::Local), OrcaState::Answering).name, "local");
+        assert_eq!(
+            pick_launcher(Some(Launcher::Local), OrcaState::Answering).name,
+            "local"
+        );
         let p = pick_presence(None, OrcaState::NotRunning);
-        assert_eq!((p.name, p.reason.as_str()), ("none", "orca app not running"));
+        assert_eq!(
+            (p.name, p.reason.as_str()),
+            ("none", "orca app not running")
+        );
         assert_eq!(pick_presence(None, OrcaState::Answering).name, "orca");
         assert!(pick_presence(Some(Presence::Orca), OrcaState::NotOnPath).unusable);
     }
@@ -613,10 +625,25 @@ mod tests {
     fn the_orca_agent_wrapper_is_recognized() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(is_orca_agent_command(&args(&[
-            "/bin/devlore", "run", "orca-agent", "--request", "/x/r.json", "--", "claude", "-p"
+            "/bin/devlore",
+            "run",
+            "orca-agent",
+            "--request",
+            "/x/r.json",
+            "--",
+            "claude",
+            "-p"
         ])));
-        assert!(!is_orca_agent_command(&args(&["run", "orca-agent", "--request"])));
-        assert!(!is_orca_agent_command(&args(&["/bin/devlore", "run", "status"])));
+        assert!(!is_orca_agent_command(&args(&[
+            "run",
+            "orca-agent",
+            "--request"
+        ])));
+        assert!(!is_orca_agent_command(&args(&[
+            "/bin/devlore",
+            "run",
+            "status"
+        ])));
     }
 
     #[test]

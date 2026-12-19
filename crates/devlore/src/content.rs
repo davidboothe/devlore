@@ -73,6 +73,34 @@ impl Source {
         }
     }
 
+    /// The names of the directories directly under `dir` (a `/`-separated
+    /// path relative to the content root, e.g. `releases`), sorted. Empty
+    /// when there is no such directory.
+    pub fn subdirs(&self, dir: &str) -> Vec<String> {
+        let mut names: Vec<String> = match self {
+            Self::Dir(root) => std::fs::read_dir(root.join(dir))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .collect(),
+            Self::Bundled => {
+                let prefix = format!("{}/", dir.trim_end_matches('/'));
+                Bundled::iter()
+                    .filter_map(|f| {
+                        let rest = f.strip_prefix(&prefix)?;
+                        let (name, _) = rest.split_once('/')?;
+                        Some(name.to_string())
+                    })
+                    .collect()
+            }
+        };
+        names.sort();
+        names.dedup();
+        names
+    }
+
     fn display_path(&self, rel: &str) -> String {
         match self {
             Self::Dir(dir) => dir.join(rel).display().to_string(),

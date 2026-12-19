@@ -203,6 +203,7 @@ paths: {{ worktrees: ~/wt, cache: ~/cache }}
             content: Source::Bundled,
             default_cache: None,
             stop_grace: Duration::from_secs(5),
+            orca: None,
         };
         World {
             agent: hub.login("agent"),

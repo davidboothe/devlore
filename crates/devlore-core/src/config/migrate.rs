@@ -19,6 +19,9 @@ use std::sync::Arc;
 use super::render::compact_json;
 use super::tree::{self, Layer, Node, Source, SourceKind, Value};
 
+/// A migration's own edit of a file's text.
+pub type Transform = fn(&str) -> Result<String, String>;
+
 /// One step from schema version `from` to `to`.
 #[derive(Debug, Clone, Copy)]
 pub struct Migration {
@@ -33,7 +36,7 @@ pub struct Migration {
     pub note: &'static str,
     /// An extra edit of the text, after the renames. Its result must still
     /// pass the framework's check.
-    pub transform: Option<fn(&str) -> Result<String, String>>,
+    pub transform: Option<Transform>,
 }
 
 /// The migrations this binary knows, oldest first. Empty while schema
@@ -240,7 +243,7 @@ fn rename_edits(
 /// width in characters), each with its new text.
 fn edit(text: &str, mut edits: Vec<(usize, usize, usize, String)>) -> Result<String, String> {
     // Last first, so earlier positions stay valid.
-    edits.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    edits.sort_by_key(|e| std::cmp::Reverse((e.0, e.1)));
     let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
     for (line, col, width, new) in edits {
         let l = lines

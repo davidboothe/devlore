@@ -164,6 +164,36 @@ pub trait Forge: Send + Sync {
     /// path rules are [`Forge::file_get`]'s. The branch must exist.
     fn file_put(&self, branch: &str, path: &str, bytes: &[u8], message: &str) -> Result<FileUrl>;
 
+    /// Creates `path` on `branch` with `bytes` as one commit, only if no
+    /// file is there: `Ok(None)` when one is (it is left as it was, even
+    /// when another writer created it a moment ago). The path rules are
+    /// [`Forge::file_get`]'s; a path naming a directory is
+    /// [`ForgeError::Invalid`](crate::ForgeError::Invalid). The link is
+    /// [`Forge::file_put`]'s. `devlore asset put` writes this way, so an
+    /// upload never replaces an earlier one (issue #15).
+    fn file_create(
+        &self,
+        branch: &str,
+        path: &str,
+        bytes: &[u8],
+        message: &str,
+    ) -> Result<Option<FileUrl>> {
+        let _ = (branch, path, bytes, message);
+        Err(crate::ForgeError::Unsupported {
+            what: "creating a file only when it is missing".into(),
+        })
+    }
+
+    /// The bytes of the file at `path` on `branch`, whatever they hold
+    /// (`devlore asset get`), or `None` when it isn't there. The path rules
+    /// are [`Forge::file_get`]'s.
+    fn file_bytes(&self, branch: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        let _ = (branch, path);
+        Err(crate::ForgeError::Unsupported {
+            what: "reading a file's bytes".into(),
+        })
+    }
+
     // Repository and branches
 
     /// What `head` has that `base` doesn't: the commits reachable from

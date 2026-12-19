@@ -41,12 +41,13 @@ pub fn baseline_inputs(project: Option<&FileInput>) -> Inputs {
             },
             text: file.text.clone(),
         });
-        let extends = tree::parse(&source)
-            .ok()
-            .and_then(|n| match n.get("extends").map(|e| &e.value) {
-                Some(Value::Str(s)) => Some(s.clone()),
-                _ => None,
-            });
+        let extends =
+            tree::parse(&source)
+                .ok()
+                .and_then(|n| match n.get("extends").map(|e| &e.value) {
+                    Some(Value::Str(s)) => Some(s.clone()),
+                    _ => None,
+                });
         FileInput {
             path: file.path.clone(),
             id: file.id.clone(),
@@ -147,7 +148,10 @@ fn leaf(path: &str, old: Option<&Node>, new: Option<&Node>, out: &mut Vec<Change
                 push(out, format!("+ {item}"));
             }
             if !any {
-                push(out, format!("{} → {}", flow(old.unwrap()), flow(new.unwrap())));
+                push(
+                    out,
+                    format!("{} → {}", flow(old.unwrap()), flow(new.unwrap())),
+                );
             }
         }
         (None, Some(b)) if old.is_none() => {
@@ -222,8 +226,18 @@ pub fn render(since: &str, changes: &[Change], overridden: &[Overridden]) -> Str
             "No changes to devlore's built-in defaults or presets since {since} for this project.\n"
         );
     }
-    let kw = changes.iter().map(|c| c.key.chars().count()).max().unwrap_or(0) + 2;
-    let ww = changes.iter().map(|c| c.what.chars().count()).max().unwrap_or(0) + 3;
+    let kw = changes
+        .iter()
+        .map(|c| c.key.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let ww = changes
+        .iter()
+        .map(|c| c.what.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 3;
     let pad = |s: &str, w: usize| format!("{s}{}", " ".repeat(w.saturating_sub(s.chars().count())));
     let mut out = String::new();
     for c in changes {
@@ -313,9 +327,7 @@ mod tests {
         let other = parse(
             "workflow: { qa: false }\n",
             Layer::Project,
-            SourceKind::File {
-                path: "p".into(),
-            },
+            SourceKind::File { path: "p".into() },
         );
         assert!(overridden(&changes, &other).is_empty());
         let text = render("0.5.0", &changes, &o);

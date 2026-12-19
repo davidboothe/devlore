@@ -377,6 +377,8 @@ fn doctor(w: &World, tokens: Vec<TokenCheck<'static>>) -> Output {
         tokens,
         policy: POLICY,
         on_path: &on_path,
+        orca: devlore_core::run::OrcaState::NotOnPath,
+        presence_failure: None,
     })
     .unwrap()
 }

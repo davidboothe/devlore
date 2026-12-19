@@ -379,6 +379,235 @@ pub fn schema() -> String {
     )
 }
 
+// ---------------------------------------------------------------------------
+// config diff and config migrate (issue #15)
+
+/// Loads an earlier release's bundled presets from its snapshot
+/// (`content/releases/<version>/presets/`); local preset files from disk,
+/// as today.
+struct SnapshotPresets {
+    version: String,
+    disk: FsPresets,
+}
+
+impl PresetLoader for SnapshotPresets {
+    fn load(&self, from: &str, reference: &PresetRef) -> Result<PresetFile, String> {
+        let PresetRef::Bundled(name) = reference else {
+            return self.disk.load(from, reference);
+        };
+        let rel = format!("releases/{}/presets/{name}.yaml", self.version);
+        let bytes = self.disk.content.read(&rel).map_err(|err| match err {
+            ContentError::NotFound { .. } => {
+                format!("devlore {} had no preset `{name}`", self.version)
+            }
+            other => other.to_string(),
+        })?;
+        let text = String::from_utf8(bytes).map_err(|_| format!("{rel} is not UTF-8"))?;
+        Ok(PresetFile {
+            id: format!("bundled:{}:{name}", self.version),
+            origin: PresetOrigin::Bundled {
+                name: name.clone(),
+                path: format!("content/{rel}"),
+            },
+            text,
+        })
+    }
+}
+
+/// `devlore config diff --since <version>`, with the layers and content
+/// given (`gather` reads them for the binary).
+pub fn diff_with(
+    inputs: &Inputs,
+    root: &Path,
+    content: Source,
+    since: &str,
+) -> Result<String, Failure> {
+    use devlore_core::config::diff;
+    let version = since.trim().trim_start_matches('v').to_string();
+    let known = content.subdirs("releases");
+    if !known.contains(&version) {
+        return Err(Failure::Message(format!(
+            "this devlore has no snapshot of release {version}'s defaults and presets ({}): \
+             `config diff` can only compare with a release it knows",
+            if known.is_empty() {
+                "it knows none yet".to_string()
+            } else {
+                format!("it knows {}", known.join(", "))
+            }
+        )));
+    }
+    let defaults = content
+        .read(&format!("releases/{version}/defaults.yaml"))
+        .map_err(|e| Failure::Message(e.to_string()))?;
+    let defaults = String::from_utf8(defaults)
+        .map_err(|_| Failure::Message(format!("release {version}'s defaults.yaml is not UTF-8")))?;
+    let disk = FsPresets {
+        root: root.to_path_buf(),
+        content: content.clone(),
+    };
+    let baseline = diff::baseline_inputs(inputs.project.as_ref());
+    let old = config::resolve_with_defaults(
+        &baseline,
+        &SnapshotPresets {
+            version: version.clone(),
+            disk: FsPresets {
+                root: root.to_path_buf(),
+                content,
+            },
+        },
+        &defaults,
+    )
+    .map_err(|e| {
+        Failure::Rendered(format!(
+            "error: release {version}'s defaults and presets don't resolve with this devlore:\n{e}"
+        ))
+    })?;
+    let new = config::resolve(&baseline, &disk)?;
+    let changes = diff::diff(&old.tree, &new.tree);
+    let mut overridden = Vec::new();
+    for (layer, file) in [
+        (config::Layer::Project, &inputs.project),
+        (config::Layer::User, &inputs.user),
+        (config::Layer::Local, &inputs.local),
+    ] {
+        let Some(file) = file else { continue };
+        let source = std::sync::Arc::new(config::Source {
+            layer,
+            kind: config::SourceKind::File {
+                path: file.path.clone(),
+            },
+            text: file.text.clone(),
+        });
+        if let Ok(node) = config::tree::parse(&source) {
+            for o in diff::overridden(&changes, &node) {
+                if !overridden.iter().any(|x: &diff::Overridden| x.key == o.key) {
+                    overridden.push(o);
+                }
+            }
+        }
+    }
+    Ok(diff::render(&version, &changes, &overridden))
+}
+
+/// `devlore config diff --since <version>`.
+pub fn diff(flags: Vec<String>, since: &str) -> Result<String, Failure> {
+    let (inputs, presets) = gather(flags)?;
+    diff_with(&inputs, &presets.root, presets.content, since)
+}
+
+/// Writes `text` to `path` through a new file in the same directory and a
+/// rename, keeping `path`'s permissions.
+fn write_in_place(path: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    let perms = std::fs::metadata(path)?.permissions();
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.migrate-{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let result = f
+        .write_all(text.as_bytes())
+        .and_then(|()| f.set_permissions(perms))
+        .and_then(|()| f.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// `devlore config migrate` with the migrations given (the binary passes
+/// `devlore_core::config::migrate::MIGRATIONS`): every layer file with an
+/// older `version:` is rewritten in place, after the whole result resolves
+/// (`config validate`), or nothing is written.
+pub fn migrate_with(
+    migrations: &[devlore_core::config::migrate::Migration],
+    current: i64,
+    root: &Path,
+    content: Source,
+    mut inputs: Inputs,
+    paths: &[(String, PathBuf)],
+) -> Result<String, Failure> {
+    use devlore_core::config::migrate::{Migrated, migrate};
+    let mut out = String::new();
+    let mut writes: Vec<(PathBuf, String)> = Vec::new();
+    for file in [&mut inputs.project, &mut inputs.user, &mut inputs.local]
+        .into_iter()
+        .flatten()
+    {
+        match migrate(&file.text, &file.path, migrations, current).map_err(Failure::Message)? {
+            Migrated::Current => {}
+            Migrated::Rewritten {
+                from,
+                to,
+                text,
+                notes,
+            } => {
+                out.push_str(&format!("{}: version {from} → {to}\n", file.path));
+                for n in notes {
+                    out.push_str(&format!("  {n}\n"));
+                }
+                let on_disk = paths
+                    .iter()
+                    .find(|(shown, _)| *shown == file.path)
+                    .map(|(_, p)| p.clone())
+                    .ok_or_else(|| Failure::Message(format!("can't find {} on disk", file.path)))?;
+                writes.push((on_disk, text.clone()));
+                file.text = text;
+            }
+        }
+    }
+    if writes.is_empty() {
+        return Ok(format!(
+            "Nothing to migrate: every config file is at schema version {current} (or names none).\n"
+        ));
+    }
+    // `config validate` on the result before anything is written.
+    resolve_inputs(&inputs, root, content).map_err(|f| match f {
+        Failure::Rendered(t) => Failure::Rendered(format!(
+            "{t}\nthe migrated config doesn't validate, so nothing was written"
+        )),
+        other => other,
+    })?;
+    for (path, text) in writes {
+        write_in_place(&path, &text)
+            .map_err(|e| Failure::Message(format!("could not write {}: {e}", path.display())))?;
+    }
+    out.push_str("config is valid\n");
+    Ok(out)
+}
+
+/// `devlore config migrate`.
+pub fn migrate(flags: Vec<String>) -> Result<String, Failure> {
+    let (inputs, presets) = gather(flags)?;
+    let cwd = std::env::current_dir()
+        .map_err(|e| Failure::Message(format!("could not read the working directory: {e}")))?;
+    let dot = project_root(&cwd).join(".devlore");
+    let mut paths = vec![
+        (".devlore/config.yaml".to_string(), dot.join("config.yaml")),
+        (
+            ".devlore/config.local.yaml".to_string(),
+            dot.join("config.local.yaml"),
+        ),
+    ];
+    if let Some(user) = user_config_path() {
+        paths.push((tilde(&user), user));
+    }
+    migrate_with(
+        devlore_core::config::migrate::MIGRATIONS,
+        devlore_core::config::model::CONFIG_VERSION,
+        &presets.root,
+        presets.content,
+        inputs,
+        &paths,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::repo_join;

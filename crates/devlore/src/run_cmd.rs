@@ -23,11 +23,12 @@ use devlore_core::config::Config;
 use devlore_core::config::model::{Launcher as LauncherKind, Via};
 use devlore_core::run::{
     self as core_run, LAUNCHED_RUN_REFUSAL, LAUNCHED_RUN_VAR, RunRecord, agent_env_removals,
-    ago_long, ago_short, is_supervisor_command, launched_by, log_file_name, task_branch,
-    task_prefix,
+    ago_long, ago_short, is_orca_agent_command, is_supervisor_command, launched_by, log_file_name,
+    task_branch, task_prefix,
 };
 use devlore_forge::Forge;
 use devlore_launch::local::{self, find_program, main_checkout};
+use devlore_launch::orca::{self as orca, Launchers, OrcaCli, OrcaLauncher};
 use devlore_launch::process::{ancestors, command_line, now, seconds_since, session_id};
 use devlore_launch::{
     LaunchError, Launcher, Liveness, LocalLauncher, RunRequest, StopResult, WorktreeOrigin,
@@ -57,6 +58,10 @@ pub struct RunEnv {
     pub default_cache: Option<PathBuf>,
     /// How long `run stop` waits after SIGTERM before SIGKILL.
     pub stop_grace: Duration,
+    /// The `orca` CLI, when it is on `PATH`: runs it started are asked
+    /// about through it, and `launcher: auto` starts runs through it when
+    /// the app answers.
+    pub orca: Option<PathBuf>,
 }
 
 impl RunEnv {
@@ -83,13 +88,32 @@ impl RunEnv {
             content: Source::from_env(),
             default_cache,
             stop_grace: Duration::from_secs(10),
+            orca: find_program("orca", &std::env::current_dir().unwrap_or_default()),
         })
     }
 
-    fn launcher(&self) -> LocalLauncher {
-        let mut l = LocalLauncher::new(&self.supervisor);
-        l.stop_grace = self.stop_grace;
-        l
+    /// The launchers, for looking at and stopping runs: each run through
+    /// the launcher that started it. Nothing starts through these.
+    fn launcher(&self) -> Launchers {
+        self.launchers(false, Vec::new())
+    }
+
+    /// The launchers; new runs start through Orca when `use_orca`, its
+    /// wrapper keeping the token variables `token_keep`.
+    fn launchers(&self, use_orca: bool, token_keep: Vec<String>) -> Launchers {
+        let mut local = LocalLauncher::new(&self.supervisor);
+        local.stop_grace = self.stop_grace;
+        let orca = self.orca.as_ref().map(|program| {
+            let mut o = OrcaLauncher::new(OrcaCli::new(program), &self.supervisor);
+            o.local = local.clone();
+            o.token_keep = token_keep;
+            o
+        });
+        Launchers {
+            local,
+            orca,
+            use_orca,
+        }
     }
 
     /// `~/x` with the home directory; anything else as is, relative to
@@ -155,20 +179,24 @@ impl Places {
     }
 }
 
-fn places(config: &Config, env: &RunEnv) -> Result<Places, Failure> {
-    let mut places = worktree_places(config, env)?;
-    let cache = match config
+/// devlore's cache directory: `paths.cache`, else `$XDG_CACHE_HOME/devlore`,
+/// else `~/.cache/devlore`. `None` when none of them can be worked out.
+pub fn cache_dir(config: &Config, env: &RunEnv) -> Option<PathBuf> {
+    match config
         .paths
         .as_ref()
         .and_then(|p| p.cache.as_deref())
         .filter(|c| !c.is_empty())
     {
-        Some(c) => env.expand(c),
-        None => env
-            .default_cache
-            .clone()
-            .ok_or_else(|| fail("paths.cache is not set and there is no home directory"))?,
-    };
+        Some(c) => Some(env.expand(c)),
+        None => env.default_cache.clone(),
+    }
+}
+
+fn places(config: &Config, env: &RunEnv) -> Result<Places, Failure> {
+    let mut places = worktree_places(config, env)?;
+    let cache = cache_dir(config, env)
+        .ok_or_else(|| fail("paths.cache is not set and there is no home directory"))?;
     places.logs = cache.join("runs").join(&places.repo);
     Ok(places)
 }
@@ -203,14 +231,31 @@ fn worktree_places(config: &Config, env: &RunEnv) -> Result<Places, Failure> {
     })
 }
 
-fn check_launcher(config: &Config) -> Result<(), Failure> {
-    match config.launcher {
-        Some(LauncherKind::Orca) => Err(fail(
-            "launcher is `orca`, which devlore can't drive yet: set `launcher: local` (or \
-             `auto`)",
-        )),
-        _ => Ok(()),
+/// Which launcher new runs start through: `local`, or `orca` when the
+/// setting picks it (`auto` with the app answering, or `orca`). `orca`
+/// set explicitly while Orca isn't there is an error, naming why.
+fn pick_start_launcher(config: &Config, env: &RunEnv) -> Result<bool, Failure> {
+    if config.launcher == Some(LauncherKind::Local) {
+        return Ok(false);
     }
+    let state = orca::probe(env.orca.as_deref());
+    let picked = core_run::pick_launcher(config.launcher, state);
+    if picked.unusable {
+        return Err(fail(picked.reason));
+    }
+    Ok(picked.name == core_run::ORCA)
+}
+
+/// The token variables an Orca run's wrapper keeps: those the role's
+/// identities read (`DEVLORE_TOKEN_<ID>`, and `auth.<id>.env` when it is a
+/// `DEVLORE_TOKEN_*` one).
+fn token_keep(config: &Config, role: &str) -> Vec<String> {
+    let mut keep = Vec::new();
+    for id in core_run::role_identities(role) {
+        keep.push(core_run::token_var(id));
+        keep.extend(core_run::identity_auth_env(config, id));
+    }
+    keep
 }
 
 const ROLES: [Role; 7] = [
@@ -399,7 +444,6 @@ pub fn start(
     role: Option<&str>,
     mode: Option<&str>,
 ) -> Result<Output, Failure> {
-    check_launcher(config)?;
     places(config, env)?;
     let g = build_cmd::gather(forge, config, policy, issue)?;
     let next = devlore_core::build::next(&g.ctx(config));
@@ -445,10 +489,11 @@ pub fn start(
         WorktreeOrigin::FromBase(base) => format!("from {base}"),
     };
     let record = &launched.record;
-    let pid = record
-        .pid
-        .map(|p| format!("  (pid {p})"))
-        .unwrap_or_default();
+    let pid = match (&record.terminal, record.pid) {
+        (Some(t), _) => format!("  (Orca terminal {t})"),
+        (None, Some(p)) => format!("  (pid {p})"),
+        (None, None) => String::new(),
+    };
     Ok(Output::ok(format!(
         "Worktree  {}  ({}, {origin})\nRun       {}{pid}\nLog       {}\n",
         env.tilde(&launched.worktree.path),
@@ -492,7 +537,7 @@ pub fn launch(
     run: &Launch,
     git: &std::sync::Mutex<()>,
 ) -> Result<Launched, Failure> {
-    check_launcher(config)?;
+    let use_orca = pick_start_launcher(config, env)?;
     let places = places(config, env)?;
     let issue = run.worktree;
     let mut action = run.action.clone();
@@ -556,7 +601,7 @@ pub fn launch(
     }
 
     // The worktree, refusing before touching it if a run is live there.
-    let launcher = env.launcher();
+    let launcher = env.launchers(use_orca, token_keep(config, role));
     let path = places.worktree(env, issue);
     if path.exists() {
         let liveness = launcher.liveness(&path);
@@ -857,10 +902,15 @@ pub fn log(config: &Config, env: &RunEnv, issue: u64) -> Result<Output, Failure>
 /// - this process's session leader, or one of its ancestors, is a
 ///   `devlore run supervise` process ([`is_supervisor_command`]): each
 ///   supervisor leads its own session, so that catches an agent that
-///   cleared the variable, whatever config it sees;
+///   cleared the variable, whatever config it sees; or a `devlore run
+///   orca-agent` wrapper ([`is_orca_agent_command`]), the parent of every
+///   agent the `orca` launcher starts;
 /// - this process's session id, or one of its ancestors, is the supervisor
 ///   pid of a live run under `<paths.worktrees>/<repo>/` ([`launched_by`]):
-///   that catches a run whose supervisor is gone but whose agent isn't.
+///   that catches a run whose supervisor is gone but whose agent isn't. An
+///   Orca run's "supervisor" is its wrapper's pid, which the wrapper
+///   records when it starts; a live Orca run whose wrapper hasn't recorded
+///   it yet (or whose liveness Orca can't tell) makes the check refuse.
 ///
 /// It fails closed: when that scan can't tell (the worktrees directory
 /// can't be read, a run's liveness is unknown or its record names no
@@ -882,7 +932,10 @@ pub fn refuse_in_launched_run(config: &Config) -> Result<(), Failure> {
         .into_iter()
         .chain(ancestors.iter().copied())
         .filter(|pid| *pid != std::process::id())
-        .any(|pid| command_line(pid).is_some_and(|args| is_supervisor_command(&args)));
+        .any(|pid| {
+            command_line(pid)
+                .is_some_and(|args| is_supervisor_command(&args) || is_orca_agent_command(&args))
+        });
     if under_a_supervisor {
         return refuse();
     }

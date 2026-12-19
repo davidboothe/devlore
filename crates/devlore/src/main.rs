@@ -133,6 +133,22 @@ enum Command {
         #[command(subcommand)]
         command: MilestoneCommand,
     },
+    /// Upload screenshots and media to the assets branch, or download them
+    Asset {
+        #[command(subcommand)]
+        command: AssetCommand,
+    },
+    /// Check that every acceptance criterion has a test
+    Ac {
+        #[command(subcommand)]
+        command: AcCommand,
+    },
+    /// Update this devlore binary
+    #[command(name = "self")]
+    SelfCmd {
+        #[command(subcommand)]
+        command: SelfCommand,
+    },
     /// Test-only (debug builds with feature `test-fake-forge`): act on the
     /// fake forge
     #[cfg(all(feature = "test-fake-forge", debug_assertions))]
@@ -155,6 +171,41 @@ enum FakeForgeCommand {
         #[arg(long)]
         base: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum AssetCommand {
+    /// Upload a file to `issues/<n>/<role>/` on the assets branch, as the
+    /// agent, and print the markdown that embeds it
+    Put {
+        issue: u64,
+        file: std::path::PathBuf,
+        /// Who it is for, e.g. `designer` or `qa`
+        #[arg(long)]
+        role: String,
+    },
+    /// Download an asset link of this repository's assets branch, with the
+    /// agent's token
+    Get {
+        url: String,
+        /// Where to write it (default: its file name, here); never
+        /// overwritten
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AcCommand {
+    /// List each AC of spec <n> and the tests that carry its id
+    Coverage { issue: u64 },
+}
+
+#[derive(Debug, Subcommand)]
+enum SelfCommand {
+    /// Download the latest release, check its SHA-256, and replace this
+    /// binary
+    Update,
 }
 
 #[derive(Debug, Args)]
@@ -241,6 +292,15 @@ enum RunCommand {
         /// Internal: the supervisor's watchdog
         #[arg(long)]
         watchdog: bool,
+    },
+    /// Internal: runs a launched agent in its Orca terminal
+    #[command(hide = true)]
+    OrcaAgent {
+        #[arg(long)]
+        request: std::path::PathBuf,
+        /// The agent's command, as the run request has it
+        #[arg(last = true)]
+        command: Vec<String>,
     },
 }
 
@@ -627,6 +687,15 @@ enum ConfigCommand {
     Validate,
     /// Print the JSON Schema for config files
     Schema,
+    /// Show what changed in the resolved config since an earlier release's
+    /// bundled defaults and presets
+    Diff {
+        /// The earlier release, e.g. `0.5.0`
+        #[arg(long)]
+        since: String,
+    },
+    /// Rewrite an older `version:` in the config files to the current one
+    Migrate,
 }
 
 #[derive(Debug, Subcommand)]
@@ -654,6 +723,13 @@ fn main() -> ExitCode {
         } else {
             devlore_launch::supervise::supervise(io::stdin(), io::stdout())
         };
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
+    if let Command::Run {
+        command: RunCommand::OrcaAgent { request, command },
+    } = &cli.command
+    {
+        let code = devlore_launch::orca::orca_agent(request, command);
         return ExitCode::from(u8::try_from(code).unwrap_or(1));
     }
     // One line on stderr when the project's skill stubs are older than
@@ -689,6 +765,18 @@ fn main() -> ExitCode {
         Command::Spec { command } => spec(command).and_then(print),
         Command::Run { command } => run(command).and_then(print),
         Command::Milestone { command } => milestone(command).and_then(print),
+        Command::Asset { command } => asset(command).and_then(print),
+        Command::Ac {
+            command: AcCommand::Coverage { issue },
+        } => config_cmd::resolve(Vec::new())
+            .and_then(|r| {
+                let cwd = current_dir()?;
+                devlore::ac_cmd::coverage(agent(&r.config)?.as_ref(), &r.config, issue, &cwd)
+            })
+            .and_then(print),
+        Command::SelfCmd {
+            command: SelfCommand::Update,
+        } => self_update().and_then(print),
         #[cfg(all(feature = "test-fake-forge", debug_assertions))]
         Command::FakeForge {
             command: FakeForgeCommand::Push { base },
@@ -729,6 +817,8 @@ fn config(args: ConfigArgs) -> Result<(), Failure> {
         ConfigCommand::Get { key } => config_cmd::get(flags, &key)?,
         ConfigCommand::Validate => config_cmd::validate(flags)?,
         ConfigCommand::Schema => config_cmd::schema(),
+        ConfigCommand::Diff { since } => config_cmd::diff(flags, &since)?,
+        ConfigCommand::Migrate => config_cmd::migrate(flags)?,
     };
     write_stdout(out.as_bytes()).map_err(Failure::Message)
 }
@@ -764,9 +854,44 @@ fn read_stdin() -> Result<String, Failure> {
     Ok(text)
 }
 
+/// Runs `f` with presence (fire-and-forget) told about stage changes and
+/// hand-offs; its warnings go to stderr after the command's own.
+fn with_presence(
+    config: &Config,
+    f: impl FnOnce() -> Result<Output, Failure>,
+) -> Result<Output, Failure> {
+    let env = RunEnv::from_process()?;
+    let notifier = std::rc::Rc::new(devlore::presence::Notifier::new(
+        config,
+        env.orca.clone(),
+        run_cmd::cache_dir(config, &env),
+    ));
+    let hook: std::rc::Rc<dyn devlore::presence::Hook> = notifier.clone();
+    let result = devlore::presence::with_hook(hook, f);
+    let warnings = notifier.take_warnings();
+    if warnings.is_empty() {
+        return result;
+    }
+    let text: String = warnings.iter().map(|w| format!("{w}\n")).collect();
+    match result {
+        Ok(mut out) => {
+            out.stderr.push_str(&text);
+            Ok(out)
+        }
+        Err(e) => {
+            eprint!("{text}");
+            Err(e)
+        }
+    }
+}
+
 fn spec(command: SpecCommand) -> Result<Output, Failure> {
     let config = config_cmd::resolve(Vec::new())?.config;
     let config = &config;
+    with_presence(config, || spec_with(config, command))
+}
+
+fn spec_with(config: &Config, command: SpecCommand) -> Result<Output, Failure> {
     match command {
         SpecCommand::Start {
             n,
@@ -884,7 +1009,9 @@ fn run(command: RunCommand) -> Result<Output, Failure> {
         RunCommand::Status { issue } => run_cmd::status(config, &env, issue),
         RunCommand::Stop { issue } => run_cmd::stop(config, &env, issue),
         RunCommand::Log { issue } => run_cmd::log(config, &env, issue),
-        RunCommand::Supervise { .. } => unreachable!("dispatched in main"),
+        RunCommand::Supervise { .. } | RunCommand::OrcaAgent { .. } => {
+            unreachable!("dispatched in main")
+        }
     }
 }
 
@@ -988,6 +1115,10 @@ fn reviewer(config: &Config) -> Result<Box<dyn Forge>, Failure> {
 fn build(command: Command) -> Result<Output, Failure> {
     let config = config_cmd::resolve(Vec::new())?.config;
     let config = &config;
+    with_presence(config, || build_with(config, command))
+}
+
+fn build_with(config: &Config, command: Command) -> Result<Output, Failure> {
     let policy: build_cmd::PolicyFn<'_> = &policy;
     match command {
         Command::Pr { command } => match command {
@@ -1146,6 +1277,9 @@ fn build(command: Command) -> Result<Output, Failure> {
         | Command::Role { .. }
         | Command::Spec { .. }
         | Command::Run { .. }
+        | Command::Asset { .. }
+        | Command::Ac { .. }
+        | Command::SelfCmd { .. }
         | Command::Milestone { .. } => unreachable!("dispatched in main"),
         #[cfg(all(feature = "test-fake-forge", debug_assertions))]
         Command::FakeForge { .. } => unreachable!("dispatched in main"),
@@ -1329,6 +1463,13 @@ fn doctor() -> Result<Output, Failure> {
     }
     let on_path = |program: &str| devlore_launch::local::find_program(program, &cwd).is_some();
     let policy: build_cmd::PolicyFn<'_> = &policy;
+    let env = RunEnv::from_process()?;
+    let orca = devlore_launch::orca::probe(env.orca.as_deref());
+    let presence_failure = config
+        .as_ref()
+        .ok()
+        .and_then(|c| run_cmd::cache_dir(c, &env))
+        .and_then(|cache| devlore::presence::last_failure(&cache));
     doctor_cmd::doctor(doctor_cmd::DoctorInput {
         version: env!("CARGO_PKG_VERSION"),
         root: &root,
@@ -1337,5 +1478,59 @@ fn doctor() -> Result<Output, Failure> {
         tokens,
         policy,
         on_path: &on_path,
+        orca,
+        presence_failure,
+    })
+}
+
+fn asset(command: AssetCommand) -> Result<Output, Failure> {
+    let config = config_cmd::resolve(Vec::new())?.config;
+    // Every asset write and read acts as the agent, never the human.
+    let forge = agent(&config)?;
+    match command {
+        AssetCommand::Put { issue, file, role } => {
+            let push = |branch: &str, dir: &str, name: &str, path: &std::path::Path| {
+                let token =
+                    auth_cmd::identity_token(&config, spec_cmd::AGENT).map_err(|f| match f {
+                        Failure::Message(m) | Failure::Rendered(m) => m,
+                        Failure::Silent => "no token".into(),
+                    })?;
+                let user = forge.whoami().map_err(|e| e.to_string())?.login;
+                let target = devlore::asset_cmd::push_target(&config, &user, token.expose())
+                    .map_err(|f| match f {
+                        Failure::Message(m) | Failure::Rendered(m) => m,
+                        Failure::Silent => "refused".into(),
+                    })?;
+                devlore::asset_cmd::git_push_large(&target, branch, dir, name, path)
+            };
+            devlore::asset_cmd::put(
+                forge.as_ref(),
+                &config,
+                issue,
+                &file,
+                &role,
+                devlore_core::assets::CONTENTS_LIMIT,
+                &push,
+            )
+        }
+        AssetCommand::Get { url, out } => {
+            let cwd = current_dir()?;
+            devlore::asset_cmd::get(forge.as_ref(), &config, &url, out.as_deref(), &cwd)
+        }
+    }
+}
+
+fn self_update() -> Result<Output, Failure> {
+    let base =
+        devlore::self_cmd::releases_base(std::env::var(devlore::self_cmd::RELEASES_ENV).ok())?;
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| Failure::Message(format!("could not find this binary: {e}")))?;
+    devlore::self_cmd::update(&devlore::self_cmd::UpdateEnv {
+        base,
+        current: env!("CARGO_PKG_VERSION").to_string(),
+        target: env!("DEVLORE_TARGET").to_string(),
+        exe,
+        fetch: &devlore::self_cmd::http_fetch,
     })
 }

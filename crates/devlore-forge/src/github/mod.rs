@@ -165,6 +165,19 @@ impl GitHubForge {
         &self.http
     }
 
+    /// A file's `?raw=true` link (forge.md, "Assets"), every segment
+    /// encoded.
+    fn blob_link(&self, branch: &str, path: &str) -> String {
+        let segs = |p: &str| p.split('/').map(segment).collect::<Vec<_>>().join("/");
+        format!(
+            "https://github.com/{}/{}/blob/{}/{}?raw=true",
+            segment(&self.owner),
+            segment(&self.repo),
+            segs(branch),
+            segs(path)
+        )
+    }
+
     /// `/repos/{owner}/{repo}{rest}`.
     fn repo_path(&self, rest: &str) -> String {
         format!(
@@ -383,6 +396,14 @@ fn severity(state: CheckState) -> u8 {
 /// `text` percent-encoded for one URL path segment or query value: every
 /// byte but `A-Z a-z 0-9 - . _ ~` becomes `%XX` (so a label named
 /// `devlore/stage:review` stays one segment).
+/// The commit SHA of a contents API write.
+fn written_commit(written: &serde_json::Value) -> Result<String> {
+    written["commit"]["sha"]
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| ForgeError::decode("file write without a commit sha"))
+}
+
 fn segment(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
@@ -957,17 +978,82 @@ impl Forge for GitHubForge {
         }
         let written: serde_json::Value =
             self.write_json(Method::Put, &self.repo_path(&file), &body)?;
-        let commit = written["commit"]["sha"]
-            .as_str()
-            .ok_or_else(|| ForgeError::decode("file write without a commit sha"))?
-            .to_string();
         Ok(FileUrl {
-            url: format!(
-                "https://github.com/{}/{}/blob/{branch}/{path}?raw=true",
-                self.owner, self.repo
-            ),
-            commit,
+            url: self.blob_link(branch, path),
+            commit: written_commit(&written)?,
         })
+    }
+
+    /// A `PUT /contents/{path}` without a blob SHA, which GitHub answers
+    /// 422 when the file exists, so another writer's file is never
+    /// replaced. A directory at `path` is refused before the PUT.
+    fn file_create(
+        &self,
+        branch: &str,
+        path: &str,
+        bytes: &[u8],
+        message: &str,
+    ) -> Result<Option<FileUrl>> {
+        let rest = crate::contents::request_path(branch, path, segment)?;
+        let exists = |this: &Self| -> Result<bool> {
+            match this.send(this.http.request(Method::Get, &this.repo_path(&rest))) {
+                Ok(response) => {
+                    let value: serde_json::Value = this.http.json(&response)?;
+                    if value.is_array() {
+                        return Err(ForgeError::invalid(format!(
+                            "`{path}` is a directory, not a file"
+                        )));
+                    }
+                    Ok(true)
+                }
+                Err(ForgeError::NotFound { .. }) => Ok(false),
+                Err(e) => Err(e),
+            }
+        };
+        if exists(self)? {
+            return Ok(None);
+        }
+        let file = rest.split('?').next().unwrap_or(&rest).to_string();
+        let body = json!({
+            "message": message,
+            "content": base64::engine::general_purpose::STANDARD.encode(bytes),
+            "branch": branch,
+        });
+        match self.write_json::<serde_json::Value>(Method::Put, &self.repo_path(&file), &body) {
+            Ok(written) => Ok(Some(FileUrl {
+                url: self.blob_link(branch, path),
+                commit: written_commit(&written)?,
+            })),
+            Err(ForgeError::Rejected {
+                status: 409 | 422, ..
+            }) if exists(self)? => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `GET /contents/{path}` with the raw media type: the bytes as they
+    /// are (up to GitHub's 100 MB).
+    fn file_bytes(&self, branch: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        let rest = crate::contents::request_path(branch, path, segment)?;
+        let request = self
+            .http
+            .request(Method::Get, &self.repo_path(&rest))
+            .header("Accept", "application/vnd.github.raw+json");
+        match self.send(request) {
+            Ok(response) => {
+                let raw = response
+                    .header("content-type")
+                    .is_some_and(|t| t.contains("vnd.github.raw"));
+                if !raw && response.body.first() == Some(&b'[') {
+                    return Err(ForgeError::invalid(format!(
+                        "`{path}` is a directory, not a file"
+                    )));
+                }
+                Ok(Some(response.body))
+            }
+            Err(ForgeError::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn compare(&self, base: &str, head: &str) -> Result<Compare> {

@@ -1361,6 +1361,7 @@ fn a_supervisor_never_takes_over_a_record_whose_group_still_runs() {
             supervisor: None,
             boot_id: None,
             leader_start: None,
+            terminal: None,
             ..w.record(n)
         },
         command: vec!["sh".into(), "-c".into(), "touch agent-ran".into()],

@@ -1,0 +1,1012 @@
+//! The `orca` launcher and presence backend (issue #15; ADR 0028): the
+//! same four operations as [`crate::local`], through the `orca` CLI, so an
+//! agent runs in a visible Orca terminal; and board cards, tabs and unread
+//! marks for a human to see.
+//!
+//! # The `orca` CLI (an assumption)
+//!
+//! Orca's CLI isn't documented anywhere devlore's authors could read, so
+//! this module assumes the small interface below, and every command line
+//! devlore builds for it is made in [`OrcaCli`] and nowhere else
+//! (launcher.md, "The orca CLI"). Each call passes `--json` and expects one
+//! JSON object on stdout and exit status 0; anything else is a failure.
+//! Every value goes as `--key=value`, so none can be read as an option,
+//! and the terminal's command goes as separate arguments after `--`, never
+//! as a shell string.
+//!
+//! | Call | Answer |
+//! | --- | --- |
+//! | `orca status --json` | `{"ok": true}` |
+//! | `orca terminal open --json --cwd=<dir> --title=<t> -- <argv…>` | `{"terminal": "<id>"}` |
+//! | `orca terminal show --json --id=<id>` | `{"exists": bool, "running": bool}` |
+//! | `orca terminal close --json --id=<id>` | `{}` |
+//! | `orca card move --json --repo=<r> --issue=<n> --column=<c>` | `{}` |
+//! | `orca tab open --json --repo=<r> --url=<url>` | `{}` |
+//! | `orca card unread --json --repo=<r> --issue=<n>` | `{}` |
+//!
+//! The CLI runs with a small allowlisted environment ([`CLI_ENV`]): no
+//! token of any kind ever reaches it. A call that doesn't finish within
+//! its timeout (two seconds for questions) is killed, with its process
+//! group, and counts as "Orca did not answer".
+//!
+//! # Runs
+//!
+//! The terminal doesn't run the agent directly: it runs
+//! `devlore run orca-agent --request <file> -- <agent command>`
+//! ([`orca_agent`]). The request file (mode 0600, created new, in the
+//! worktree's git directory, deleted as soon as it is read) carries the
+//! prompt, the agent's command and the environment changes, so the prompt
+//! never passes through Orca or a shell. The wrapper removes the same
+//! token variables the local supervisor does (and every `DEVLORE_TOKEN_*`
+//! the role doesn't use, since the terminal inherits Orca's environment,
+//! not devlore's), sets `DEVLORE_RUN`, feeds the prompt on stdin, copies
+//! the agent's output to the terminal and to the run's log (mode 0600),
+//! and records its own pid and how the run ended next to the run record.
+//! Its pid stands in the record's `supervisor` field, so the human-decision
+//! guard recognises Orca runs as it does local ones.
+//!
+//! Liveness asks Orca whether the recorded terminal still exists and its
+//! agent runs. When Orca doesn't answer, the run counts as live, with the
+//! reason `orca did not answer` (ADR 0028).
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use devlore_core::run::{
+    LAUNCHED_RUN_VAR, ORCA, Outcome, RunEnd, RunRecord, TOKEN_VAR_PREFIX, launched_run_value,
+};
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::local::{LocalLauncher, RECORD, run_dir, worktree_gitdir};
+use crate::process::now;
+use crate::{LaunchError, Launcher, Liveness, RunRequest, StopResult, Worktree, WorktreeRequest};
+
+/// How long a question to Orca may take: `auto` picks Orca only when the
+/// app answers within this (README, "Launchers and presence").
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a command that changes something in Orca may take.
+pub const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// The liveness reason when Orca doesn't answer.
+pub const NO_ANSWER: &str = "orca did not answer";
+
+/// The only environment variables the `orca` CLI gets.
+pub const CLI_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
+/// Why an Orca call didn't succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrcaError {
+    /// It didn't finish within its timeout.
+    NoAnswer,
+    /// It ran and failed, or answered something devlore can't read.
+    Failed(String),
+}
+
+impl std::fmt::Display for OrcaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OrcaError::NoAnswer => f.write_str(NO_ANSWER),
+            OrcaError::Failed(why) => write!(f, "orca failed: {why}"),
+        }
+    }
+}
+
+/// What Orca says about a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalState {
+    pub exists: bool,
+    /// Its agent (the wrapper) still runs.
+    pub running: bool,
+}
+
+/// The `orca` CLI: every command line devlore sends it is built here.
+#[derive(Debug, Clone)]
+pub struct OrcaCli {
+    /// The `orca` program (found on `PATH`).
+    pub program: PathBuf,
+    /// The limit for questions ([`ANSWER_TIMEOUT`]).
+    pub answer_timeout: Duration,
+    /// The limit for actions ([`ACTION_TIMEOUT`]).
+    pub action_timeout: Duration,
+}
+
+/// `--key=value`.
+fn opt(key: &str, value: &str) -> String {
+    format!("--{key}={value}")
+}
+
+impl OrcaCli {
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        OrcaCli {
+            program: program.into(),
+            answer_timeout: ANSWER_TIMEOUT,
+            action_timeout: ACTION_TIMEOUT,
+        }
+    }
+
+    /// Runs `orca <args>` with the allowlisted environment, killing it
+    /// (and its process group) after `timeout`; its stdout as JSON.
+    fn call(&self, args: &[String], timeout: Duration) -> Result<Value, OrcaError> {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(args)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        for var in CLI_ENV {
+            if let Some(v) = std::env::var_os(var) {
+                cmd.env(var, v);
+            }
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| OrcaError::Failed(format!("could not run {}: {e}", self.program.display())))?;
+        let read = |pipe: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut p) = pipe {
+                    let _ = p.read_to_end(&mut buf);
+                }
+                buf
+            })
+        };
+        let out = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+        let err = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() >= deadline => break None,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => return Err(OrcaError::Failed(format!("could not wait for orca: {e}"))),
+            }
+        };
+        let Some(status) = status else {
+            if let Ok(pgid) = i32::try_from(child.id()) {
+                let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(OrcaError::NoAnswer);
+        };
+        let stdout = out.join().unwrap_or_default();
+        let stderr = err.join().unwrap_or_default();
+        if !status.success() {
+            let msg = String::from_utf8_lossy(&stderr).trim().to_string();
+            let msg = msg.lines().next().unwrap_or_default().to_string();
+            return Err(OrcaError::Failed(if msg.is_empty() {
+                format!("`orca {}` exited with {status}", args.first().map_or("", |a| a.as_str()))
+            } else {
+                msg
+            }));
+        }
+        let text = String::from_utf8_lossy(&stdout);
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(Value::Object(Default::default()));
+        }
+        serde_json::from_str(text)
+            .map_err(|e| OrcaError::Failed(format!("orca's answer isn't JSON ({e})")))
+    }
+
+    fn words(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Whether the app answers: `orca status --json`.
+    pub fn status(&self) -> Result<(), OrcaError> {
+        self.call(&Self::words(&["status", "--json"]), self.answer_timeout)
+            .map(drop)
+    }
+
+    /// Opens a terminal in `cwd` titled `title` running `argv`; its id.
+    pub fn terminal_open(&self, cwd: &Path, title: &str, argv: &[String]) -> Result<String, OrcaError> {
+        let mut args = Self::words(&["terminal", "open", "--json"]);
+        args.push(opt("cwd", &cwd.to_string_lossy()));
+        args.push(opt("title", title));
+        args.push("--".into());
+        args.extend(argv.iter().cloned());
+        let answer = self.call(&args, self.action_timeout)?;
+        answer
+            .get("terminal")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| OrcaError::Failed("orca opened no terminal (no `terminal` id)".into()))
+    }
+
+    /// Whether terminal `id` exists and its agent runs.
+    pub fn terminal_show(&self, id: &str) -> Result<TerminalState, OrcaError> {
+        let mut args = Self::words(&["terminal", "show", "--json"]);
+        args.push(opt("id", id));
+        let answer = self.call(&args, self.answer_timeout)?;
+        let flag = |k: &str| answer.get(k).and_then(Value::as_bool);
+        match (flag("exists"), flag("running")) {
+            (Some(exists), running) => Ok(TerminalState {
+                exists,
+                running: exists && running.unwrap_or(false),
+            }),
+            _ => Err(OrcaError::Failed(
+                "orca's answer about the terminal has no `exists`".into(),
+            )),
+        }
+    }
+
+    /// Closes terminal `id`, ending what runs in it.
+    pub fn terminal_close(&self, id: &str) -> Result<(), OrcaError> {
+        let mut args = Self::words(&["terminal", "close", "--json"]);
+        args.push(opt("id", id));
+        self.call(&args, self.action_timeout).map(drop)
+    }
+
+    fn repo_args(sub: &[&str], repo: Option<&str>) -> Vec<String> {
+        let mut args = Self::words(sub);
+        args.push("--json".into());
+        if let Some(r) = repo {
+            args.push(opt("repo", r));
+        }
+        args
+    }
+
+    /// Moves issue `issue`'s card to board column `column`.
+    pub fn card_move(&self, repo: Option<&str>, issue: u64, column: &str) -> Result<(), OrcaError> {
+        let mut args = Self::repo_args(&["card", "move"], repo);
+        args.push(opt("issue", &issue.to_string()));
+        args.push(opt("column", column));
+        self.call(&args, self.action_timeout).map(drop)
+    }
+
+    /// Opens a tab on `url`.
+    pub fn tab_open(&self, repo: Option<&str>, url: &str) -> Result<(), OrcaError> {
+        let mut args = Self::repo_args(&["tab", "open"], repo);
+        args.push(opt("url", url));
+        self.call(&args, self.action_timeout).map(drop)
+    }
+
+    /// Marks issue `issue`'s card unread: a human is needed.
+    pub fn card_unread(&self, repo: Option<&str>, issue: u64) -> Result<(), OrcaError> {
+        let mut args = Self::repo_args(&["card", "unread"], repo);
+        args.push(opt("issue", &issue.to_string()));
+        self.call(&args, self.action_timeout).map(drop)
+    }
+}
+
+/// What devlore found about Orca for `auto`: `program` is the `orca` on
+/// `PATH`, if any.
+pub fn probe(program: Option<&Path>) -> devlore_core::run::OrcaState {
+    use devlore_core::run::OrcaState;
+    match program {
+        None => OrcaState::NotOnPath,
+        Some(p) => match OrcaCli::new(p).status() {
+            Ok(()) => OrcaState::Answering,
+            Err(_) => OrcaState::NotRunning,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Run records
+
+/// The wrapper's pid, next to the run record.
+pub const PID_FILE: &str = "orca-agent.pid";
+/// How the wrapper saw its agent end, next to the run record.
+pub const END_FILE: &str = "orca-end.json";
+/// The prefix of the request files the wrapper reads.
+const REQUEST_PREFIX: &str = "orca-request-";
+
+/// The launcher a worktree's run record names (`local`, `orca`), read
+/// without any lock; `None` when there is no record or it can't be read.
+pub fn recorded_launcher(worktree: &Path) -> Option<String> {
+    let dir = run_dir(worktree).ok()?;
+    let text = fs::read_to_string(dir.join(RECORD)).ok()?;
+    RunRecord::from_json(&text).ok().map(|r| r.launcher)
+}
+
+/// Writes `text` to `path` through a temporary file in the same directory
+/// (mode 0600) and a rename.
+fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let tmp = dir.join(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_data()?;
+    fs::rename(&tmp, path)
+}
+
+/// The end the wrapper recorded for the run that started at `started`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EndFile {
+    started: String,
+    end: RunEnd,
+}
+
+/// What the Orca terminal's wrapper reads (`devlore run orca-agent`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrcaAgentRequest {
+    pub worktree: PathBuf,
+    /// `<gitdir>/devlore`.
+    pub run_dir: PathBuf,
+    pub issue: u64,
+    pub role: String,
+    /// When the run started, as its record says.
+    pub started: String,
+    pub command: Vec<String>,
+    pub prompt: String,
+    pub log: PathBuf,
+    /// Variables the agent must not inherit
+    /// (`devlore_core::run::agent_env_removals`).
+    pub env_remove: Vec<String>,
+    /// The `DEVLORE_TOKEN_*` variables the role's identities read; every
+    /// other one is removed too.
+    pub token_keep: Vec<String>,
+}
+
+/// The `orca` launcher.
+#[derive(Debug, Clone)]
+pub struct OrcaLauncher {
+    pub cli: OrcaCli,
+    /// The `devlore` binary the terminal runs as `devlore run orca-agent`.
+    pub devlore: PathBuf,
+    /// Worktrees are prepared as the local launcher prepares them.
+    pub local: LocalLauncher,
+    /// The variables the role's identities read their tokens from: kept
+    /// by the wrapper, every other `DEVLORE_TOKEN_*` removed.
+    pub token_keep: Vec<String>,
+}
+
+impl OrcaLauncher {
+    pub fn new(cli: OrcaCli, devlore: impl Into<PathBuf>) -> Self {
+        let devlore = devlore.into();
+        OrcaLauncher {
+            cli,
+            local: LocalLauncher::new(&devlore),
+            devlore,
+            token_keep: Vec::new(),
+        }
+    }
+
+    fn record(&self, worktree: &Path) -> Result<Option<RunRecord>, String> {
+        let dir = run_dir(worktree)?;
+        match fs::read_to_string(dir.join(RECORD)) {
+            Ok(text) => RunRecord::from_json(&text).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("could not read its run record: {e}")),
+        }
+    }
+}
+
+fn other(m: impl Into<String>) -> LaunchError {
+    LaunchError::Other(m.into())
+}
+
+/// `record` with the wrapper's end (when it wrote one for this run) and
+/// its pid filled in.
+fn with_wrapper_state(dir: &Path, mut record: RunRecord) -> RunRecord {
+    if record.end.is_none()
+        && let Ok(text) = fs::read_to_string(dir.join(END_FILE))
+        && let Ok(end) = serde_json::from_str::<EndFile>(&text)
+        && end.started == record.started
+    {
+        record.end = Some(end.end);
+    }
+    if record.supervisor.is_none()
+        && let Ok(text) = fs::read_to_string(dir.join(PID_FILE))
+        && let Some((started, pid)) = text.trim().split_once(' ')
+        && started == record.started
+    {
+        record.supervisor = pid.parse().ok();
+        record.pid = record.pid.or(record.supervisor);
+    }
+    record
+}
+
+impl Launcher for OrcaLauncher {
+    fn prepare(&self, req: &WorktreeRequest) -> Result<Worktree, LaunchError> {
+        self.local.prepare(req)
+    }
+
+    fn start(&self, worktree: &Path, run: &RunRequest) -> Result<RunRecord, LaunchError> {
+        let gitdir = worktree_gitdir(worktree).map_err(other)?;
+        let program = run.command.first().cloned().unwrap_or_default();
+        if crate::local::find_program(&program, worktree).is_none() {
+            return Err(LaunchError::MissingProgram {
+                program,
+                key: run.command_key.clone(),
+            });
+        }
+        let liveness = self.liveness(worktree);
+        if liveness.is_live() {
+            return Err(LaunchError::Live {
+                worktree: worktree.to_path_buf(),
+                liveness: Box::new(liveness),
+            });
+        }
+        let dir = gitdir.join("devlore");
+        fs::create_dir_all(&dir)
+            .map_err(|e| other(format!("could not create {}: {e}", dir.display())))?;
+        // A previous run's leftovers.
+        for stale in [PID_FILE, END_FILE] {
+            let _ = fs::remove_file(dir.join(stale));
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().starts_with(REQUEST_PREFIX) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+        let request = OrcaAgentRequest {
+            worktree: worktree.to_path_buf(),
+            run_dir: dir.clone(),
+            issue: run.issue,
+            role: run.role.clone(),
+            started: run.started.clone(),
+            command: run.command.clone(),
+            prompt: run.prompt.clone(),
+            log: run.log.clone(),
+            env_remove: run.env_remove.clone(),
+            token_keep: self.token_keep.clone(),
+        };
+        let stamp: String = run
+            .started
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        let request_path = dir.join(format!("{REQUEST_PREFIX}{stamp}.json"));
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&request_path)
+                .map_err(|e| other(format!("could not write {}: {e}", request_path.display())))?;
+            let json = serde_json::to_string(&request).expect("requests serialize");
+            f.write_all(json.as_bytes())
+                .and_then(|()| f.sync_data())
+                .map_err(|e| other(format!("could not write {}: {e}", request_path.display())))?;
+        }
+        if let Some(parent) = run.log.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut argv = vec![
+            self.devlore.to_string_lossy().into_owned(),
+            "run".into(),
+            "orca-agent".into(),
+            "--request".into(),
+            request_path.to_string_lossy().into_owned(),
+            "--".into(),
+        ];
+        argv.extend(run.command.iter().cloned());
+        let mut title = format!("#{} {}", run.issue, run.role);
+        if let Some(mode) = &run.mode {
+            title.push_str(&format!(" · {mode}"));
+        }
+        title.push_str(&format!(" · {}", run.agent));
+        let terminal = match self.cli.terminal_open(worktree, &title, &argv) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = fs::remove_file(&request_path);
+                return Err(other(format!("could not open an Orca terminal: {e}")));
+            }
+        };
+        let record = RunRecord {
+            launcher: ORCA.into(),
+            issue: run.issue,
+            role: run.role.clone(),
+            mode: run.mode.clone(),
+            agent: run.agent.clone(),
+            pid: None,
+            pgid: None,
+            supervisor: None,
+            boot_id: None,
+            leader_start: None,
+            terminal: Some(terminal),
+            started: run.started.clone(),
+            log: run.log.to_string_lossy().into_owned(),
+            end: None,
+        };
+        write_atomic(&dir.join(RECORD), &record.to_json())
+            .map_err(|e| other(format!("could not write the run record: {e}")))?;
+        Ok(record)
+    }
+
+    fn liveness(&self, worktree: &Path) -> Liveness {
+        if !worktree.join(".git").exists() {
+            return Liveness::NoRun;
+        }
+        let dir = match run_dir(worktree) {
+            Ok(d) => d,
+            Err(e) => {
+                return Liveness::Live {
+                    record: None,
+                    unknown: Some(format!("its git directory can't be found ({e})")),
+                };
+            }
+        };
+        let record = match self.record(worktree) {
+            Ok(Some(r)) => with_wrapper_state(&dir, r),
+            Ok(None) => return Liveness::NoRun,
+            Err(why) => {
+                return Liveness::Live {
+                    record: None,
+                    unknown: Some(why),
+                };
+            }
+        };
+        if record.end.is_some() {
+            return Liveness::Stopped {
+                record: Some(record),
+            };
+        }
+        let Some(id) = record.terminal.clone() else {
+            return Liveness::Live {
+                record: Some(record),
+                unknown: Some("its run record names no Orca terminal".into()),
+            };
+        };
+        match self.cli.terminal_show(&id) {
+            Ok(TerminalState { running: true, .. }) => Liveness::Live {
+                record: Some(record),
+                unknown: None,
+            },
+            Ok(_) => Liveness::Stopped {
+                record: Some(record),
+            },
+            Err(OrcaError::NoAnswer) => Liveness::Live {
+                record: Some(record),
+                unknown: Some(NO_ANSWER.into()),
+            },
+            Err(e) => Liveness::Live {
+                record: Some(record),
+                unknown: Some(e.to_string()),
+            },
+        }
+    }
+
+    fn stop(&self, worktree: &Path) -> Result<StopResult, LaunchError> {
+        let liveness = self.liveness(worktree);
+        let record = match &liveness {
+            Liveness::Live {
+                record: Some(r),
+                unknown: None,
+            } => r.clone(),
+            Liveness::Live {
+                unknown: Some(why), ..
+            } => {
+                return Err(other(format!(
+                    "can't tell whether the run in {} is live, so its terminal wasn't closed: \
+                     {why}",
+                    worktree.display()
+                )));
+            }
+            _ => return Ok(StopResult::NotLive(liveness)),
+        };
+        let id = record.terminal.clone().unwrap_or_default();
+        self.cli
+            .terminal_close(&id)
+            .map_err(|e| other(format!("could not close Orca terminal {id}: {e}")))?;
+        let dir = run_dir(worktree).map_err(other)?;
+        let mut stopped = record;
+        stopped.end = Some(RunEnd {
+            at: now().rfc3339,
+            outcome: Outcome::StoppedByUser,
+        });
+        write_atomic(&dir.join(RECORD), &stopped.to_json())
+            .map_err(|e| other(format!("could not write the run record: {e}")))?;
+        Ok(StopResult::Stopped(stopped))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Both launchers
+
+/// The launchers a command can use: runs start through `orca` when
+/// `use_orca` (and it is there), else `local`; liveness and stopping go by
+/// the launcher the worktree's run record names, so a run is always asked
+/// about through the launcher that started it.
+#[derive(Debug, Clone)]
+pub struct Launchers {
+    pub local: LocalLauncher,
+    /// `None` when there is no `orca` CLI on `PATH`.
+    pub orca: Option<OrcaLauncher>,
+    /// Start new runs through Orca.
+    pub use_orca: bool,
+}
+
+impl Launchers {
+    /// Whether new runs start through Orca.
+    pub fn starts_with_orca(&self) -> bool {
+        self.use_orca && self.orca.is_some()
+    }
+
+    /// An Orca run's liveness without the `orca` CLI: stopped when its
+    /// record (or the wrapper) says how it ended, else live, since devlore
+    /// can't ask.
+    fn orca_offline(worktree: &Path) -> Liveness {
+        let Ok(dir) = run_dir(worktree) else {
+            return Liveness::Live {
+                record: None,
+                unknown: Some("its git directory can't be found".into()),
+            };
+        };
+        let record = fs::read_to_string(dir.join(RECORD))
+            .ok()
+            .and_then(|t| RunRecord::from_json(&t).ok())
+            .map(|r| with_wrapper_state(&dir, r));
+        match record {
+            Some(r) if r.end.is_some() => Liveness::Stopped { record: Some(r) },
+            record => Liveness::Live {
+                record,
+                unknown: Some(
+                    "it was started through Orca, and the orca CLI is not on PATH to ask".into(),
+                ),
+            },
+        }
+    }
+}
+
+impl Launcher for Launchers {
+    fn prepare(&self, req: &WorktreeRequest) -> Result<Worktree, LaunchError> {
+        self.local.prepare(req)
+    }
+
+    fn start(&self, worktree: &Path, run: &RunRequest) -> Result<RunRecord, LaunchError> {
+        let liveness = self.liveness(worktree);
+        if liveness.is_live() {
+            return Err(LaunchError::Live {
+                worktree: worktree.to_path_buf(),
+                liveness: Box::new(liveness),
+            });
+        }
+        match (&self.orca, self.use_orca) {
+            (Some(orca), true) => orca.start(worktree, run),
+            (None, true) => Err(other(
+                "launcher is `orca`, but the orca CLI is not on PATH: install Orca, or set \
+                 `launcher: local` (or `auto`)",
+            )),
+            _ => self.local.start(worktree, run),
+        }
+    }
+
+    fn liveness(&self, worktree: &Path) -> Liveness {
+        match recorded_launcher(worktree).as_deref() {
+            Some(ORCA) => match &self.orca {
+                Some(orca) => orca.liveness(worktree),
+                None => Self::orca_offline(worktree),
+            },
+            _ => self.local.liveness(worktree),
+        }
+    }
+
+    fn stop(&self, worktree: &Path) -> Result<StopResult, LaunchError> {
+        match recorded_launcher(worktree).as_deref() {
+            Some(ORCA) => match &self.orca {
+                Some(orca) => orca.stop(worktree),
+                None => match Self::orca_offline(worktree) {
+                    l @ Liveness::Stopped { .. } => Ok(StopResult::NotLive(l)),
+                    _ => Err(other(
+                        "the run was started through Orca, and the orca CLI is not on PATH: \
+                         close its terminal in Orca",
+                    )),
+                },
+            },
+            _ => self.local.stop(worktree),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The wrapper in the Orca terminal
+
+/// Reads a request file: a regular file (not a link) of this user's, mode
+/// 0600, which is deleted once read.
+fn read_request(path: &Path) -> Result<OrcaAgentRequest, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("can't read the run request {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.uid() != nix::unistd::getuid().as_raw() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} is not a private file of this user's (mode 0600)",
+            path.display()
+        ));
+    }
+    let name_ok = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(REQUEST_PREFIX) && n.ends_with(".json"));
+    if !name_ok {
+        return Err(format!("{} is not a devlore run request", path.display()));
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("can't read the run request {}: {e}", path.display()))?;
+    let _ = fs::remove_file(path);
+    serde_json::from_str(&text).map_err(|e| format!("the run request doesn't parse: {e}"))
+}
+
+/// `devlore run orca-agent --request <file> -- <command>`: runs a launched
+/// agent inside its Orca terminal. `trailing` is the command after `--`,
+/// which must be the request's (it is only there so the terminal shows
+/// what runs). Returns the exit code.
+pub fn orca_agent(request: &Path, trailing: &[String]) -> i32 {
+    let req = match read_request(request) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("devlore: {e}");
+            return 1;
+        }
+    };
+    if trailing != req.command.as_slice() {
+        eprintln!("devlore: the command after `--` is not the run request's; nothing was started");
+        return 1;
+    }
+    let pid_line = format!("{} {}\n", req.started, std::process::id());
+    if let Err(e) = write_atomic(&req.run_dir.join(PID_FILE), &pid_line) {
+        eprintln!("devlore: could not record this run's pid: {e}");
+        return 1;
+    }
+    let outcome = run_agent(&req);
+    let code = match &outcome {
+        Outcome::Exited { code } => *code,
+        _ => 1,
+    };
+    let end = EndFile {
+        started: req.started.clone(),
+        end: RunEnd {
+            at: now().rfc3339,
+            outcome,
+        },
+    };
+    let _ = write_atomic(
+        &req.run_dir.join(END_FILE),
+        &serde_json::to_string(&end).expect("ends serialize"),
+    );
+    code
+}
+
+/// The agent's environment changes: what to remove (the request's list,
+/// and every `DEVLORE_TOKEN_*` set now that the role doesn't use), given
+/// the names of the variables set now.
+pub fn wrapper_removals(req: &OrcaAgentRequest, present: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = req.env_remove.clone();
+    out.extend(
+        present
+            .iter()
+            .filter(|v| v.starts_with(TOKEN_VAR_PREFIX) && !req.token_keep.contains(v))
+            .cloned(),
+    );
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn run_agent(req: &OrcaAgentRequest) -> Outcome {
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&req.log);
+    let log = match log {
+        Ok(f) => Arc::new(Mutex::new(f)),
+        Err(e) => {
+            return Outcome::Failed {
+                error: format!("could not open the log {}: {e}", req.log.display()),
+            };
+        }
+    };
+    let Some((program, args)) = req.command.split_first() else {
+        return Outcome::Failed {
+            error: "the run has no command".into(),
+        };
+    };
+    let present: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .collect();
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(&req.worktree)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for var in wrapper_removals(req, &present) {
+        cmd.env_remove(var);
+    }
+    cmd.env(LAUNCHED_RUN_VAR, launched_run_value(req.issue, &req.role));
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return Outcome::Failed {
+                error: format!("could not start `{program}`: {e}"),
+            };
+        }
+    };
+    let prompt = req.prompt.clone();
+    let stdin = child.stdin.take();
+    let feeder = std::thread::spawn(move || {
+        if let Some(mut s) = stdin {
+            let _ = s.write_all(prompt.as_bytes());
+        }
+    });
+    let tee = |pipe: Option<Box<dyn Read + Send>>, to_stderr: bool| {
+        let log = Arc::clone(&log);
+        std::thread::spawn(move || {
+            let Some(pipe) = pipe else { return };
+            let mut reader = io::BufReader::new(pipe);
+            let mut line = Vec::new();
+            while let Ok(n) = reader.read_until(b'\n', &mut line) {
+                if n == 0 {
+                    break;
+                }
+                if to_stderr {
+                    let _ = io::stderr().write_all(&line);
+                } else {
+                    let _ = io::stdout().write_all(&line);
+                    let _ = io::stdout().flush();
+                }
+                if let Ok(mut f) = log.lock() {
+                    let _ = f.write_all(&line);
+                }
+                line.clear();
+            }
+        })
+    };
+    let out = tee(
+        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        false,
+    );
+    let err = tee(
+        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        true,
+    );
+    let status = child.wait();
+    let _ = feeder.join();
+    let _ = out.join();
+    let _ = err.join();
+    use std::os::unix::process::ExitStatusExt;
+    match status {
+        Ok(s) => match (s.code(), s.signal()) {
+            (Some(code), _) => Outcome::Exited { code },
+            (None, Some(signal)) => Outcome::Killed { signal },
+            _ => Outcome::Failed {
+                error: format!("unknown exit status {s}"),
+            },
+        },
+        Err(e) => Outcome::Failed {
+            error: format!("could not wait for the agent: {e}"),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Presence
+
+/// How a human sees progress (ADR 0028): board cards, tabs and unread
+/// marks. Each call says whether it worked; callers treat a failure as
+/// fire-and-forget (log it, carry on).
+pub trait Presence {
+    /// Moves issue `issue`'s card to the column of `stage` (a stage name:
+    /// `review`, `awaiting-merge`). Nothing when no column is configured
+    /// for it.
+    fn stage(&self, issue: u64, stage: &str) -> Result<(), String>;
+    /// Opens a tab on `url` (the issue or its PR).
+    fn open_tab(&self, url: &str) -> Result<(), String>;
+    /// Marks issue `issue`'s card unread: a human is needed.
+    fn unread(&self, issue: u64) -> Result<(), String>;
+}
+
+/// `presence: none`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoPresence;
+
+impl Presence for NoPresence {
+    fn stage(&self, _: u64, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn open_tab(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn unread(&self, _: u64) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// `presence: orca`: the board's columns are `orca.columns.<stage>`, the
+/// repository selector `orca.repo`.
+#[derive(Debug, Clone)]
+pub struct OrcaPresence {
+    pub cli: OrcaCli,
+    pub repo: Option<String>,
+    pub columns: BTreeMap<String, String>,
+}
+
+impl Presence for OrcaPresence {
+    fn stage(&self, issue: u64, stage: &str) -> Result<(), String> {
+        let Some(column) = self.columns.get(stage) else {
+            return Ok(());
+        };
+        self.cli
+            .card_move(self.repo.as_deref(), issue, column)
+            .map_err(|e| format!("moving #{issue}'s card to `{column}`: {e}"))
+    }
+    fn open_tab(&self, url: &str) -> Result<(), String> {
+        self.cli
+            .tab_open(self.repo.as_deref(), url)
+            .map_err(|e| format!("opening a tab on {url}: {e}"))
+    }
+    fn unread(&self, issue: u64) -> Result<(), String> {
+        self.cli
+            .card_unread(self.repo.as_deref(), issue)
+            .map_err(|e| format!("marking #{issue}'s card unread: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapper_removes_every_token_the_role_doesnt_use() {
+        let req = OrcaAgentRequest {
+            worktree: PathBuf::new(),
+            run_dir: PathBuf::new(),
+            issue: 1,
+            role: "developer".into(),
+            started: "s".into(),
+            command: vec![],
+            prompt: String::new(),
+            log: PathBuf::new(),
+            env_remove: vec!["DEVLORE_TOKEN_HUMAN".into(), "GH_TOKEN".into()],
+            token_keep: vec!["DEVLORE_TOKEN_AGENT".into()],
+        };
+        let present = [
+            "DEVLORE_TOKEN_AGENT",
+            "DEVLORE_TOKEN_REVIEWER",
+            "DEVLORE_TOKEN_OTHER",
+            "PATH",
+        ]
+        .map(String::from);
+        assert_eq!(
+            wrapper_removals(&req, &present),
+            [
+                "DEVLORE_TOKEN_HUMAN",
+                "DEVLORE_TOKEN_OTHER",
+                "DEVLORE_TOKEN_REVIEWER",
+                "GH_TOKEN"
+            ]
+        );
+    }
+}

@@ -14,7 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
 fs4.workspace = true
-nix = { version = "0.32", features = ["signal", "process"] }
+nix = { version = "0.32", features = ["signal", "process", "user"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -732,6 +732,7 @@ dependencies = [
  "insta",
  "jsonschema",
  "proptest",
+ "regex",
  "saphyr",
  "serde",
  "serde_json",

@@ -481,7 +481,7 @@ pub fn gitignore_add(text: Option<&str>, line: &str) -> Option<String> {
 
 /// A version as `major.minor.patch` numbers (missing parts are 0, a
 /// pre-release or build suffix is ignored).
-fn parse_version(text: &str) -> Option<[u64; 3]> {
+pub fn parse_version(text: &str) -> Option<[u64; 3]> {
     let core = text
         .trim()
         .trim_start_matches('v')

@@ -6,12 +6,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod assets;
 pub mod build;
 pub mod config;
+pub mod coverage;
 pub mod event;
 pub mod hash;
 pub mod install;
 pub mod milestone;
 pub mod protect;
 pub mod run;
+pub mod selfupdate;
 pub mod spec;

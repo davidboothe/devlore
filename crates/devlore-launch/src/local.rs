@@ -597,6 +597,7 @@ impl Launcher for LocalLauncher {
                 supervisor: None,
                 boot_id: None,
                 leader_start: None,
+                terminal: None,
                 started: run.started.clone(),
                 log: run.log.to_string_lossy().into_owned(),
                 end: None,

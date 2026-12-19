@@ -1,0 +1,23 @@
+# Bundled preset: game. A game, tested at four levels: unit, integration,
+# playtest (a person or a scripted bot plays it) and perf (frame time,
+# memory). Adds the `mechanic` spec type for game mechanics (spec.md);
+# `feature` and `bug` come from `base`.
+# A project uses it with `extends: game`, or an engine's preset that builds
+# on it (`game-godot`), and states only how it differs.
+name: game
+extends: base
+
+spec:
+  ac:
+    levels: [unit, integration, playtest, perf]
+  types:
+    mechanic:
+      sections:
+        - { id: goal, heading: Player goal, required: true }
+        - { id: feel, heading: Intended feel, required: true }
+        - { id: rules, heading: Rules, required: true }
+        - { id: tuning, heading: Tuning values, required: true, must_contain: table }
+        - { id: states, heading: States, required: true, must_contain: mermaid }
+        - { id: visuals, heading: Visuals, required: when_ui }
+        - { id: acs, heading: Acceptance criteria, required: true, kind: acceptance_criteria }
+        - { id: out_of_scope, heading: Out of scope, required: true }

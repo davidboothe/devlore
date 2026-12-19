@@ -275,3 +275,29 @@ fn yaml_list(items: &[Node], indent: usize, lines: &mut Lines) {
         }
     }
 }
+
+/// A value on one line, in YAML flow style: scalars as [`yaml_scalar`]
+/// (inside a collection as in a flow list), lists as `[a, b]` and maps as
+/// `{ id: risks, heading: Risks, required: false }`.
+pub fn flow(node: &Node) -> String {
+    flow_in(node, false)
+}
+
+fn flow_in(node: &Node, nested: bool) -> String {
+    match &node.value {
+        Value::List(items) => {
+            let items: Vec<String> = items.iter().map(|i| flow_in(i, true)).collect();
+            format!("[{}]", items.join(", "))
+        }
+        Value::Map(entries) if entries.is_empty() => "{}".into(),
+        Value::Map(entries) => {
+            let entries: Vec<String> = entries
+                .iter()
+                .map(|e| format!("{}: {}", yaml_str(&e.key), flow_in(&e.node, true)))
+                .collect();
+            format!("{{ {} }}", entries.join(", "))
+        }
+        _ if nested => flow_scalar(node),
+        _ => yaml_scalar(node),
+    }
+}

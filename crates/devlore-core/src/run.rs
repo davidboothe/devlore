@@ -84,8 +84,11 @@ pub fn repo_name(config: &Config) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-/// The launcher a run went through. Only `local` exists before stage 8.
+/// The `local` launcher's name, in run records.
 pub const LOCAL: &str = "local";
+
+/// The `orca` launcher's name, in run records.
+pub const ORCA: &str = "orca";
 
 /// A run record: `<worktree gitdir>/devlore/run.json`. Written by the
 /// supervisor when the run starts, and again with [`RunRecord::end`] when
@@ -118,6 +121,9 @@ pub struct RunRecord {
     /// leader from a later process that got the same pid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leader_start: Option<String>,
+    /// The Orca terminal the run lives in (`orca` launcher only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
     /// RFC 3339, UTC: `2026-12-20T10:15:00Z`.
     pub started: String,
     /// The log's absolute path.
@@ -390,6 +396,19 @@ pub fn is_supervisor_command(args: &[String]) -> bool {
     args.len() >= 3 && args.ends_with(&["run".to_string(), "supervise".to_string()])
 }
 
+/// Whether a command line is the `devlore run orca-agent` wrapper an Orca
+/// terminal runs a launched agent under (`devlore run orca-agent --request
+/// <file> -- <agent command>`): every Orca-launched agent is its child,
+/// as every local one is a supervisor's descendant.
+pub fn is_orca_agent_command(args: &[String]) -> bool {
+    // The program first; `ps` on macOS may split a path with spaces into
+    // several words, so the subcommand is looked for anywhere after it.
+    args.len() >= 4
+        && args[1..]
+            .windows(3)
+            .any(|w| w[0] == "run" && w[1] == "orca-agent" && w[2] == "--request")
+}
+
 /// How long ago something happened, for `run status`'s STARTED column:
 /// `12s ago`, `4m ago`, `1h ago`, `3d ago`.
 pub fn ago_short(seconds: i64) -> String {
@@ -424,72 +443,102 @@ pub struct Picked {
     pub name: &'static str,
     /// Why, e.g. `orca CLI not on PATH`.
     pub reason: String,
-    /// The pick can't work with this binary (`orca` set explicitly).
+    /// The pick can't work (`orca` set explicitly, and Orca isn't there).
     pub unusable: bool,
 }
 
-/// The launcher `setting` (`None` reads as `auto`) picks, given whether the
-/// `orca` CLI is on `PATH`. `auto` picks Orca only when its CLI is there,
-/// and this binary has no Orca launcher yet, so it is `local` either way.
-pub fn pick_launcher(
-    setting: Option<crate::config::model::Launcher>,
-    orca_on_path: bool,
-) -> Picked {
+/// What devlore found out about Orca: whether its CLI is on `PATH`, and
+/// whether the app answered within its timeout (2 seconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrcaState {
+    /// No `orca` on `PATH`.
+    NotOnPath,
+    /// `orca` is on `PATH`, but the app didn't answer in time (or answered
+    /// with an error).
+    NotRunning,
+    /// The app answered.
+    Answering,
+}
+
+impl OrcaState {
+    /// Why `auto` didn't pick Orca, or that it did.
+    pub fn reason(self) -> &'static str {
+        match self {
+            OrcaState::NotOnPath => "orca CLI not on PATH",
+            OrcaState::NotRunning => "orca app not running",
+            OrcaState::Answering => "orca app answered",
+        }
+    }
+}
+
+/// The launcher `setting` (`None` reads as `auto`) picks (ADR 0028):
+/// `auto` is `orca` when the CLI is on `PATH` and the app answers, else
+/// `local`; `orca` set explicitly when Orca isn't there is an error.
+pub fn pick_launcher(setting: Option<crate::config::model::Launcher>, orca: OrcaState) -> Picked {
     use crate::config::model::Launcher;
-    match setting.unwrap_or(Launcher::Auto) {
-        Launcher::Local => Picked {
-            name: "local",
+    match (setting.unwrap_or(Launcher::Auto), orca) {
+        (Launcher::Local, _) => Picked {
+            name: LOCAL,
             reason: "launcher: local".into(),
             unusable: false,
         },
-        Launcher::Orca => Picked {
-            name: "orca",
-            reason: "launcher: orca, which this devlore can't drive yet: set `launcher: local` \
-                     or `auto`"
-                .into(),
-            unusable: true,
-        },
-        Launcher::Auto if orca_on_path => Picked {
-            name: "local",
-            reason: "orca CLI found, but this devlore has no orca launcher yet".into(),
+        (Launcher::Orca, OrcaState::Answering) => Picked {
+            name: ORCA,
+            reason: "launcher: orca".into(),
             unusable: false,
         },
-        Launcher::Auto => Picked {
-            name: "local",
-            reason: "orca CLI not on PATH".into(),
+        (Launcher::Orca, state) => Picked {
+            name: ORCA,
+            reason: format!(
+                "launcher: orca, but {}: start Orca, or set `launcher: local` or `auto`",
+                state.reason()
+            ),
+            unusable: true,
+        },
+        (Launcher::Auto, OrcaState::Answering) => Picked {
+            name: ORCA,
+            reason: OrcaState::Answering.reason().into(),
+            unusable: false,
+        },
+        (Launcher::Auto, state) => Picked {
+            name: LOCAL,
+            reason: state.reason().into(),
             unusable: false,
         },
     }
 }
 
 /// The presence backend `setting` (`None` reads as `auto`) picks, as
-/// [`pick_launcher`] does.
-pub fn pick_presence(
-    setting: Option<crate::config::model::Presence>,
-    orca_on_path: bool,
-) -> Picked {
+/// [`pick_launcher`] does: `orca` or `none`.
+pub fn pick_presence(setting: Option<crate::config::model::Presence>, orca: OrcaState) -> Picked {
     use crate::config::model::Presence;
-    match setting.unwrap_or(Presence::Auto) {
-        Presence::None => Picked {
+    match (setting.unwrap_or(Presence::Auto), orca) {
+        (Presence::None, _) => Picked {
             name: "none",
             reason: "presence: none".into(),
             unusable: false,
         },
-        Presence::Orca => Picked {
-            name: "orca",
-            reason: "presence: orca, which this devlore can't drive yet: set `presence: none` \
-                     or `auto`"
-                .into(),
-            unusable: true,
-        },
-        Presence::Auto if orca_on_path => Picked {
-            name: "none",
-            reason: "orca CLI found, but this devlore has no orca presence yet".into(),
+        (Presence::Orca, OrcaState::Answering) => Picked {
+            name: ORCA,
+            reason: "presence: orca".into(),
             unusable: false,
         },
-        Presence::Auto => Picked {
+        (Presence::Orca, state) => Picked {
+            name: ORCA,
+            reason: format!(
+                "presence: orca, but {}: start Orca, or set `presence: none` or `auto`",
+                state.reason()
+            ),
+            unusable: true,
+        },
+        (Presence::Auto, OrcaState::Answering) => Picked {
+            name: ORCA,
+            reason: OrcaState::Answering.reason().into(),
+            unusable: false,
+        },
+        (Presence::Auto, state) => Picked {
             name: "none",
-            reason: "orca CLI not on PATH".into(),
+            reason: state.reason().into(),
             unusable: false,
         },
     }
@@ -544,6 +593,33 @@ mod tests {
     }
 
     #[test]
+    fn auto_picks_orca_only_when_its_app_answers() {
+        use crate::config::model::{Launcher, Presence};
+        let l = pick_launcher(None, OrcaState::NotOnPath);
+        assert_eq!((l.name, l.reason.as_str()), ("local", "orca CLI not on PATH"));
+        let l = pick_launcher(Some(Launcher::Auto), OrcaState::NotRunning);
+        assert_eq!((l.name, l.reason.as_str()), ("local", "orca app not running"));
+        assert_eq!(pick_launcher(None, OrcaState::Answering).name, "orca");
+        assert!(pick_launcher(Some(Launcher::Orca), OrcaState::NotRunning).unusable);
+        assert!(!pick_launcher(Some(Launcher::Orca), OrcaState::Answering).unusable);
+        assert_eq!(pick_launcher(Some(Launcher::Local), OrcaState::Answering).name, "local");
+        let p = pick_presence(None, OrcaState::NotRunning);
+        assert_eq!((p.name, p.reason.as_str()), ("none", "orca app not running"));
+        assert_eq!(pick_presence(None, OrcaState::Answering).name, "orca");
+        assert!(pick_presence(Some(Presence::Orca), OrcaState::NotOnPath).unusable);
+    }
+
+    #[test]
+    fn the_orca_agent_wrapper_is_recognized() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_orca_agent_command(&args(&[
+            "/bin/devlore", "run", "orca-agent", "--request", "/x/r.json", "--", "claude", "-p"
+        ])));
+        assert!(!is_orca_agent_command(&args(&["run", "orca-agent", "--request"])));
+        assert!(!is_orca_agent_command(&args(&["/bin/devlore", "run", "status"])));
+    }
+
+    #[test]
     fn slugs() {
         assert_eq!(slug("Export campaign"), "export-campaign");
         assert_eq!(
@@ -571,6 +647,7 @@ mod tests {
             supervisor: Some(48209),
             boot_id: Some("b".into()),
             leader_start: Some("123".into()),
+            terminal: None,
             started: "2026-12-20T10:15:00Z".into(),
             log: "/l.log".into(),
             end: None,

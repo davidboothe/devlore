@@ -5,12 +5,16 @@
 //! its record lives in the worktree's git directory
 //! (`<gitdir>/devlore/run.json`, [`devlore_core::run::RunRecord`]).
 //!
-//! Only the [`local`] launcher exists so far (`orca` is stage 8). Its runs
-//! live under a `devlore run supervise` process that holds an OS file lock
-//! on the run record for the whole run ([`supervise`]), so a free lock
-//! means the run stopped, and no pid is ever guessed at.
+//! Two launchers: [`local`], whose runs live under a `devlore run
+//! supervise` process that holds an OS file lock on the run record for the
+//! whole run ([`supervise`]), so a free lock means the run stopped, and no
+//! pid is ever guessed at; and [`orca`], which runs the agent in a visible
+//! Orca terminal and asks Orca whether it still runs (issue #15).
+//! [`orca::Launchers`] asks each run's liveness through the launcher that
+//! started it.
 //!
-//! Presence (how a human sees runs) comes with the `orca` backend.
+//! Presence (how a human sees runs: board cards, tabs, unread marks) is
+//! [`orca::Presence`], with `orca` and `none` backends.
 
 #![forbid(unsafe_code)]
 
@@ -20,6 +24,7 @@ use std::path::{Path, PathBuf};
 use devlore_core::run::RunRecord;
 
 pub mod local;
+pub mod orca;
 pub mod process;
 pub mod supervise;
 

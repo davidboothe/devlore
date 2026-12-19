@@ -447,15 +447,45 @@ fn with_wrapper_state(dir: &Path, mut record: RunRecord) -> RunRecord {
     {
         record.end = Some(end.end);
     }
-    if record.supervisor.is_none()
-        && let Ok(text) = fs::read_to_string(dir.join(PID_FILE))
-        && let Some((started, pid)) = text.trim().split_once(' ')
-        && started == record.started
+    if let Ok(text) = fs::read_to_string(dir.join(PID_FILE))
+        && let Ok(pids) = serde_json::from_str::<PidFile>(&text)
+        && pids.started == record.started
     {
-        record.supervisor = pid.parse().ok();
-        record.pid = record.pid.or(record.supervisor);
+        record.supervisor = record.supervisor.or(Some(pids.wrapper));
+        record.pgid = record.pgid.or(pids.pgid);
+        record.pid = record.pid.or(pids.pgid).or(Some(pids.wrapper));
+        record.leader_start = record.leader_start.or(pids.leader_start);
     }
     record
+}
+
+/// What the wrapper records about itself and its agent
+/// ([`PID_FILE`]): its pid, then the agent's process group (the agent
+/// leads it) and when its leader started, once the agent runs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PidFile {
+    started: String,
+    wrapper: u32,
+    #[serde(default)]
+    pgid: Option<u32>,
+    #[serde(default)]
+    leader_start: Option<String>,
+}
+
+/// Whether process group `pgid`, led by the agent an Orca run's wrapper
+/// started at `leader_start`, still has running members that are the
+/// run's (not a later process that got the same pid).
+fn agent_group_running(pgid: u32, leader_start: Option<&str>) -> bool {
+    if !crate::process::group_alive(pgid) {
+        return false;
+    }
+    match (leader_start, crate::process::process_info(pgid)) {
+        (Some(start), Some(leader)) => leader.start == start,
+        // The leader is gone (reaped) but members run: still the run's,
+        // since the group id stays taken while it has members.
+        (Some(_), None) => true,
+        (None, _) => true,
+    }
 }
 
 impl Launcher for OrcaLauncher {
@@ -645,7 +675,45 @@ impl Launcher for OrcaLauncher {
         self.cli
             .terminal_close(&id)
             .map_err(|e| other(format!("could not close Orca terminal {id}: {e}")))?;
+        // Closing the terminal may not end the agent (it runs in a process
+        // group of its own): end it as the local launcher does, SIGTERM,
+        // a bounded wait, SIGKILL, and only then say how it ended.
         let dir = run_dir(worktree).map_err(other)?;
+        let mut record = with_wrapper_state(&dir, record);
+        // A wrapper that has only just started its agent records the
+        // agent's group a moment later.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while record.pgid.is_none()
+            && record.supervisor.is_some_and(crate::process::process_alive)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
+            record = with_wrapper_state(&dir, record);
+        }
+        if let Some(pgid) = record.pgid {
+            let leader_start = record.leader_start.clone();
+            let running = || agent_group_running(pgid, leader_start.as_deref());
+            let wait = |limit: Duration| {
+                let deadline = Instant::now() + limit;
+                while running() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                !running()
+            };
+            let group = Pid::from_raw(i32::try_from(pgid).map_err(|_| other("bad process group"))?);
+            if running() {
+                let _ = killpg(group, Signal::SIGTERM);
+            }
+            if !wait(self.local.stop_grace) {
+                let _ = killpg(group, Signal::SIGKILL);
+                if !wait(Duration::from_secs(5)) {
+                    return Err(other(format!(
+                        "the Orca run's agent (process group {pgid}) is still running after \
+                         SIGTERM and SIGKILL: the run still counts as live"
+                    )));
+                }
+            }
+        }
         let mut stopped = record;
         stopped.end = Some(RunEnd {
             at: now().rfc3339,
@@ -758,10 +826,25 @@ impl Launcher for Launchers {
 // ---------------------------------------------------------------------------
 // The wrapper in the Orca terminal
 
-/// Reads a request file: a regular file (not a link) of this user's, mode
-/// 0600, which is deleted once read.
-fn read_request(path: &Path) -> Result<OrcaAgentRequest, String> {
-    let meta = fs::symlink_metadata(path)
+/// Reads a request file: opened without following a link, then checked on
+/// the open handle (a regular file of this user's, mode 0600), and read
+/// from that same handle, so it can't be swapped between the check and the
+/// read. With `delete`, it is removed once read.
+fn read_request(path: &Path, delete: bool) -> Result<OrcaAgentRequest, String> {
+    let name_ok = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(REQUEST_PREFIX) && n.ends_with(".json"));
+    if !name_ok {
+        return Err(format!("{} is not a devlore run request", path.display()));
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("can't open the run request {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("can't read the run request {}: {e}", path.display()))?;
     if !meta.file_type().is_file() {
         return Err(format!("{} is not a regular file", path.display()));
@@ -772,16 +855,12 @@ fn read_request(path: &Path) -> Result<OrcaAgentRequest, String> {
             path.display()
         ));
     }
-    let name_ok = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with(REQUEST_PREFIX) && n.ends_with(".json"));
-    if !name_ok {
-        return Err(format!("{} is not a devlore run request", path.display()));
-    }
-    let text = fs::read_to_string(path)
+    let mut text = String::new();
+    file.read_to_string(&mut text)
         .map_err(|e| format!("can't read the run request {}: {e}", path.display()))?;
-    let _ = fs::remove_file(path);
+    if delete {
+        let _ = fs::remove_file(path);
+    }
     serde_json::from_str(&text).map_err(|e| format!("the run request doesn't parse: {e}"))
 }
 
@@ -790,7 +869,46 @@ fn read_request(path: &Path) -> Result<OrcaAgentRequest, String> {
 /// which must be the request's (it is only there so the terminal shows
 /// what runs). Returns the exit code.
 pub fn orca_agent(request: &Path, trailing: &[String]) -> i32 {
-    let req = match read_request(request) {
+    let present: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .collect();
+    // First, without deleting it: which variables must go.
+    let peek = match read_request(request, false) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("devlore: {e}");
+            return 1;
+        }
+    };
+    if trailing != peek.command.as_slice() {
+        eprintln!("devlore: the command after `--` is not the run request's; nothing was started");
+        return 1;
+    }
+    // The wrapper itself must not hold a token its agent may not have
+    // (an agent can read its parent's environment): while any is set,
+    // start again in place without them (same pid, a clean environment).
+    let removals: Vec<String> = wrapper_removals(&peek, &present)
+        .into_iter()
+        .filter(|v| present.contains(v))
+        .collect();
+    if !removals.is_empty() {
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("devlore: can't find this binary to drop the token variables: {e}");
+                return 1;
+            }
+        };
+        let mut cmd = Command::new(exe);
+        cmd.args(std::env::args_os().skip(1));
+        for var in &removals {
+            cmd.env_remove(var);
+        }
+        let e = cmd.exec();
+        eprintln!("devlore: could not restart without the token variables: {e}");
+        return 1;
+    }
+    let req = match read_request(request, true) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("devlore: {e}");
@@ -801,12 +919,20 @@ pub fn orca_agent(request: &Path, trailing: &[String]) -> i32 {
         eprintln!("devlore: the command after `--` is not the run request's; nothing was started");
         return 1;
     }
-    let pid_line = format!("{} {}\n", req.started, std::process::id());
-    if let Err(e) = write_atomic(&req.run_dir.join(PID_FILE), &pid_line) {
+    let pids = PidFile {
+        started: req.started.clone(),
+        wrapper: std::process::id(),
+        pgid: None,
+        leader_start: None,
+    };
+    if let Err(e) = write_atomic(
+        &req.run_dir.join(PID_FILE),
+        &serde_json::to_string(&pids).expect("pids serialize"),
+    ) {
         eprintln!("devlore: could not record this run's pid: {e}");
         return 1;
     }
-    let outcome = run_agent(&req);
+    let outcome = run_agent(&req, pids);
     let code = match &outcome {
         Outcome::Exited { code } => *code,
         _ => 1,
@@ -841,7 +967,7 @@ pub fn wrapper_removals(req: &OrcaAgentRequest, present: &[String]) -> Vec<Strin
     out
 }
 
-fn run_agent(req: &OrcaAgentRequest) -> Outcome {
+fn run_agent(req: &OrcaAgentRequest, mut pids: PidFile) -> Outcome {
     let log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -873,6 +999,9 @@ fn run_agent(req: &OrcaAgentRequest) -> Outcome {
         cmd.env_remove(var);
     }
     cmd.env(LAUNCHED_RUN_VAR, launched_run_value(req.issue, &req.role));
+    // The agent leads a process group of its own, so `run stop` can end
+    // it and everything it starts, whatever the terminal does.
+    cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -881,6 +1010,12 @@ fn run_agent(req: &OrcaAgentRequest) -> Outcome {
             };
         }
     };
+    pids.pgid = Some(child.id());
+    pids.leader_start = crate::process::process_info(child.id()).map(|i| i.start);
+    let _ = write_atomic(
+        &req.run_dir.join(PID_FILE),
+        &serde_json::to_string(&pids).expect("pids serialize"),
+    );
     let prompt = req.prompt.clone();
     let stdin = child.stdin.take();
     let feeder = std::thread::spawn(move || {

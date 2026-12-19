@@ -150,10 +150,10 @@ devlore run orca-agent --request <file> -- <agent command…>
 
 The agent's command is repeated after `--` so the terminal shows what runs; the wrapper refuses to start if it isn't the request's. The wrapper:
 
-- reads the request only if it is a regular file of this user's with mode 0600, and deletes it at once, so the prompt never passes through Orca, a shell or a command line;
-- removes the same variables the local supervisor removes (`agent_env_removals`), and also every `DEVLORE_TOKEN_*` the role's identities don't read, because the terminal inherits Orca's environment, not devlore's; sets `DEVLORE_RUN=<issue>:<role>`;
-- starts the agent in the worktree, with the prompt on stdin, and copies its output to the terminal and to the run's log (mode 0600);
-- records its pid (`orca-agent.pid`) and, when the agent exits, how it ended (`orca-end.json`), next to the run record.
+- opens the request without following a link and checks it on the open handle (a regular file of this user's, mode 0600) before reading it from that handle, and deletes it once it has started cleanly, so the prompt never passes through Orca, a shell or a command line;
+- removes the same variables the local supervisor removes (`agent_env_removals`), and also every `DEVLORE_TOKEN_*` the role's identities don't read, because the terminal inherits Orca's environment, not devlore's. It drops them from its own process too: while any is set, it starts itself again in place (same pid) without them, so an agent reading its parent's environment finds none. It sets `DEVLORE_RUN=<issue>:<role>`;
+- starts the agent in the worktree, as the leader of a process group of its own, with the prompt on stdin, and copies its output to the terminal and to the run's log (mode 0600);
+- records its pid and the agent's process group and start time (`orca-agent.pid`) and, when the agent exits, how it ended (`orca-end.json`), next to the run record.
 
 The record has `"launcher": "orca"` and the terminal's id (`"terminal": "t-7"`). The wrapper's pid stands as the run's `supervisor` once it has started.
 
@@ -164,7 +164,7 @@ The record has `"launcher": "orca"` and the terminal's id (`"terminal": "t-7"`).
 | nothing within 2 seconds, or an error | live, with the reason (`orca did not answer`) |
 | (no `orca` on `PATH`) | stopped if the record has an end, else live, with the reason |
 
-`run stop` asks Orca to close the terminal (only when Orca says it is live), then records `stopped by user`. A launched Orca agent can't record a human's decision: `DEVLORE_RUN` is set, the wrapper (`devlore run orca-agent --request …`) is its parent, which the guard recognises as it does a supervisor, and the wrapper's pid is in the live runs' list the guard scans (until the wrapper has recorded it, a live Orca run makes the guard refuse, failing closed).
+`run stop` asks Orca to close the terminal (only when Orca says it is live). Closing it needn't end the agent, which leads a process group of its own, so `run stop` then signals that group as the local launcher does: SIGTERM, a wait (`stop_grace`), SIGKILL, checking first that the group's leader is the process the wrapper recorded (its start time). Only once the group is gone does it record `stopped by user`; a group that survives SIGKILL leaves the run live, and `run stop` says so. The terminal's own shell, which is Orca's, may still hold tokens Orca was started with: devlore can't scrub Orca's environment. A launched Orca agent can't record a human's decision: `DEVLORE_RUN` is set, the wrapper (`devlore run orca-agent --request …`) is its parent, which the guard recognises as it does a supervisor, and the wrapper's pid is in the live runs' list the guard scans (until the wrapper has recorded it, a live Orca run makes the guard refuse, failing closed).
 
 ### Presence
 

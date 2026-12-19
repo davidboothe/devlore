@@ -446,6 +446,7 @@ fn explicit_orca_without_its_app_is_an_error_and_starts_nothing() {
 /// The agent writes its environment, stdin and arguments, then tries to
 /// record a human's decision without `DEVLORE_RUN`.
 const SNOOP: &str = r#"env > "$SEEN/env"
+if [ -r "/proc/$PPID/environ" ]; then tr '\0' '\n' < "/proc/$PPID/environ" > "$SEEN/parent_env"; fi
 cat > "$SEEN/stdin"
 printf '%s\n' "$@" > "$SEEN/args"
 env -u DEVLORE_RUN "$DEVLORE" spec approve 1 --by david > "$SEEN/approve.out" 2>&1
@@ -486,6 +487,17 @@ fn the_orca_agent_gets_its_prompt_on_stdin_no_human_token_and_the_run_marker() {
             .any(|l| l == format!("DEVLORE_TOKEN_AGENT={AGENT_SECRET}")),
         "{env}"
     );
+    // Nor does its parent, devlore's wrapper, hold those tokens: it
+    // dropped them before it read the request (Linux shows it).
+    if cfg!(target_os = "linux") {
+        let parent = fs::read_to_string(w.seen.join("parent_env")).unwrap();
+        assert!(
+            parent.contains("DEVLORE_RUN=") || parent.contains("PATH="),
+            "{parent}"
+        );
+        assert!(!parent.contains(HUMAN_SECRET), "{parent}");
+        assert!(!parent.contains(REVIEWER_SECRET), "{parent}");
+    }
     // The prompt, whole, on stdin; the request file is gone.
     let stdin = fs::read_to_string(w.seen.join("stdin")).unwrap();
     assert!(stdin.starts_with("# Developer"), "{stdin}");
@@ -564,6 +576,24 @@ fn the_wrapper_refuses_a_request_file_others_could_read_or_a_command_it_doesnt_n
         "{out:?}"
     );
     assert!(!dir.path().join("log").exists());
+    // A link to a private file is not followed.
+    let target = dir.path().join("elsewhere.json");
+    fs::write(&target, body.to_string()).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = dir.path().join("orca-request-2.json");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let out = Command::new(DEVLORE)
+        .args(["run", "orca-agent", "--request"])
+        .arg(&link)
+        .args(["--", "/bin/echo", "hi"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("can't open the run request"),
+        "{out:?}"
+    );
+    assert!(target.exists() && !dir.path().join("log").exists());
 }
 
 #[test]
@@ -594,4 +624,37 @@ fn an_orca_that_exits_0_without_answering_ok_is_not_running() {
     assert_eq!(out.code, 1, "{out:?}");
     assert!(out.stderr.contains("orca app not running"), "{out:?}");
     assert!(w.orca.calls_to("terminal", "open").is_empty());
+}
+
+#[test]
+fn run_stop_ends_an_orca_agent_that_outlives_its_terminal() {
+    // The fake's `terminal close` ends nothing: devlore must end the agent
+    // itself (it runs in a process group of its own).
+    let w = World::new(
+        "echo $$ > \"$SEEN/pid.tmp\" && mv \"$SEEN/pid.tmp\" \"$SEEN/pid\"\ncat > /dev/null\nsleep 60 &\necho $! > \"$SEEN/child\"\nwait",
+        "wt",
+    );
+    w.orca.run_terminals();
+    let n = w.approved_issue();
+    assert_eq!(w.start(n).code, 0);
+    wait_until(20, "the agent to start", || {
+        w.seen.join("pid").exists() && w.seen.join("child").exists()
+    });
+    let pid: u32 = fs::read_to_string(w.seen.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let child: u32 = fs::read_to_string(w.seen.join("child"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(devlore_launch::process_alive(pid));
+    let out = ok(run_cmd::stop(&w.config, &w.env, n));
+    assert!(out.stdout.contains("stopped by user"), "{}", out.stdout);
+    wait_until(10, "the agent and its child to be gone", || {
+        !devlore_launch::process_alive(pid) && !devlore_launch::process_alive(child)
+    });
+    assert_eq!(w.record(n).end.unwrap().outcome, Outcome::StoppedByUser);
 }

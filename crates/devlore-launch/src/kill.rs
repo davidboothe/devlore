@@ -21,7 +21,8 @@
 
 use std::path::PathBuf;
 
-use nix::sys::signal::{Signal, killpg};
+pub use nix::sys::signal::Signal;
+use nix::sys::signal::killpg;
 use nix::unistd::{Pid, getpgrp, getpid, getsid};
 
 use crate::process::{command_line, process_info};

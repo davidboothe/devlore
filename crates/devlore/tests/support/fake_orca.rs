@@ -41,6 +41,17 @@ dir="$(cd "$(dirname "$0")" && pwd)"
   for a in "$@"; do printf '\037%s' "$a"; done
   printf '\n'
 } >> "$dir/calls.log"
+# Whether the run record existed when Orca was asked to open a terminal.
+if [ "$1 $2" = "terminal open" ]; then
+  cwd=
+  for a in "$@"; do case "$a" in --cwd=*) cwd="${a#--cwd=}" ;; esac; done
+  gd="$(git -C "$cwd" rev-parse --absolute-git-dir 2>/dev/null)"
+  if [ -n "$gd" ] && [ -f "$gd/devlore/run.json" ]; then
+    echo yes > "$dir/record-at-open"
+  else
+    echo no > "$dir/record-at-open"
+  fi
+fi
 mode="$(cat "$dir/mode" 2>/dev/null || echo answering)"
 case "$mode" in
   silent) exec sleep 60 ;;
@@ -129,6 +140,13 @@ impl FakeOrca {
     /// `terminal open` runs its command, as a terminal would.
     pub fn run_terminals(&self) {
         fs::write(self.dir.join("run-terminals"), "").unwrap();
+    }
+
+    /// Whether the run record existed at the last `terminal open`.
+    pub fn record_at_open(&self) -> Option<bool> {
+        fs::read_to_string(self.dir.join("record-at-open"))
+            .ok()
+            .map(|t| t.trim() == "yes")
     }
 
     /// What the "terminal" printed.

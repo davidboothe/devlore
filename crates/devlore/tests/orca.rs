@@ -10,6 +10,8 @@
 
 #[path = "support/fake_orca.rs"]
 mod fake_orca;
+#[path = "support/no_orca.rs"]
+mod no_orca;
 #[path = "support/signal.rs"]
 mod signal;
 
@@ -133,6 +135,18 @@ fn wait_until(secs: u64, what: &str, mut check: impl FnMut() -> bool) {
     assert!(check(), "timed out after {secs}s waiting for {what}");
 }
 
+/// The agent identity's token as devlore holds it: the only value an Orca
+/// agent may get. (The fake Orca's terminals carry other values.)
+const DEVLORE_AGENT_TOKEN: &str = "devlore-held-value-9";
+
+/// devlore's own token variables, as `RunEnv::tokens`.
+fn devlore_tokens() -> std::collections::BTreeMap<String, String> {
+    [("DEVLORE_TOKEN_AGENT", DEVLORE_AGENT_TOKEN)]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
 struct World {
     tmp: TempDir,
     /// Keeps the fake forge the handles act on.
@@ -146,11 +160,58 @@ struct World {
     seen: PathBuf,
 }
 
+/// A failing test leaves no agent behind: every agent group a wrapper
+/// recorded in this world's worktrees is killed, through the checked
+/// helper and only while its leader is the recorded process.
+impl Drop for World {
+    fn drop(&mut self) {
+        let worktrees = self.env.cwd.join(".git/worktrees");
+        let Ok(entries) = fs::read_dir(worktrees) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let Ok(text) = fs::read_to_string(e.path().join("devlore/orca-agent.pid")) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let (Some(pgid), Some(start)) = (
+                v["pgid"].as_u64().and_then(|p| u32::try_from(p).ok()),
+                v["leader_start"].as_str(),
+            ) else {
+                continue;
+            };
+            use devlore_launch::kill::{GroupProof, Signal, signal_group};
+            let _ = signal_group(
+                pgid,
+                Signal::SIGKILL,
+                GroupProof::Started {
+                    leader_start: start,
+                },
+            );
+        }
+    }
+}
+
 impl World {
     /// A repository with one commit on `main`, the fake forge, a fake
     /// `orca` that answers, and a `fake` agent that runs `script`.
     /// `worktrees` names the worktrees directory under the temp dir.
     fn new(script: &str, worktrees: &str) -> World {
+        World::with_flags(script, worktrees, &[])
+    }
+
+    /// As [`World::new`], with `--set` flags on the config.
+    fn with_flags(script: &str, worktrees: &str, flags: &[&str]) -> World {
+        World::with_options(script, worktrees, flags, false)
+    }
+
+    /// As [`World::with_flags`]; with `state_file`, the fake forge also
+    /// keeps its world in `<tmp>/forge.json`, so the built binary can use
+    /// it (`DEVLORE_TEST_FAKE_FORGE`), and the project config is written to
+    /// the repository's `.devlore/config.yaml`.
+    fn with_options(script: &str, worktrees: &str, flags: &[&str], state_file: bool) -> World {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir(&repo).unwrap();
@@ -200,6 +261,7 @@ paths: {{ worktrees: {}, cache: ~/cache }}
                 id: CONFIG.into(),
                 text: yaml,
             }),
+            flags: flags.iter().map(|f| f.to_string()).collect(),
             ..Inputs::default()
         };
         let config = match config_cmd::resolve_inputs(&inputs, Path::new(FIXTURES), Source::Bundled)
@@ -208,7 +270,16 @@ paths: {{ worktrees: {}, cache: ~/cache }}
             Err(Failure::Rendered(t) | Failure::Message(t)) => panic!("config: {t}"),
             Err(Failure::Silent) => panic!("config failed"),
         };
+        if state_file {
+            fs::create_dir_all(repo.join(".devlore")).unwrap();
+            fs::write(repo.join(CONFIG), &inputs.project.as_ref().unwrap().text).unwrap();
+        }
         let hub = FakeHub::new();
+        let hub = if state_file {
+            hub.with_state_file(tmp.path().join("forge.json")).unwrap()
+        } else {
+            hub
+        };
         hub.put_file("main", CONFIG, MAIN_YAML).unwrap();
         hub.set_permission("david", Permission::Write);
         let orca = FakeOrca::new(&tmp.path().join("orca-bin"));
@@ -217,9 +288,10 @@ paths: {{ worktrees: {}, cache: ~/cache }}
             home: Some(tmp.path().to_path_buf()),
             supervisor: PathBuf::from(DEVLORE),
             content: Source::Bundled,
-            default_cache: None,
+            default_cache: Some(tmp.path().join("xdg-cache/devlore")),
             stop_grace: Duration::from_secs(5),
             orca: Some(orca.program()),
+            tokens: Some(devlore_tokens()),
         };
         World {
             agent: hub.login("agent"),
@@ -402,6 +474,8 @@ fn run_stop_closes_the_orca_terminal_and_records_stopped_by_user() {
     ok(run_cmd::start(
         &w.agent, &w.config, POLICY, &w.env, n, None, None,
     ));
+    // The run was on record before Orca was asked for a terminal.
+    assert_eq!(w.orca.record_at_open(), Some(true));
     let out = ok(run_cmd::stop(&w.config, &w.env, n));
     assert!(out.stdout.contains("stopped by user"), "{}", out.stdout);
     let close = w.orca.calls_to("terminal", "close");
@@ -481,12 +555,14 @@ fn the_orca_agent_gets_its_prompt_on_stdin_no_human_token_and_the_run_marker() {
         "{env}"
     );
     // The developer acts as `agent` only: the human's and the reviewer's
-    // tokens are gone, its own is kept.
+    // tokens are gone, and its own has devlore's value, never the one in
+    // Orca's environment.
     assert!(!env.contains(HUMAN_SECRET), "{env}");
     assert!(!env.contains(REVIEWER_SECRET), "{env}");
+    assert!(!env.contains(AGENT_SECRET), "{env}");
     assert!(
         env.lines()
-            .any(|l| l == format!("DEVLORE_TOKEN_AGENT={AGENT_SECRET}")),
+            .any(|l| l == format!("DEVLORE_TOKEN_AGENT={DEVLORE_AGENT_TOKEN}")),
         "{env}"
     );
     // Nor does its parent, devlore's wrapper, hold those tokens: it
@@ -549,7 +625,7 @@ fn the_wrapper_refuses_a_request_file_others_could_read_or_a_command_it_doesnt_n
     let body = json!({
         "worktree": dir.path(), "run_dir": dir.path(), "issue": 1, "role": "developer",
         "started": "s", "command": ["/bin/echo", "hi"], "prompt": "p",
-        "log": dir.path().join("log"), "env_remove": [], "token_keep": []
+        "log": dir.path().join("log"), "env_remove": [], "token_keep": {}
     });
     fs::write(&request, body.to_string()).unwrap();
     fs::set_permissions(&request, fs::Permissions::from_mode(0o644)).unwrap();
@@ -917,4 +993,109 @@ fn an_agent_that_scrubs_its_environment_still_ends_on_hangup_and_counts_as_live_
     let status = w.status(n);
     assert!(status.contains("  live  "), "{status}");
     signal::kill_group("KILL", group);
+}
+
+// An identity's token variable that Orca's environment also sets, to the
+// human's token: the agent gets devlore's value, or nothing, never Orca's.
+#[test]
+fn a_kept_token_variable_never_takes_its_value_from_orcas_environment() {
+    for devlore_has_it in [false, true] {
+        let w = World::with_flags(SNOOP, "wt", &["auth.agent.env=GH_TOKEN"]);
+        assert_eq!(
+            devlore_core::run::identity_auth_env(&w.config, "agent").as_deref(),
+            Some("GH_TOKEN")
+        );
+        let mut env = w.env.clone();
+        let mut tokens = devlore_tokens();
+        if devlore_has_it {
+            tokens.insert("GH_TOKEN".into(), DEVLORE_AGENT_TOKEN.into());
+        }
+        env.tokens = Some(tokens);
+        w.orca.run_terminals();
+        let n = w.approved_issue();
+        let out = run(run_cmd::start(
+            &w.agent, &w.config, POLICY, &env, n, None, None,
+        ));
+        assert_eq!(out.code, 0, "{out:?}");
+        wait_until(20, "the agent to finish", || w.seen.join("done").exists());
+        let seen = fs::read_to_string(w.seen.join("env")).unwrap();
+        // The fake Orca's terminal exports GH_TOKEN=<the human's token>.
+        assert!(!seen.contains(HUMAN_SECRET), "{seen}");
+        let gh: Vec<&str> = seen
+            .lines()
+            .filter(|l| l.starts_with("GH_TOKEN="))
+            .collect();
+        if devlore_has_it {
+            assert_eq!(gh, [format!("GH_TOKEN={DEVLORE_AGENT_TOKEN}")], "{seen}");
+        } else {
+            assert!(gh.is_empty(), "{seen}");
+        }
+        w.orca.set_terminal(false, false);
+    }
+}
+
+// A run record is agent-writable: `run stop` closes only a terminal
+// devlore registered (outside the worktree) for that run, never one a
+// forged record names.
+#[test]
+fn run_stop_never_closes_a_terminal_a_forged_record_names() {
+    let w = World::new("cat > /dev/null", "wt");
+    let n = w.approved_issue();
+    ok(run_cmd::start(
+        &w.agent, &w.config, POLICY, &w.env, n, None, None,
+    ));
+    let wt = w.worktree(n, "wt");
+    let gitdir = git(&wt, &["rev-parse", "--absolute-git-dir"]);
+    let record_path = Path::new(&gitdir).join("devlore/run.json");
+    let mut record: Value =
+        serde_json::from_str(&fs::read_to_string(&record_path).unwrap()).unwrap();
+    record["terminal"] = Value::from("someone-elses-terminal");
+    fs::write(&record_path, record.to_string()).unwrap();
+    let out = ok(run_cmd::stop(&w.config, &w.env, n));
+    assert!(out.stdout.contains("stopped by user"), "{}", out.stdout);
+    assert!(
+        w.orca.calls_to("terminal", "close").is_empty(),
+        "{:?}",
+        w.orca.calls_to("terminal", "close")
+    );
+}
+
+// [#15-AC1]
+// The built binary, with nothing but a fake `orca` on `PATH` (no orca
+// passed in): `launcher: auto` finds it, and the run goes to Orca.
+#[test]
+fn the_binary_finds_orca_on_path_and_starts_the_run_there() {
+    let w = World::with_options("cat > /dev/null", "wt", &[], true);
+    let n = w.approved_issue();
+    let path = std::env::join_paths(
+        std::iter::once(w.orca.bin().to_path_buf()).chain(std::env::split_paths(&no_orca::path())),
+    )
+    .unwrap();
+    let xdg = w.tmp.path().join("xdg-config");
+    fs::create_dir_all(&xdg).unwrap();
+    let out = Command::new(DEVLORE)
+        .args(["run", "start", &n.to_string()])
+        .current_dir(&w.env.cwd)
+        .env("PATH", path)
+        .env("HOME", w.tmp.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("XDG_CACHE_HOME", w.tmp.path().join("xdg-cache"))
+        .env("DEVLORE_TEST_FAKE_FORGE", w.tmp.path().join("forge.json"))
+        .env("NO_COLOR", "1")
+        .env_remove("DEVLORE_RUN")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let open = w.orca.calls_to("terminal", "open");
+    assert_eq!(open.len(), 1, "{open:?}");
+    let wt = w.worktree(n, "wt");
+    assert_eq!(open[0][3], format!("--cwd={}", wt.display()));
+    let record = w.record(n);
+    assert_eq!(record.launcher, "orca");
+    assert_eq!(record.terminal.as_deref(), Some("t-7"));
 }

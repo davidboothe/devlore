@@ -422,9 +422,14 @@ pub struct OrcaAgentRequest {
     /// Variables the agent must not inherit
     /// (`devlore_core::run::agent_env_removals`).
     pub env_remove: Vec<String>,
-    /// The `DEVLORE_TOKEN_*` variables the role's identities read; every
-    /// other one is removed too.
-    pub token_keep: Vec<String>,
+    /// The token variables the role's identities read, with devlore's
+    /// own value for each (`None`: devlore had none). The wrapper removes
+    /// every one of them it inherited (from Orca's environment, which may
+    /// be the human's) and sets only these values; every other
+    /// `DEVLORE_TOKEN_*` is removed too. The request file carries them:
+    /// it is created new, mode 0600, read through `O_NOFOLLOW`, and
+    /// deleted as the wrapper claims it, before the agent starts.
+    pub token_keep: BTreeMap<String, Option<String>>,
 }
 
 /// The `orca` launcher.
@@ -435,19 +440,77 @@ pub struct OrcaLauncher {
     pub devlore: PathBuf,
     /// Worktrees are prepared as the local launcher prepares them.
     pub local: LocalLauncher,
-    /// The variables the role's identities read their tokens from: kept
-    /// by the wrapper, every other `DEVLORE_TOKEN_*` removed.
-    pub token_keep: Vec<String>,
+    /// The variables the role's identities read their tokens from, with
+    /// devlore's own values: the only token values the agent gets.
+    pub token_keep: BTreeMap<String, Option<String>>,
+    /// Where devlore registers the terminals it opened
+    /// (`<cache>/orca-terminals`), outside any worktree: `run stop` closes
+    /// only a terminal registered for the run, since a run record's
+    /// terminal id is agent-writable. `None`: none is ever closed.
+    pub terminals: Option<PathBuf>,
+}
+
+/// A terminal devlore opened, as registered in [`OrcaLauncher::terminals`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenedTerminal {
+    /// The run's directory, `<gitdir>/devlore`.
+    run_dir: PathBuf,
+    /// When the run started.
+    started: String,
 }
 
 impl OrcaLauncher {
+    /// The registry file for terminal `id`: its name is the id in hex, so
+    /// no id can name another path.
+    fn terminal_entry(&self, id: &str) -> Option<PathBuf> {
+        let dir = self.terminals.as_ref()?;
+        let hex: String = id.bytes().map(|b| format!("{b:02x}")).collect();
+        (!hex.is_empty()).then(|| dir.join(format!("{hex}.json")))
+    }
+
+    /// Registers terminal `id` as opened for the run in `run_dir`.
+    fn register_terminal(&self, id: &str, run_dir: &Path, started: &str) -> io::Result<()> {
+        let Some(path) = self.terminal_entry(id) else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        let entry = OpenedTerminal {
+            run_dir: run_dir.to_path_buf(),
+            started: started.to_string(),
+        };
+        write_atomic(
+            &path,
+            &serde_json::to_string(&entry).expect("entries serialize"),
+        )
+    }
+
+    /// Whether devlore opened terminal `id` for the run in `run_dir` that
+    /// started at `started`.
+    fn opened_for(&self, id: &str, run_dir: &Path, started: &str) -> bool {
+        self.terminal_entry(id)
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|t| serde_json::from_str::<OpenedTerminal>(&t).ok())
+            .is_some_and(|e| e.run_dir == run_dir && e.started == started)
+    }
+
+    fn forget_terminal(&self, id: &str) {
+        if let Some(path) = self.terminal_entry(id) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
     pub fn new(cli: OrcaCli, devlore: impl Into<PathBuf>) -> Self {
         let devlore = devlore.into();
         OrcaLauncher {
             cli,
             local: LocalLauncher::new(&devlore),
             devlore,
-            token_keep: Vec::new(),
+            token_keep: BTreeMap::new(),
+            terminals: None,
         }
     }
 
@@ -649,39 +712,10 @@ impl Launcher for OrcaLauncher {
             title.push_str(&format!(" · {mode}"));
         }
         title.push_str(&format!(" · {}", run.agent));
-        let terminal = match self.cli.terminal_open(worktree, &title, &argv) {
-            Ok(id) => Some(id),
-            // Nothing reached Orca: no terminal, no agent.
-            Err(e @ OrcaError::NotRun(_)) => {
-                let _ = fs::remove_file(&request_path);
-                return Err(LaunchError::OrcaUnavailable(format!(
-                    "could not open an Orca terminal: {e}"
-                )));
-            }
-            Err(e) => {
-                // Orca may have opened the terminal anyway. Its wrapper
-                // claims the request (renames it) before it starts the
-                // agent; withdrawing the request first decides who won.
-                match fs::remove_file(&request_path) {
-                    // Withdrawn: a wrapper that starts later finds nothing
-                    // to claim and starts no agent.
-                    Ok(()) => {
-                        return Err(LaunchError::OrcaUnavailable(format!(
-                            "could not open an Orca terminal: {e}"
-                        )));
-                    }
-                    // Claimed: an agent may be running in that terminal.
-                    // Record the run without a terminal id, so it counts
-                    // as live until devlore can tell, and fail.
-                    Err(_) => {
-                        let _ = e;
-                        None
-                    }
-                }
-            }
-        };
-        let unconfirmed = terminal.is_none();
-        let record = RunRecord {
+        // The record goes first, without a terminal id (which reads as
+        // live): from the moment Orca may start an agent, there is a
+        // record of it. No record, no agent.
+        let mut record = RunRecord {
             launcher: ORCA.into(),
             issue: run.issue,
             role: run.role.clone(),
@@ -692,20 +726,67 @@ impl Launcher for OrcaLauncher {
             supervisor: None,
             boot_id: None,
             leader_start: None,
-            terminal,
+            terminal: None,
             started: run.started.clone(),
             log: run.log.to_string_lossy().into_owned(),
             end: None,
         };
-        write_atomic(&dir.join(RECORD), &record.to_json())
-            .map_err(|e| other(format!("could not write the run record: {e}")))?;
-        if unconfirmed {
+        let record_path = dir.join(RECORD);
+        if let Err(e) = write_atomic(&record_path, &record.to_json()) {
+            let _ = fs::remove_file(&request_path);
+            return Err(other(format!("could not write the run record: {e}")));
+        }
+        // Nothing started: the request and the record go.
+        let withdraw_all = |e: &OrcaError| {
+            let _ = fs::remove_file(&record_path);
+            LaunchError::OrcaUnavailable(format!("could not open an Orca terminal: {e}"))
+        };
+        let terminal = match self.cli.terminal_open(worktree, &title, &argv) {
+            Ok(id) => id,
+            // Nothing reached Orca: no terminal, no agent.
+            Err(e @ OrcaError::NotRun(_)) => {
+                let _ = fs::remove_file(&request_path);
+                return Err(withdraw_all(&e));
+            }
+            Err(e) => {
+                // Orca may have opened the terminal anyway. Its wrapper
+                // claims the request (renames it) before it starts the
+                // agent; withdrawing the request first decides who won.
+                match fs::remove_file(&request_path) {
+                    // Withdrawn: a wrapper that starts later finds nothing
+                    // to claim and starts no agent.
+                    Ok(()) => return Err(withdraw_all(&e)),
+                    // Claimed: an agent may be running in that terminal.
+                    // The record (no terminal id) keeps the run live until
+                    // devlore can tell; fail.
+                    Err(_) => {
+                        return Err(other(format!(
+                            "Orca didn't confirm the terminal for #{} ({e}), but its agent \
+                             already took the run's request: the run is recorded without a \
+                             terminal and counts as live. Check Orca, end the agent there, \
+                             then remove the run record {}",
+                            run.issue,
+                            record_path.display()
+                        )));
+                    }
+                }
+            }
+        };
+        // Registered outside the worktree, so `run stop` can tell this
+        // terminal is devlore's (the record's id is agent-writable).
+        let registered = self.register_terminal(&terminal, &dir, &run.started);
+        record.terminal = Some(terminal.clone());
+        write_atomic(&record_path, &record.to_json()).map_err(|e| {
+            other(format!(
+                "Orca opened terminal {terminal}, but the run record couldn't name it ({e}): \
+                 the run is recorded without a terminal and counts as live"
+            ))
+        })?;
+        if let Err(e) = registered {
             return Err(other(format!(
-                "Orca didn't confirm the terminal for #{}, but its agent already took the run's \
-                 request: the run is recorded without a terminal and counts as live. Check Orca, \
-                 end the agent there, then remove the run record {}",
-                run.issue,
-                dir.join(RECORD).display()
+                "Orca opened terminal {terminal}, but devlore couldn't register it ({e}), so \
+                 `run stop` won't close it: the run is live; close the terminal in Orca to \
+                 end it"
             )));
         }
         Ok(record)
@@ -799,16 +880,23 @@ impl Launcher for OrcaLauncher {
             }
             _ => return Ok(StopResult::NotLive(liveness)),
         };
-        if terminal_open {
-            let id = record.terminal.clone().unwrap_or_default();
+        let dir = run_dir(worktree).map_err(other)?;
+        // The record's terminal id is agent-writable: close only a terminal
+        // devlore registered for this run (a forged id names someone
+        // else's). An unregistered one is left open; the agent's group is
+        // still ended below.
+        if terminal_open
+            && let Some(id) = record.terminal.clone()
+            && self.opened_for(&id, &dir, &record.started)
+        {
             self.cli
                 .terminal_close(&id)
                 .map_err(|e| other(format!("could not close Orca terminal {id}: {e}")))?;
+            self.forget_terminal(&id);
         }
         // Closing the terminal may not end the agent (it runs in a process
         // group of its own): end it as the local launcher does, SIGTERM,
         // a bounded wait, SIGKILL, and only then say how it ended.
-        let dir = run_dir(worktree).map_err(other)?;
         let mut record = with_wrapper_state(&dir, record);
         // A wrapper that has only just started its agent records the
         // agent's group a moment later.
@@ -1103,20 +1191,35 @@ pub fn orca_agent(request: &Path, trailing: &[String]) -> i32 {
     code
 }
 
-/// The agent's environment changes: what to remove (the request's list,
-/// and every `DEVLORE_TOKEN_*` set now that the role doesn't use), given
-/// the names of the variables set now.
+/// What the wrapper removes from its inherited (Orca's) environment,
+/// given the names of the variables set now: the request's list, every
+/// `DEVLORE_TOKEN_*`, and every kept token variable. A token value never
+/// comes from Orca's environment, which may hold the human's; the agent
+/// gets only the values devlore put in the request ([`agent_env`]).
 pub fn wrapper_removals(req: &OrcaAgentRequest, present: &[String]) -> Vec<String> {
     let mut out: Vec<String> = req.env_remove.clone();
     out.extend(
         present
             .iter()
-            .filter(|v| v.starts_with(TOKEN_VAR_PREFIX) && !req.token_keep.contains(v))
+            .filter(|v| v.starts_with(TOKEN_VAR_PREFIX) || req.token_keep.contains_key(*v))
             .cloned(),
     );
+    out.extend(req.token_keep.keys().cloned());
     out.sort();
     out.dedup();
     out
+}
+
+/// The token variables the agent gets, with devlore's values: the kept
+/// ones devlore had a value for, minus anything the request removes (the
+/// human's variables are removed even when an identity names them, as the
+/// local launcher does).
+pub fn agent_env(req: &OrcaAgentRequest) -> Vec<(String, String)> {
+    req.token_keep
+        .iter()
+        .filter(|(k, _)| !req.env_remove.contains(k))
+        .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
+        .collect()
 }
 
 fn run_agent(req: &OrcaAgentRequest, mut pids: PidFile) -> Outcome {
@@ -1149,6 +1252,9 @@ fn run_agent(req: &OrcaAgentRequest, mut pids: PidFile) -> Outcome {
         .stderr(Stdio::piped());
     for var in wrapper_removals(req, &present) {
         cmd.env_remove(var);
+    }
+    for (var, value) in agent_env(req) {
+        cmd.env(var, value);
     }
     cmd.env(LAUNCHED_RUN_VAR, launched_run_value(req.issue, &req.role));
     // The agent leads a process group of its own, so `run stop` can end
@@ -1349,9 +1455,8 @@ impl Presence for OrcaPresence {
 mod tests {
     use super::*;
 
-    #[test]
-    fn wrapper_removes_every_token_the_role_doesnt_use() {
-        let req = OrcaAgentRequest {
+    fn request(keep: &[(&str, Option<&str>)]) -> OrcaAgentRequest {
+        OrcaAgentRequest {
             worktree: PathBuf::new(),
             run_dir: PathBuf::new(),
             issue: 1,
@@ -1361,8 +1466,16 @@ mod tests {
             prompt: String::new(),
             log: PathBuf::new(),
             env_remove: vec!["DEVLORE_TOKEN_HUMAN".into(), "GH_TOKEN".into()],
-            token_keep: vec!["DEVLORE_TOKEN_AGENT".into()],
-        };
+            token_keep: keep
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.map(String::from)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn wrapper_removes_every_token_it_inherited_kept_ones_too() {
+        let req = request(&[("DEVLORE_TOKEN_AGENT", Some("devlore's"))]);
         let present = [
             "DEVLORE_TOKEN_AGENT",
             "DEVLORE_TOKEN_REVIEWER",
@@ -1373,11 +1486,25 @@ mod tests {
         assert_eq!(
             wrapper_removals(&req, &present),
             [
+                "DEVLORE_TOKEN_AGENT",
                 "DEVLORE_TOKEN_HUMAN",
                 "DEVLORE_TOKEN_OTHER",
                 "DEVLORE_TOKEN_REVIEWER",
                 "GH_TOKEN"
             ]
+        );
+    }
+
+    #[test]
+    fn the_agent_gets_only_devlores_values_never_a_removed_one() {
+        let req = request(&[
+            ("DEVLORE_TOKEN_AGENT", Some("devlore's")),
+            ("FORGE_AGENT_TOKEN", None),
+            ("GH_TOKEN", Some("named by human.env too")),
+        ]);
+        assert_eq!(
+            agent_env(&req),
+            [("DEVLORE_TOKEN_AGENT".to_string(), "devlore's".to_string())]
         );
     }
 }

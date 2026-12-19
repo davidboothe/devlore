@@ -227,6 +227,7 @@ impl Setup {
             default_cache: None,
             stop_grace: Duration::from_secs(5),
             orca: None,
+            tokens: None,
         };
 
         let hub = FakeHub::new();

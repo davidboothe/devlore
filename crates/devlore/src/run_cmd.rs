@@ -15,6 +15,7 @@
 //! The agent reads the role's text (as `devlore role show` prints it) and then the `next` action as JSON on stdin; it makes every
 //! write through `devlore`, so `next` and the guards still decide.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -62,6 +63,10 @@ pub struct RunEnv {
     /// about through it, and `launcher: auto` starts runs through it when
     /// the app answers.
     pub orca: Option<PathBuf>,
+    /// The token values an Orca run's agent gets, by variable name;
+    /// `None` reads them from this process's environment (tests set it,
+    /// since they can't change the process environment safely).
+    pub tokens: Option<BTreeMap<String, String>>,
 }
 
 impl RunEnv {
@@ -89,24 +94,29 @@ impl RunEnv {
             default_cache,
             stop_grace: Duration::from_secs(10),
             orca: find_program("orca", &std::env::current_dir().unwrap_or_default()),
+            tokens: None,
         })
     }
 
     /// The launchers, for looking at and stopping runs: each run through
     /// the launcher that started it. Nothing starts through these.
     fn launcher(&self) -> Launchers {
-        self.launchers(false, Vec::new())
+        self.launchers(false, BTreeMap::new())
     }
 
     /// The launchers; new runs start through Orca when `use_orca`, its
     /// wrapper keeping the token variables `token_keep`.
-    fn launchers(&self, use_orca: bool, token_keep: Vec<String>) -> Launchers {
+    fn launchers(&self, use_orca: bool, token_keep: BTreeMap<String, Option<String>>) -> Launchers {
         let mut local = LocalLauncher::new(&self.supervisor);
         local.stop_grace = self.stop_grace;
         let orca = self.orca.as_ref().map(|program| {
             let mut o = OrcaLauncher::new(OrcaCli::new(program), &self.supervisor);
             o.local = local.clone();
             o.token_keep = token_keep;
+            o.terminals = self
+                .default_cache
+                .as_ref()
+                .map(|c| c.join("orca-terminals"));
             o
         });
         Launchers {
@@ -246,14 +256,28 @@ fn pick_start_launcher(config: &Config, env: &RunEnv) -> Result<bool, Failure> {
     Ok(picked.name == core_run::ORCA)
 }
 
-/// The token variables an Orca run's wrapper keeps: those the role's
-/// identities read (`DEVLORE_TOKEN_<ID>`, and `auth.<id>.env` when it is a
-/// `DEVLORE_TOKEN_*` one).
-fn token_keep(config: &Config, role: &str) -> Vec<String> {
-    let mut keep = Vec::new();
+/// The token variables an Orca run's agent gets: those the role's
+/// identities read (`DEVLORE_TOKEN_<ID>`, and `auth.<id>.env`), each with
+/// devlore's own value (`tokens` when set, else this process's
+/// environment). The wrapper never takes a value from Orca's environment,
+/// which may be the human's (ADR 0006).
+fn token_keep(
+    config: &Config,
+    role: &str,
+    tokens: Option<&BTreeMap<String, String>>,
+) -> BTreeMap<String, Option<String>> {
+    let value = |name: &str| match tokens {
+        Some(map) => map.get(name).cloned(),
+        None => std::env::var(name).ok(),
+    };
+    let mut keep = BTreeMap::new();
     for id in core_run::role_identities(role) {
-        keep.push(core_run::token_var(id));
-        keep.extend(core_run::identity_auth_env(config, id));
+        let mut names = vec![core_run::token_var(id)];
+        names.extend(core_run::identity_auth_env(config, id));
+        for name in names {
+            let v = value(&name).filter(|v| !v.is_empty());
+            keep.insert(name, v);
+        }
     }
     keep
 }
@@ -614,7 +638,7 @@ pub fn launch(
     }
 
     // The worktree, refusing before touching it if a run is live there.
-    let launcher = env.launchers(use_orca, token_keep(config, role));
+    let launcher = env.launchers(use_orca, token_keep(config, role, env.tokens.as_ref()));
     let path = places.worktree(env, issue);
     if path.exists() {
         let liveness = launcher.liveness(&path);

@@ -544,32 +544,26 @@ pub const AGENT_OUTLIVED: &str =
 /// and its leader is the process it started).
 fn agent_group_of(record: &RunRecord) -> Option<u32> {
     let pgid = record.pgid?;
-    let run = launched_run_value(record.issue, &record.role);
-    agent_group_running(pgid, record.leader_start.as_deref(), &run).then_some(pgid)
+    agent_group_running(pgid, record.leader_start.as_deref()).then_some(pgid)
 }
 
 /// Whether process group `pgid`, led by the agent an Orca run's wrapper
-/// started (at `leader_start`, with `run` as its launched-run value),
-/// still has running members that are the run's (not a later process
-/// that got the same pid, nor a group a forged pid file names).
-fn agent_group_running(pgid: u32, leader_start: Option<&str>, run: &str) -> bool {
+/// started at `leader_start`, still has running members that are the
+/// run's (not a later process that got the same pid). Errs towards "live":
+/// it asks for no mark (an agent may exec with a scrubbed environment), so
+/// a forged pid file can make a run read live, never stopped; `run stop`
+/// then checks the mark before it signals anything (`signal_group`).
+fn agent_group_running(pgid: u32, leader_start: Option<&str>) -> bool {
     if !crate::process::group_alive(pgid) {
         return false;
     }
-    if crate::process::process_info(pgid).is_none() {
-        // The leader is gone (reaped) but members run: devlore can't
-        // confirm whose they are, so it errs towards "live" (and `run
-        // stop` refuses to signal them).
-        return true;
+    match (leader_start, crate::process::process_info(pgid)) {
+        (Some(start), Some(leader)) => leader.start == start,
+        // The leader is gone (reaped) but members run: still the run's,
+        // since the group id stays taken while it has members.
+        (Some(_), None) => true,
+        (None, _) => true,
     }
-    crate::kill::check_group(
-        pgid,
-        GroupProof::Recorded {
-            leader_start,
-            mark: agent_mark(run),
-        },
-    )
-    .is_ok()
 }
 
 impl Launcher for OrcaLauncher {
@@ -844,7 +838,7 @@ impl Launcher for OrcaLauncher {
                 leader_start: leader_start.as_deref(),
                 mark: agent_mark(&run),
             };
-            let running = || agent_group_running(pgid, leader_start.as_deref(), &run);
+            let running = || agent_group_running(pgid, leader_start.as_deref());
             let wait = |limit: Duration| {
                 let deadline = Instant::now() + limit;
                 while running() && Instant::now() < deadline {
@@ -1171,27 +1165,29 @@ fn run_agent(req: &OrcaAgentRequest, mut pids: PidFile) -> Outcome {
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGINT,
     ]);
-    // The agent's start time, once it runs, for the handler's check.
+    // The agent's start time, once it runs, for the handler's check. It is
+    // read by this process and held in memory, so it is trusted; no mark
+    // in the agent's environment is needed (an agent may exec with a
+    // scrubbed environment).
     let leader_start: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let run_value = launched_run_value(req.issue, &req.role);
     if let Ok(mut signals) = signals {
         let group = Arc::clone(&group);
         let leader_start = Arc::clone(&leader_start);
-        let run_value = run_value.clone();
         std::thread::spawn(move || {
             for _ in signals.forever() {
                 let pgid = group.load(std::sync::atomic::Ordering::SeqCst);
-                if pgid != 0 {
-                    // The agent may have been reaped (and its pid reused)
-                    // by now: signal only while the group's leader is
-                    // still the agent this wrapper started.
-                    let start = leader_start.lock().ok().and_then(|s| s.clone());
+                let start = leader_start.lock().ok().and_then(|s| s.clone());
+                // The agent may have been reaped (and its pid reused) by
+                // now: signal only while the group's leader is still the
+                // agent this wrapper started.
+                if pgid != 0
+                    && let Some(start) = start
+                {
                     end_group(
                         pgid,
                         WRAPPER_GRACE,
-                        GroupProof::Recorded {
-                            leader_start: start.as_deref(),
-                            mark: agent_mark(&run_value),
+                        GroupProof::Started {
+                            leader_start: &start,
                         },
                     );
                 }

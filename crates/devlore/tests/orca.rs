@@ -864,3 +864,57 @@ fn run_stop_never_signals_a_group_a_forged_pid_file_names() {
     signal::kill_group("KILL", real_group);
     drop(decoy);
 }
+
+/// An agent that drops its whole environment (`DEVLORE_RUN` included) as
+/// it execs.
+const SCRUBBED_AGENT: &str = "cat > /dev/null\necho $$ > \"$SEEN/pid\"\nexec env -i sleep 60";
+
+// A hand-closed terminal must never leave a hidden agent counted as
+// stopped, even one whose environment no longer carries devlore's mark.
+#[test]
+fn an_agent_that_scrubs_its_environment_still_ends_on_hangup_and_counts_as_live_if_orphaned() {
+    // SIGHUP: the wrapper ends the agent by the start time it holds.
+    let w = World::new(SCRUBBED_AGENT, "wt");
+    w.orca.run_terminals();
+    let n = w.approved_issue();
+    assert_eq!(w.start(n).code, 0);
+    let wt = w.worktree(n, "wt");
+    wait_until(20, "the agent to start", || {
+        w.seen.join("pid").exists() && wrapper_pids(&wt).is_some()
+    });
+    let agent: u32 = fs::read_to_string(w.seen.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let (wrapper, _) = wrapper_pids(&wt).unwrap();
+    kill("HUP", wrapper);
+    wait_until(10, "the agent to be gone", || {
+        !devlore_launch::process_alive(agent)
+    });
+
+    // SIGKILL: the agent outlives its wrapper, and the run reads live.
+    let w = World::new(SCRUBBED_AGENT, "wt");
+    w.orca.run_terminals();
+    let n = w.approved_issue();
+    assert_eq!(w.start(n).code, 0);
+    let wt = w.worktree(n, "wt");
+    wait_until(20, "the agent to start", || {
+        w.seen.join("pid").exists() && wrapper_pids(&wt).is_some()
+    });
+    let agent: u32 = fs::read_to_string(w.seen.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let (wrapper, group) = wrapper_pids(&wt).unwrap();
+    kill("KILL", wrapper);
+    w.orca.set_terminal(false, false);
+    wait_until(5, "the wrapper to be gone", || {
+        !devlore_launch::process_alive(wrapper)
+    });
+    assert!(devlore_launch::process_alive(agent));
+    let status = w.status(n);
+    assert!(status.contains("  live  "), "{status}");
+    signal::kill_group("KILL", group);
+}

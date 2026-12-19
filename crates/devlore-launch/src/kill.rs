@@ -32,6 +32,14 @@ pub enum GroupProof<'a> {
     /// This process started the group's leader as its child and hasn't
     /// reaped it, so the id can't have been reused.
     Spawned,
+    /// A group whose leader this process started, checked against the
+    /// start time it read itself (held in memory, never from a file): the
+    /// leader must still be that process. For a handler that may run after
+    /// the leader was reaped.
+    Started {
+        /// The leader's start time as this process read it.
+        leader_start: &'a str,
+    },
     /// This process's own group, which it leads (the local launcher's
     /// watchdog ends its own group).
     OwnLed,
@@ -100,6 +108,13 @@ pub fn check_group(pgid: u32, proof: GroupProof<'_>) -> Result<Pid, Refused> {
     }
     match proof {
         GroupProof::Spawned => {}
+        GroupProof::Started { leader_start } => {
+            if process_info(pgid).is_none_or(|leader| leader.start != leader_start) {
+                return Err(Refused(format!(
+                    "process group {pgid}'s leader is no longer the process devlore started"
+                )));
+            }
+        }
         GroupProof::OwnLed => {
             if raw != own_group || raw != getpid().as_raw() {
                 return Err(Refused(format!("{pgid} is not a group this process leads")));
@@ -238,7 +253,12 @@ mod tests {
 
     #[test]
     fn refuses_group_zero_and_one_whatever_the_proof() {
-        for proof in [GroupProof::Spawned, GroupProof::OwnLed, recorded(None)] {
+        for proof in [
+            GroupProof::Spawned,
+            GroupProof::OwnLed,
+            GroupProof::Started { leader_start: "x" },
+            recorded(None),
+        ] {
             assert!(check_group(0, proof).is_err());
             assert!(check_group(1, proof).is_err());
             assert!(signal_group(0, Signal::SIGCONT, proof).is_err());
@@ -295,6 +315,40 @@ mod tests {
             parent: Some(1),
         };
         assert!(check_group(pgid, by_args(wrong_parent)).is_err());
+    }
+
+    #[test]
+    fn a_started_group_needs_its_leaders_start_time_not_a_mark() {
+        let child = leader(false);
+        let pgid = child.0.id();
+        let start = process_info(pgid).unwrap().start;
+        assert!(
+            check_group(
+                pgid,
+                GroupProof::Started {
+                    leader_start: &start
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            check_group(
+                pgid,
+                GroupProof::Started {
+                    leader_start: "other"
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            check_group(
+                1,
+                GroupProof::Started {
+                    leader_start: &start
+                }
+            )
+            .is_err()
+        );
     }
 
     #[test]

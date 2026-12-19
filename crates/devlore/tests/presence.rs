@@ -136,11 +136,10 @@ fn with_presence<R>(
     cache: &Path,
     f: impl FnOnce() -> R,
 ) -> (R, Vec<String>) {
-    let notifier = Rc::new(Notifier::new(
-        config,
-        Some(orca.program()),
-        Some(cache.to_path_buf()),
-    ));
+    let notifier = Rc::new(
+        Notifier::new(config, Some(orca.program()), Some(cache.to_path_buf()))
+            .with_action_timeout(std::time::Duration::from_secs(1)),
+    );
     let hook: Rc<dyn Hook> = notifier.clone();
     let out = presence::with_hook(hook, f);
     (out, notifier.take_warnings())
@@ -360,4 +359,43 @@ fn doctor_says_local_and_none_when_the_orca_app_does_not_answer() {
         text.contains("Presence    none   (orca app not running)\n"),
         "{text}"
     );
+}
+
+#[test]
+fn presence_gives_up_after_one_unanswered_call_and_a_later_success_clears_doctors_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let orca = FakeOrca::new(&tmp.path().join("bin"));
+    let config = config();
+    let cache = tmp.path().join("cache");
+    let handoff = devlore::presence::Event::Handoff {
+        issue: 7,
+        issue_url: "https://github.com/acme/app/issues/7".into(),
+    };
+    // Orca answers `status`, then never answers a presence call: one
+    // timeout, and no more calls in this command.
+    orca.set_mode("silent-calls");
+    let started = std::time::Instant::now();
+    let ((), warnings) = with_presence(&config, &orca, &cache, || {
+        presence::notify(handoff.clone());
+        presence::notify(handoff.clone());
+    });
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let calls: Vec<_> = orca
+        .calls()
+        .into_iter()
+        .filter(|c| c[0] != "status")
+        .collect();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        presence::last_failure(&cache)
+            .unwrap()
+            .contains("orca did not answer")
+    );
+    // A later command whose calls all work clears what doctor shows.
+    orca.set_mode("answering");
+    let ((), warnings) = with_presence(&config, &orca, &cache, || presence::notify(handoff));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(presence::last_failure(&cache), None);
+    assert!(!doctor(&config, &orca, Some(&cache)).contains("last presence call failed"));
 }

@@ -860,7 +860,11 @@ fn with_presence(
     config: &Config,
     f: impl FnOnce() -> Result<Output, Failure>,
 ) -> Result<Output, Failure> {
-    let env = RunEnv::from_process()?;
+    // Presence never fails a command: without a run environment, no
+    // presence.
+    let Ok(env) = RunEnv::from_process() else {
+        return f();
+    };
     let notifier = std::rc::Rc::new(devlore::presence::Notifier::new(
         config,
         env.orca.clone(),

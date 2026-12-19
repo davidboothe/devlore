@@ -168,7 +168,7 @@ The record has `"launcher": "orca"` and the terminal's id (`"terminal": "t-7"`).
 
 ### Presence
 
-Presence is how a human sees progress on Orca's board. It is fire-and-forget: a failed call is written to `<paths.cache>/presence.log`, the latest one to `<paths.cache>/presence-failure.txt` (which `doctor` shows under the Presence row), and a warning goes to stderr; the command that triggered it never fails because of it.
+Presence is how a human sees progress on Orca's board. It is fire-and-forget: a failed call is written to `<paths.cache>/presence.log`, the latest one to `<paths.cache>/presence-failure.txt` (which `doctor` shows under the Presence row, until a later event's calls all work), and a warning goes to stderr; the command that triggered it never fails because of it, nor when devlore can't work out its environment for presence at all. After one call Orca doesn't answer in time, the command makes no more presence calls, so presence adds at most one timeout to a command.
 
 | When | Presence does |
 | --- | --- |

@@ -10,7 +10,8 @@
 //! - `failing`: exits 1 with a message on stderr;
 //! - `failing-calls`: answers `status`, fails everything else;
 //! - `no-terminals`: answers, but fails `terminal open`;
-//! - `mute`: exits 0 and prints nothing (not an answer).
+//! - `mute`: exits 0 and prints nothing (not an answer);
+//! - `silent-calls`: answers `status`, never answers anything else.
 //!
 //! With [`FakeOrca::run_terminals`], `terminal open` also runs the command
 //! after `--` in the background, as a terminal would, with a few token
@@ -46,6 +47,8 @@ case "$mode" in
   no-terminals)
     if [ "$1 $2" = "terminal open" ]; then echo "orca: no terminal for you" >&2; exit 1; fi ;;
   mute) exit 0 ;;
+  silent-calls)
+    if [ "$1" != status ]; then exec sleep 60; fi ;;
 esac
 case "$1 $2" in
   "status --json") echo '{"ok":true}' ;;

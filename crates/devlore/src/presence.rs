@@ -6,15 +6,17 @@
 //!
 //! Presence is **fire-and-forget**: a call that fails is written to the
 //! presence log (`<paths.cache>/presence.log`) and remembered for `devlore
-//! doctor` (`<paths.cache>/presence-failure.txt`), and a warning goes to
-//! stderr, but the command that triggered it never fails because of it.
+//! doctor` (`<paths.cache>/presence-failure.txt`, cleared by a later event
+//! whose calls all work), and a warning goes to stderr, but the command
+//! that triggered it never fails because of it. After a call that Orca
+//! doesn't answer in time, the command makes no more presence calls.
 //!
 //! The library's commands don't know which backend is configured: they call
 //! [`notify`], which reaches the [`Hook`] that the binary set for the
 //! current thread ([`with_hook`]), or does nothing. So a library caller (a
 //! test, the milestone runner's threads) gets no presence unless it asks.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -96,6 +98,11 @@ pub struct Notifier {
     backend: RefCell<Option<Box<dyn Presence>>>,
     /// Warnings for stderr.
     warnings: RefCell<Vec<String>>,
+    /// A call got no answer: make no more in this command.
+    gave_up: Cell<bool>,
+    action_timeout: std::time::Duration,
+    /// A call failed in this command (so an earlier failure isn't cleared).
+    had_failure: Cell<bool>,
 }
 
 impl Notifier {
@@ -106,7 +113,17 @@ impl Notifier {
             cache,
             backend: RefCell::new(None),
             warnings: RefCell::new(Vec::new()),
+            gave_up: Cell::new(false),
+            had_failure: Cell::new(false),
+            action_timeout: orca::ACTION_TIMEOUT,
         }
+    }
+
+    /// Gives Orca `timeout` for each action instead of
+    /// [`orca::ACTION_TIMEOUT`] (tests).
+    pub fn with_action_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.action_timeout = timeout;
+        self
     }
 
     /// The warnings so far (one line each), emptied.
@@ -123,8 +140,10 @@ impl Notifier {
         match (&self.orca, picked.name == ORCA && !picked.unusable) {
             (Some(program), true) => {
                 let o = self.config.orca.as_ref();
+                let mut cli = OrcaCli::new(program);
+                cli.action_timeout = self.action_timeout;
                 Box::new(OrcaPresence {
-                    cli: OrcaCli::new(program),
+                    cli,
                     repo: o.and_then(|o| o.repo.clone()),
                     columns: o.and_then(|o| o.columns.clone()).unwrap_or_default(),
                 })
@@ -139,6 +158,7 @@ impl Notifier {
     }
 
     fn failed(&self, why: &str) {
+        self.had_failure.set(true);
         let at = now().rfc3339;
         if let Some(cache) = &self.cache {
             let _ = std::fs::create_dir_all(cache);
@@ -156,22 +176,48 @@ impl Notifier {
         ));
     }
 
-    fn run(&self, f: impl FnOnce(&dyn Presence) -> Vec<Result<(), String>>) {
+    /// Makes `calls` in order. Once a call gets no answer in its time, no
+    /// more presence calls are made in this command, so presence never
+    /// adds more than one timeout to a command. When every call of the
+    /// event worked, an earlier failure `doctor` would show is cleared.
+    fn run(&self, calls: Vec<Call<'_>>) {
+        if self.gave_up.get() {
+            return;
+        }
         if self.backend.borrow().is_none() {
             let b = self.backend();
             *self.backend.borrow_mut() = Some(b);
         }
-        let results = {
-            let backend = self.backend.borrow();
-            f(backend.as_deref().expect("set above"))
-        };
-        for r in results {
-            if let Err(why) = r {
-                self.failed(&why);
+        let mut all_ok = true;
+        for call in calls {
+            if self.gave_up.get() {
+                return;
             }
+            let result = {
+                let backend = self.backend.borrow();
+                call(backend.as_deref().expect("set above"))
+            };
+            if let Err(why) = result {
+                all_ok = false;
+                if why.contains(orca::NO_ANSWER) {
+                    self.gave_up.set(true);
+                    self.failed(&format!("{why}; no more presence calls in this command"));
+                } else {
+                    self.failed(&why);
+                }
+            }
+        }
+        if all_ok
+            && !self.had_failure.get()
+            && let Some(cache) = &self.cache
+        {
+            let _ = std::fs::remove_file(failure_path(cache));
         }
     }
 }
+
+/// One presence call of an event.
+type Call<'a> = Box<dyn Fn(&dyn Presence) -> Result<(), String> + 'a>;
 
 impl Hook for Notifier {
     fn event(&self, event: &Event) {
@@ -185,24 +231,20 @@ impl Hook for Notifier {
                 if *from == Some(*to) {
                     return;
                 }
-                self.run(|p| {
-                    let mut results = vec![p.stage(*issue, to.as_str())];
-                    if *to == Stage::AwaitingMerge {
-                        if let Some(url) = pr_url {
-                            results.push(p.open_tab(url));
-                        }
-                        results.push(p.unread(*issue));
+                let mut calls: Vec<Call<'_>> = vec![Box::new(|p| p.stage(*issue, to.as_str()))];
+                if *to == Stage::AwaitingMerge {
+                    if let Some(url) = pr_url {
+                        calls.push(Box::new(move |p| p.open_tab(url)));
                     }
-                    results
-                });
+                    calls.push(Box::new(|p| p.unread(*issue)));
+                }
+                self.run(calls);
             }
-            Event::Handoff { issue, issue_url } => self.run(|p| {
-                vec![
-                    p.stage(*issue, Stage::Spec.as_str()),
-                    p.open_tab(issue_url),
-                    p.unread(*issue),
-                ]
-            }),
+            Event::Handoff { issue, issue_url } => self.run(vec![
+                Box::new(|p| p.stage(*issue, Stage::Spec.as_str())),
+                Box::new(|p| p.open_tab(issue_url)),
+                Box::new(|p| p.unread(*issue)),
+            ]),
         }
     }
 }

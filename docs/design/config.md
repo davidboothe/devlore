@@ -89,10 +89,25 @@ roles:
     extension: roles/designer-game.md   # bundled role extension, see "Role overrides"
 ```
 
-- **Bundled presets** ship in the binary (decision [0015](../decisions/0015-skills-bundled-in-binary.md)): `base`, `webapp`, `webapp-nuxt`, `game`, `game-godot` to start. Exact list to be settled with the first projects.
+- **Bundled presets** ship in the binary (decision [0015](../decisions/0015-skills-bundled-in-binary.md)): `base`, `webapp`, `webapp-nuxt`, `game` (AC levels `unit / integration / playtest / perf` and the `mechanic` spec type from [spec.md](spec.md)) and `game-godot` (`game` with Godot's commands). Exact list to be settled with the first projects.
 - **A project can extend a local file**: `extends: ./presets/studio.yaml`. That's how a team shares house rules across its repos by copying one file, until remote presets exist.
 - **Chains are allowed** (`game-godot` → `game` → `base`). Cycles are an error.
 - **Presets change with devlore versions.** `devlore config diff --since <version>` shows what changed in the resolved config after an upgrade, and the changelog lists preset changes. A project can pin `devlore: ">=1.2"` to refuse an older binary.
+
+### Upgrades: `config diff` and `config migrate`
+
+`config diff --since <version>` (issue #15) resolves the project's preset chain twice, from its `extends` alone (so neither side holds the project's own values): once with the bundled defaults and presets of release `<version>`, once with this binary's. It prints each changed value with the layer it comes from now, then whether the project, user or local file sets any of the changed keys (that value wins, so the change doesn't reach the project):
+
+```
+$ devlore config diff --since 0.5.0
+workflow.review.fix_check_limit  2 → 3                                              (built-in default)
+spec.types.feature.sections      + { id: risks, heading: Risks, required: false }   (preset webapp)
+No changes from your project, user or local files.
+```
+
+A list is shown as the items it gained (`+`) and lost (`-`); a key that came or went as `(unset)`. The binary keeps a snapshot of every earlier release's defaults and presets it can name, in `content/releases/<version>/` (embedded with the rest of `content/`); a version it has no snapshot of is an error listing the ones it knows. Each release adds its own snapshot before it is tagged (`content/releases/README.md`). There have been no releases yet, so the binary knows none, and the tests use a snapshot of their own.
+
+`config migrate` rewrites a config file whose `version:` is older than this binary's schema version to the current one, one migration step at a time. Every edit is made to the text in place (keys renamed where they stand, the version number replaced), so comments, key order and formatting stay. A migration declares the keys it renames; after each step devlore checks that every other key is still there with the same value and refuses the whole migration otherwise, so a migration can never drop or weaken a shared key, a merge rule or any other policy setting. The migrated files must pass `config validate` before any is written. Schema version 1 is the only one so far, so there are no migrations yet; the framework is tested with a test-only version 0.
 
 ## Role overrides
 
@@ -202,9 +217,9 @@ human: { user: david }   # your own forge login; see forge.md, "The human"
 devlore config show [--resolved] [--origin]   # merged config, optionally with where each value came from
 devlore config get <key>                      # one value, for skills and scripts
 devlore config validate                       # all layers, plus checks against the forge (repo exists, identities resolve)
-devlore config diff --since <version>         # what changed after an upgrade
+devlore config diff --since <version>         # what changed after an upgrade (see "Upgrades")
 devlore config schema                         # JSON Schema
-devlore config migrate                        # rewrite an older `version:` to the current one
+devlore config migrate                        # rewrite an older `version:` to the current one, in place
 ```
 
 ## Decisions

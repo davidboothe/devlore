@@ -1,0 +1,11 @@
+---
+source: crates/devlore/tests/extras_cli.rs
+expression: table
+---
+AC    LEVEL  TESTS
+AC1   unit   app/export.test.ts:12  [#42-AC1]
+AC2   unit   app/export.test.ts:31  [#42-AC2]
+AC3   route  server/api/export.test.ts:8  [#42-AC3]
+AC4   story  -
+AC5   qa     (qa level: checked by the QA role, not by tests)
+4 of 5 covered · 1 missing: AC4

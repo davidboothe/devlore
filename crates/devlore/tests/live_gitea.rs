@@ -478,3 +478,68 @@ fn gitea_protect_leaves_main_alone_when_a_glob_rule_covers_it() {
         true
     );
 }
+
+// [#15-AC8]
+#[test]
+#[ignore = "live: needs DEVLORE_LIVE_GITEA=1 and a Gitea in Docker"]
+fn a_40_mb_video_goes_to_the_assets_branch_by_git_push_and_its_link_works() {
+    require_live();
+    let live = Live::new(true);
+    let out = setup(&live, false);
+    assert!(out.stdout.contains("assets branch"), "{}", out.stdout);
+    let config = live.config();
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("walkthrough.mp4");
+    // 40 MB that doesn't compress away.
+    let mut bytes = Vec::with_capacity(40 * 1024 * 1024);
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    while bytes.len() < 40 * 1024 * 1024 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    std::fs::write(&video, &bytes).unwrap();
+    let agent_token = token("DEVLORE_LIVE_GITEA_AGENT_TOKEN");
+    let push = |branch: &str, dir: &str, name: &str, file: &Path| {
+        let target = devlore::asset_cmd::push_target(&config, "agent", &agent_token)
+            .map_err(|_| "push target".to_string())?;
+        devlore::asset_cmd::git_push_large(&target, branch, dir, name, file)
+    };
+    let out = devlore::asset_cmd::put(
+        &live.agent,
+        &config,
+        42,
+        &video,
+        "qa",
+        devlore_core::assets::CONTENTS_LIMIT,
+        &push,
+    )
+    .unwrap_or_else(|_| panic!("asset put failed"));
+    let mut lines = out.stdout.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "Uploaded issues/42/qa/walkthrough.mp4 to devlore-assets (git push)"
+    );
+    let markdown = lines.next().unwrap();
+    let link = markdown
+        .strip_prefix("![walkthrough](")
+        .and_then(|l| l.strip_suffix(')'))
+        .unwrap();
+    assert_eq!(
+        link,
+        format!(
+            "{}/{}/{}/raw/branch/devlore-assets/issues/42/qa/walkthrough.mp4",
+            live.url, live.org, live.repo
+        )
+    );
+    // The printed link serves the file (with the agent's token: the
+    // repository may be private).
+    let got = reqwest::blocking::Client::new()
+        .get(link)
+        .header("Authorization", format!("token {agent_token}"))
+        .send()
+        .unwrap();
+    assert!(got.status().is_success(), "{}", got.status());
+    assert_eq!(got.bytes().unwrap().len(), bytes.len());
+}

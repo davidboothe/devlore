@@ -25,7 +25,7 @@ devlore --version
 ```
 
 - **Targets for v1:** macOS (Apple Silicon and Intel) and Linux (x86-64 and ARM64). Windows can be added later as one more target.
-- **Updating:** `devlore self update` downloads the latest release (dist supports this through its updater). Re-running the install script also works.
+- **Updating:** `devlore self update` (issue #15; ADR [0031](../decisions/0031-self-update-verifies-dist-artifacts.md)) installs the latest release from dist's release artifacts, without dist's updater program or install script. It reads the latest release's `dist-manifest.json`, and goes on only when that version is newer than the binary's (never an older or equal one; a 0.x minor bump is flagged as possibly breaking). It downloads `devlore-<target>.tar.xz` for its own target and the checksum dist publishes (`<archive>.sha256`, else `sha256.sum`), refuses unless the archive's SHA-256 matches exactly (or when there is no checksum), unpacks the `devlore` binary in memory, and replaces itself atomically: a new file next to it with the same permissions, renamed over it. Nothing downloaded is ever run. It never pushes a tag or makes a release. `DEVLORE_RELEASES_URL` points it at a mirror (`https://` only, or plain HTTP to this machine for tests). The checksum guards against a corrupt or swapped download; it comes from the same release, so it can't vouch for a release published with stolen rights. Re-running the install script also works.
 - **From source:** `cargo install --git https://github.com/davidboothe/devlore devlore` for anyone with Rust.
 - **Later:** a Homebrew tap, which dist can generate from the same release.
 
@@ -119,7 +119,7 @@ Account creation stays manual, with the wiki walking through it: the Gitea `agen
 | Forge | labels, the assets branch, Gitea's issue dependencies |
 | Protection | the forge's protection against what `forge protect` would write (with the human's token, which can read it) |
 | Agents | the command of each agent a launched role uses is on `PATH` |
-| Launcher, Presence | which backend `auto` picked, and why (`local  (orca CLI not on PATH)`) |
+| Launcher, Presence | which backend `auto` picked, and why (`local  (orca CLI not on PATH)`, `(orca app not running)`), and the last presence call that failed, if any |
 | Events | devlore markers on open issues and their PRs that don't count: from the wrong author, edited after posting, malformed; with the issue, comment and reason |
 
 It exits 0 when every check passes, 0 with the warnings (`!`) printed when there are only warnings, and 1 when any check fails (`✗`).
@@ -137,7 +137,8 @@ devlore/
 ├── content/                   # embedded in the binary at build time
 │   ├── skills/                # devlore-brainstorm, devlore-spec, devlore-build, devlore-milestone, …
 │   ├── roles/                 # developer, reviewer, tie-breaker, qa, designer, …
-│   └── presets/               # base, webapp, webapp-nuxt, game, game-godot
+│   ├── presets/               # base, webapp, webapp-nuxt, game, game-godot
+│   └── releases/              # earlier releases' defaults and presets, for `config diff --since`
 │   └── stubs.txt              # the skill stub set `devlore init` writes, and its version
 ├── docs/
 │   ├── design/
@@ -169,4 +170,4 @@ The wiki is the user manual. Planned pages:
 
 ## Decisions
 
-Recorded in [`../decisions/`](../decisions/README.md): [0015](../decisions/0015-skills-bundled-in-binary.md) skills bundled in the binary, [0023](../decisions/0023-skill-stubs.md) skill stubs, [0024](../decisions/0024-v1-platforms.md) platforms, [0025](../decisions/0025-dual-license.md) licence, [0026](../decisions/0026-wiki-authoring.md) wiki authoring, [0027](../decisions/0027-zero-x-until-end-to-end.md) 0.x until end to end, [0028](../decisions/0028-devlore-launches-agents-orca-optional.md) Orca optional.
+Recorded in [`../decisions/`](../decisions/README.md): [0015](../decisions/0015-skills-bundled-in-binary.md) skills bundled in the binary, [0023](../decisions/0023-skill-stubs.md) skill stubs, [0024](../decisions/0024-v1-platforms.md) platforms, [0025](../decisions/0025-dual-license.md) licence, [0026](../decisions/0026-wiki-authoring.md) wiki authoring, [0027](../decisions/0027-zero-x-until-end-to-end.md) 0.x until end to end, [0028](../decisions/0028-devlore-launches-agents-orca-optional.md) Orca optional, [0031](../decisions/0031-self-update-verifies-dist-artifacts.md) `self update`.

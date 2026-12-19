@@ -1,0 +1,564 @@
+//! `contract` tests for issue #15's `orca` launcher (AC1 to AC3): `run
+//! start`, `run status` and `run stop` in-process against the fake forge,
+//! in a temporary git repository, with a fake `orca` CLI
+//! (`support/fake_orca.rs`) standing in for Orca. With
+//! `FakeOrca::run_terminals`, the fake runs the terminal's command (the
+//! real `devlore run orca-agent` wrapper) as Orca would, so what the agent
+//! inherits and reads is checked too.
+
+#![cfg(unix)]
+
+#[path = "support/fake_orca.rs"]
+mod fake_orca;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use devlore::Output;
+use devlore::build_cmd::PolicyFn;
+use devlore::config_cmd::{self, Failure};
+use devlore::content::Source;
+use devlore::run_cmd::{self, RunEnv};
+use devlore_core::config::{Config, FileInput, Inputs};
+use devlore_core::event::{Event, EventKind};
+use devlore_core::hash::body_hash;
+use devlore_core::run::{Outcome, RunRecord};
+use devlore_forge::comment::new_event_id;
+use devlore_forge::fake::{FakeForge, FakeHub};
+use devlore_forge::{Forge, NewComment, NewIssue, Permission};
+use fake_orca::{AGENT_SECRET, FakeOrca, HUMAN_SECRET, REVIEWER_SECRET};
+use serde_json::{Map, Value, json};
+use tempfile::TempDir;
+
+const FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../devlore-core/tests/fixtures/spec"
+);
+const DEVLORE: &str = env!("CARGO_BIN_EXE_devlore");
+const CONFIG: &str = ".devlore/config.yaml";
+const MAIN_YAML: &str = "\
+version: 1
+extends: base
+identities:
+  agent: { user: agent }
+  reviewer: { user: reviewer }
+workflow: { qa: false, drift_check: false }
+";
+
+fn policy(forge: &dyn Forge, branch: &str, text: Option<&str>) -> Result<Config, Failure> {
+    Ok(config_cmd::resolve_for_branch_with(
+        Inputs::default(),
+        Path::new(FIXTURES),
+        Source::Bundled,
+        forge,
+        branch,
+        text,
+    )?
+    .config)
+}
+const POLICY: PolicyFn<'static> = &policy;
+
+#[derive(Debug)]
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn run(result: Result<Output, Failure>) -> Run {
+    match result {
+        Ok(out) => Run {
+            code: if out.success { 0 } else { 1 },
+            stdout: out.stdout,
+            stderr: out.stderr,
+        },
+        Err(Failure::Message(m)) => Run {
+            code: 1,
+            stdout: String::new(),
+            stderr: format!("error: {m}\n"),
+        },
+        Err(Failure::Rendered(t)) => Run {
+            code: 1,
+            stdout: String::new(),
+            stderr: format!("{t}\n"),
+        },
+        Err(Failure::Silent) => Run {
+            code: 1,
+            stdout: String::new(),
+            stderr: String::new(),
+        },
+    }
+}
+
+fn ok(result: Result<Output, Failure>) -> Run {
+    let r = run(result);
+    assert_eq!(r.code, 0, "command failed: {r:?}");
+    r
+}
+
+/// git in `dir`, with no `GIT_*` from the caller and no commit signing.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args);
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(k);
+        }
+    }
+    let out = cmd.output().expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn wait_until(secs: u64, what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if check() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(check(), "timed out after {secs}s waiting for {what}");
+}
+
+struct World {
+    tmp: TempDir,
+    /// Keeps the fake forge the handles act on.
+    _hub: FakeHub,
+    agent: FakeForge,
+    david: FakeForge,
+    config: Config,
+    env: RunEnv,
+    orca: FakeOrca,
+    /// The directory the fake agent writes what it saw into.
+    seen: PathBuf,
+}
+
+impl World {
+    /// A repository with one commit on `main`, the fake forge, a fake
+    /// `orca` that answers, and a `fake` agent that runs `script`.
+    /// `worktrees` names the worktrees directory under the temp dir.
+    fn new(script: &str, worktrees: &str) -> World {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "--quiet", "-b", "main"]);
+        git(&repo, &["config", "user.email", "t@example.com"]);
+        git(&repo, &["config", "user.name", "t"]);
+        fs::write(repo.join("README.md"), "app\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "--quiet", "-m", "init"]);
+        let agents = tmp.path().join("agents");
+        fs::create_dir(&agents).unwrap();
+        let seen = tmp.path().join("seen");
+        fs::create_dir(&seen).unwrap();
+        let script_path = agents.join("fake-agent");
+        fs::write(
+            &script_path,
+            format!(
+                "#!/bin/sh\nSEEN='{}'\nDEVLORE='{DEVLORE}'\n{script}\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let worktrees_dir = tmp.path().join(worktrees);
+        let yaml = format!(
+            "\
+version: 1
+extends: base
+forge: {{ kind: github, repo: acme/app }}
+identities:
+  agent: {{ user: agent }}
+  reviewer: {{ user: reviewer }}
+workflow: {{ qa: false, drift_check: false }}
+roles:
+  developer: {{ agent: fake, via: launcher }}
+  reviewer: {{ agent: fake, via: launcher }}
+agents:
+  fake: {{ command: {} }}
+paths: {{ worktrees: {}, cache: ~/cache }}
+",
+            json!(format!("'{}' --headless", script_path.display())),
+            json!(worktrees_dir.display().to_string()),
+        );
+        let inputs = Inputs {
+            project: Some(FileInput {
+                path: CONFIG.into(),
+                id: CONFIG.into(),
+                text: yaml,
+            }),
+            ..Inputs::default()
+        };
+        let config = match config_cmd::resolve_inputs(&inputs, Path::new(FIXTURES), Source::Bundled)
+        {
+            Ok(r) => r.config,
+            Err(Failure::Rendered(t) | Failure::Message(t)) => panic!("config: {t}"),
+            Err(Failure::Silent) => panic!("config failed"),
+        };
+        let hub = FakeHub::new();
+        hub.put_file("main", CONFIG, MAIN_YAML).unwrap();
+        hub.set_permission("david", Permission::Write);
+        let orca = FakeOrca::new(&tmp.path().join("orca-bin"));
+        let env = RunEnv {
+            cwd: repo.clone(),
+            home: Some(tmp.path().to_path_buf()),
+            supervisor: PathBuf::from(DEVLORE),
+            content: Source::Bundled,
+            default_cache: None,
+            stop_grace: Duration::from_secs(5),
+            orca: Some(orca.program()),
+        };
+        World {
+            agent: hub.login("agent"),
+            david: hub.login("david"),
+            _hub: hub,
+            tmp,
+            config,
+            env,
+            orca,
+            seen,
+        }
+    }
+
+    fn post_event(&self, forge: &FakeForge, n: u64, kind: EventKind, fields: Value) {
+        let Value::Object(mut fields) = fields else {
+            panic!("fields")
+        };
+        let fields: &mut Map<String, Value> = &mut fields;
+        fields.insert("actor".into(), json!(forge.login()));
+        let event = Event {
+            id: new_event_id(),
+            kind,
+            fields: fields.clone(),
+            body: String::new(),
+        };
+        forge
+            .comment_create(
+                n,
+                &NewComment {
+                    marker: Some(event),
+                    header: None,
+                    body: String::new(),
+                },
+            )
+            .unwrap();
+    }
+
+    /// An issue whose approved spec has `next` ask for the developer.
+    fn approved_issue(&self) -> u64 {
+        let body = "The spec of Export campaign.";
+        let issue = self
+            .agent
+            .issue_create(&NewIssue {
+                title: "Export campaign".into(),
+                body: body.into(),
+                ..NewIssue::default()
+            })
+            .unwrap();
+        let hash = body_hash(body);
+        self.post_event(
+            &self.agent,
+            issue.number,
+            EventKind::ReviewRequest,
+            json!({"hash": hash, "round": 1}),
+        );
+        self.post_event(
+            &self.david,
+            issue.number,
+            EventKind::SpecApproval,
+            json!({"hash": hash, "by": "david"}),
+        );
+        issue.number
+    }
+
+    fn start(&self, n: u64) -> Run {
+        run(run_cmd::start(
+            &self.agent,
+            &self.config,
+            POLICY,
+            &self.env,
+            n,
+            None,
+            None,
+        ))
+    }
+
+    fn status(&self, n: u64) -> String {
+        ok(run_cmd::status(&self.config, &self.env, Some(n))).stdout
+    }
+
+    fn record(&self, n: u64) -> RunRecord {
+        let path = run_cmd::record_path(&self.config, &self.env, n).unwrap();
+        RunRecord::from_json(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn worktree(&self, n: u64, worktrees: &str) -> PathBuf {
+        self.tmp
+            .path()
+            .join(worktrees)
+            .join("app")
+            .join(n.to_string())
+    }
+}
+
+// [#15-AC1]
+#[test]
+fn run_start_with_launcher_auto_opens_an_orca_terminal_and_records_its_id() {
+    let w = World::new("cat > /dev/null", "wt");
+    let n = w.approved_issue();
+    let out = w.start(n);
+    assert_eq!(out.code, 0, "{out:?}");
+    let wt = w.worktree(n, "wt");
+
+    // `auto` asked whether the app answers, then opened a terminal in the
+    // worktree running the agent's command (under devlore's wrapper).
+    let calls = w.orca.calls();
+    assert_eq!(calls[0], ["status", "--json"]);
+    let open = w.orca.calls_to("terminal", "open");
+    assert_eq!(open.len(), 1, "{calls:?}");
+    let args = &open[0];
+    assert_eq!(args[2], "--json");
+    assert_eq!(args[3], format!("--cwd={}", wt.display()));
+    assert_eq!(args[4], format!("--title=#{n} developer · build · fake"));
+    assert_eq!(args[5], "--");
+    assert_eq!(args[6], DEVLORE);
+    assert_eq!(&args[7..10], ["run", "orca-agent", "--request"]);
+    let request = PathBuf::from(&args[10]);
+    assert!(request.exists(), "{request:?}");
+    assert_eq!(args[11], "--");
+    assert!(args[12].ends_with("/agents/fake-agent"), "{args:?}");
+    assert_eq!(args[13], "--headless");
+    // The prompt went into a private request file, never into argv.
+    let mode = fs::metadata(&request).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(!args.iter().any(|a| a.contains("# Developer")), "{args:?}");
+
+    // The run record names the Orca terminal.
+    let record = w.record(n);
+    assert_eq!(record.launcher, "orca");
+    assert_eq!(record.terminal.as_deref(), Some("t-7"));
+    assert!(record.end.is_none());
+    assert!(
+        out.stdout
+            .contains("Run       developer · build · fake  (Orca terminal t-7)"),
+        "{}",
+        out.stdout
+    );
+    // Orca says the terminal runs: the run is live, and a second start is
+    // refused.
+    assert!(w.status(n).contains("  live  "), "{}", w.status(n));
+    let again = w.start(n);
+    assert_eq!(again.code, 1);
+    assert!(again.stderr.contains("refused: a run is live"), "{again:?}");
+    ok(run_cmd::stop(&w.config, &w.env, n));
+}
+
+// [#15-AC2]
+#[test]
+fn an_orca_run_counts_as_live_when_orca_does_not_answer() {
+    let w = World::new("cat > /dev/null", "wt");
+    let n = w.approved_issue();
+    ok(run_cmd::start(
+        &w.agent, &w.config, POLICY, &w.env, n, None, None,
+    ));
+    w.orca.set_mode("silent");
+    let started = Instant::now();
+    let status = w.status(n);
+    // Asked within the 2-second limit, then given up on.
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(status.contains("  live  "), "{status}");
+    assert!(
+        status.contains(&format!("#{n}: counted as live: orca did not answer")),
+        "{status}"
+    );
+    // Not stoppable while Orca can't be asked.
+    let stop = run(run_cmd::stop(&w.config, &w.env, n));
+    assert_eq!(stop.code, 1, "{stop:?}");
+    assert!(stop.stderr.contains("orca did not answer"), "{stop:?}");
+    // And a new start is refused rather than sharing the worktree.
+    assert_eq!(w.start(n).code, 1);
+    w.orca.set_mode("answering");
+    ok(run_cmd::stop(&w.config, &w.env, n));
+}
+
+// [#15-AC3]
+#[test]
+fn run_stop_closes_the_orca_terminal_and_records_stopped_by_user() {
+    let w = World::new("cat > /dev/null", "wt");
+    let n = w.approved_issue();
+    ok(run_cmd::start(
+        &w.agent, &w.config, POLICY, &w.env, n, None, None,
+    ));
+    let out = ok(run_cmd::stop(&w.config, &w.env, n));
+    assert!(out.stdout.contains("stopped by user"), "{}", out.stdout);
+    let close = w.orca.calls_to("terminal", "close");
+    assert_eq!(close, [["terminal", "close", "--json", "--id=t-7"]]);
+    assert_eq!(w.record(n).end.unwrap().outcome, Outcome::StoppedByUser);
+    // Orca now says the terminal is gone; the record says how it ended.
+    w.orca.set_terminal(false, false);
+    let status = w.status(n);
+    assert!(status.contains("  stopped  "), "{status}");
+    assert!(
+        status.contains(&format!("#{n}: stopped by user")),
+        "{status}"
+    );
+}
+
+#[test]
+fn explicit_orca_without_its_app_is_an_error_and_starts_nothing() {
+    let mut w = World::new("cat > /dev/null", "wt");
+    w.config.launcher = Some(devlore_core::config::model::Launcher::Orca);
+    w.orca.set_mode("failing");
+    let n = w.approved_issue();
+    let out = w.start(n);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(
+        out.stderr
+            .contains("launcher: orca, but orca app not running"),
+        "{out:?}"
+    );
+    assert!(w.orca.calls_to("terminal", "open").is_empty());
+    assert!(!w.worktree(n, "wt").exists());
+    // `auto` falls back to the local launcher instead.
+    w.config.launcher = None;
+    let out = w.start(n);
+    assert_eq!(out.code, 0, "{out:?}");
+    assert_eq!(w.record(n).launcher, "local");
+    wait_until(15, "the local run to end", || {
+        w.status(n).contains("  stopped  ")
+    });
+}
+
+/// The agent writes its environment, stdin and arguments, then tries to
+/// record a human's decision without `DEVLORE_RUN`.
+const SNOOP: &str = r#"env > "$SEEN/env"
+cat > "$SEEN/stdin"
+printf '%s\n' "$@" > "$SEEN/args"
+env -u DEVLORE_RUN "$DEVLORE" spec approve 1 --by david > "$SEEN/approve.out" 2>&1
+echo $? > "$SEEN/approve.code"
+touch "$SEEN/done""#;
+
+#[test]
+fn the_orca_agent_gets_its_prompt_on_stdin_no_human_token_and_the_run_marker() {
+    // A worktrees directory whose name a shell would run.
+    let hostile = "wt $(touch PWNED) \"q\" 'x' ;`id`";
+    let w = World::new(SNOOP, hostile);
+    w.orca.run_terminals();
+    let n = w.approved_issue();
+    let out = w.start(n);
+    assert_eq!(out.code, 0, "{out:?}");
+    let wt = w.worktree(n, hostile);
+    // Every argument arrived as one argument, exactly as written.
+    let open = &w.orca.calls_to("terminal", "open")[0];
+    assert_eq!(open[3], format!("--cwd={}", wt.display()));
+    wait_until(20, "the agent to finish", || w.seen.join("done").exists());
+    assert!(
+        !w.tmp.path().join("PWNED").exists() && !wt.join("PWNED").exists(),
+        "nothing ran through a shell"
+    );
+
+    let env = fs::read_to_string(w.seen.join("env")).unwrap();
+    assert!(
+        env.lines()
+            .any(|l| l == format!("DEVLORE_RUN={n}:developer")),
+        "{env}"
+    );
+    // The developer acts as `agent` only: the human's and the reviewer's
+    // tokens are gone, its own is kept.
+    assert!(!env.contains(HUMAN_SECRET), "{env}");
+    assert!(!env.contains(REVIEWER_SECRET), "{env}");
+    assert!(
+        env.lines()
+            .any(|l| l == format!("DEVLORE_TOKEN_AGENT={AGENT_SECRET}")),
+        "{env}"
+    );
+    // The prompt, whole, on stdin; the request file is gone.
+    let stdin = fs::read_to_string(w.seen.join("stdin")).unwrap();
+    assert!(stdin.starts_with("# Developer"), "{stdin}");
+    let last: Value = serde_json::from_str(stdin.lines().last().unwrap()).unwrap();
+    assert_eq!(last["action"], "run-role");
+    assert_eq!(
+        fs::read_to_string(w.seen.join("args")).unwrap(),
+        "--headless\n"
+    );
+    let gitdir = git(&wt, &["rev-parse", "--absolute-git-dir"]);
+    let leftovers: Vec<String> = fs::read_dir(Path::new(&gitdir).join("devlore"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|f| f.starts_with("orca-request-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // The guard still refused the human's decision, with `DEVLORE_RUN`
+    // cleared: the agent's parent is devlore's Orca wrapper.
+    assert_eq!(
+        fs::read_to_string(w.seen.join("approve.code"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    let approve = fs::read_to_string(w.seen.join("approve.out")).unwrap();
+    assert!(
+        approve.contains(devlore_core::run::LAUNCHED_RUN_REFUSAL),
+        "{approve}"
+    );
+
+    // The wrapper recorded its pid and how the run ended: once Orca says
+    // the terminal is gone, the run is stopped with the agent's status.
+    w.orca.set_terminal(false, false);
+    wait_until(10, "the wrapper to record the end", || {
+        w.status(n).contains(&format!("#{n}: exit status 0"))
+    });
+    let record_text = w.status(n);
+    assert!(record_text.contains("  stopped  "), "{record_text}");
+}
+
+#[test]
+fn the_wrapper_refuses_a_request_file_others_could_read_or_a_command_it_doesnt_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = dir.path().join("orca-request-1.json");
+    let body = json!({
+        "worktree": dir.path(), "run_dir": dir.path(), "issue": 1, "role": "developer",
+        "started": "s", "command": ["/bin/echo", "hi"], "prompt": "p",
+        "log": dir.path().join("log"), "env_remove": [], "token_keep": []
+    });
+    fs::write(&request, body.to_string()).unwrap();
+    fs::set_permissions(&request, fs::Permissions::from_mode(0o644)).unwrap();
+    let out = Command::new(DEVLORE)
+        .args(["run", "orca-agent", "--request"])
+        .arg(&request)
+        .args(["--", "/bin/echo", "hi"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not a private file"),
+        "{out:?}"
+    );
+    // Private, but the command after `--` isn't the request's.
+    fs::set_permissions(&request, fs::Permissions::from_mode(0o600)).unwrap();
+    let out = Command::new(DEVLORE)
+        .args(["run", "orca-agent", "--request"])
+        .arg(&request)
+        .args(["--", "/bin/sh", "-c", "touch x"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("is not the run request's"),
+        "{out:?}"
+    );
+    assert!(!dir.path().join("log").exists());
+}

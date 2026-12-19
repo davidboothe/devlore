@@ -287,14 +287,25 @@ fn doctor_with_launcher_auto_and_no_orca_picks_local_and_none() {
         "{text}"
     );
 
-    // With an `orca` on PATH the reason changes, and the pick stays local
-    // (this devlore has no orca launcher yet).
+    // An `orca` that exits 0 but doesn't answer `{"ok": true}`: not
+    // running (issue #15).
     scene.program("orca");
     let text = stdout(&scene.run(&["doctor"]));
     assert!(
-        text.contains(
-            "Launcher    local  (orca CLI found, but this devlore has no orca launcher yet)\n"
-        ),
+        text.contains("Launcher    local  (orca app not running)\n"),
+        "{text}"
+    );
+    // One whose app answers: `auto` picks Orca.
+    let orca = scene.bin().join("orca");
+    fs::write(&orca, "#!/bin/sh\necho '{\"ok\":true}'\n").unwrap();
+    fs::set_permissions(&orca, fs::Permissions::from_mode(0o755)).unwrap();
+    let text = stdout(&scene.run(&["doctor"]));
+    assert!(
+        text.contains("Launcher    orca   (orca app answered)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Presence    orca   (orca app answered)\n"),
         "{text}"
     );
 }

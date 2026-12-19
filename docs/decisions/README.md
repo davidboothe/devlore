@@ -42,3 +42,4 @@ One file per decision: why devlore works the way it does. The design docs in [`.
 | [0028](0028-devlore-launches-agents-orca-optional.md) | devlore launches agents itself; Orca is an optional backend | Accepted |
 | [0029](0029-gitea-assets-branch-via-git.md) | On Gitea, the assets branch's first commit is pushed with git | Accepted |
 | [0030](0030-milestone-branch-sync-through-the-forge.md) | The milestone runner merges the default branch into a milestone branch through the forge, held while an open PR touches the same files | Accepted |
+| [0031](0031-self-update-verifies-dist-artifacts.md) | `self update` installs dist's release archive itself, checksum first, and never runs what it downloads | Proposed |

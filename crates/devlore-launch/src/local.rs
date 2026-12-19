@@ -46,11 +46,11 @@ use std::time::{Duration, Instant};
 
 use devlore_core::run::{LOCAL, Outcome, RunEnd, RunRecord};
 use fs4::FileExt;
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
+use nix::sys::signal::Signal;
 
+use crate::kill::{GroupProof, LeaderMark, signal_group};
 use crate::process::{boot_id, group_alive, now, process_alive, process_info};
-use crate::supervise::{READY, SuperviseRequest, WATCHDOG_GRACE};
+use crate::supervise::{READY, SuperviseRequest, WATCHDOG_ARGS, WATCHDOG_GRACE};
 use crate::{
     LaunchError, Launcher, Liveness, RunRequest, StopResult, Worktree, WorktreeOrigin,
     WorktreeRequest,
@@ -597,6 +597,7 @@ impl Launcher for LocalLauncher {
                 supervisor: None,
                 boot_id: None,
                 leader_start: None,
+                terminal: None,
                 started: run.started.clone(),
                 log: run.log.to_string_lossy().into_owned(),
                 end: None,
@@ -739,7 +740,23 @@ impl Launcher for LocalLauncher {
             matches!(found, Ok(Some((r, g)))
                 if *g == pgid && r.supervisor == record.supervisor && r.started == record.started)
         };
-        let group = Pid::from_raw(i32::try_from(pgid).map_err(|_| other("bad process group"))?);
+        // The record is in the worktree's git directory, where the agent
+        // can write: the group is signalled only while its leader is still
+        // the run's watchdog, started by its supervisor (`signal_group`
+        // checks; a forged id is refused).
+        let proof = GroupProof::Recorded {
+            leader_start: record.leader_start.as_deref(),
+            mark: LeaderMark::Args {
+                args: WATCHDOG_ARGS,
+                parent: record.supervisor,
+            },
+        };
+        let refused = |why: crate::kill::Refused| {
+            other(format!(
+                "the run's process group {pgid} wasn't signalled: {why}; the run still \
+                 counts as live"
+            ))
+        };
         let held = || matches!(try_lock(&path), Lock::Held(_));
         let wait_free = |limit: Duration| {
             let deadline = Instant::now() + limit;
@@ -759,7 +776,10 @@ impl Launcher for LocalLauncher {
             .map_err(|e| other(format!("could not write the stop marker: {e}")))?;
         let mut signalled = false;
         if same(&held_and_signallable(&path)) {
-            let _ = killpg(group, Signal::SIGTERM);
+            if let Err(why) = signal_group(pgid, Signal::SIGTERM, proof) {
+                let _ = fs::remove_file(&marker);
+                return Err(refused(why));
+            }
             signalled = true;
         } else {
             let _ = fs::remove_file(&marker);
@@ -775,7 +795,7 @@ impl Launcher for LocalLauncher {
             return Err(changed_before_signal(worktree));
         };
         if !freed && same(&held_and_signallable(&path)) {
-            let _ = killpg(group, Signal::SIGKILL);
+            signal_group(pgid, Signal::SIGKILL, proof).map_err(refused)?;
             freed = wait_free(Duration::from_secs(5));
         }
         if !freed {

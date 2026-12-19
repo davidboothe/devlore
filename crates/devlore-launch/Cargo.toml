@@ -14,7 +14,10 @@ serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
 fs4.workspace = true
-nix = { version = "0.32", features = ["signal", "process"] }
+nix = { version = "0.32", features = ["signal", "process", "user"] }
+# The Orca wrapper ends its agent's process group when its terminal goes
+# (SIGHUP) or it is told to stop, without `unsafe` code of our own.
+signal-hook = "0.3"
 
 [dev-dependencies]
 tempfile.workspace = true

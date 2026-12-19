@@ -5,12 +5,16 @@
 //! its record lives in the worktree's git directory
 //! (`<gitdir>/devlore/run.json`, [`devlore_core::run::RunRecord`]).
 //!
-//! Only the [`local`] launcher exists so far (`orca` is stage 8). Its runs
-//! live under a `devlore run supervise` process that holds an OS file lock
-//! on the run record for the whole run ([`supervise`]), so a free lock
-//! means the run stopped, and no pid is ever guessed at.
+//! Two launchers: [`local`], whose runs live under a `devlore run
+//! supervise` process that holds an OS file lock on the run record for the
+//! whole run ([`supervise`]), so a free lock means the run stopped, and no
+//! pid is ever guessed at; and [`orca`], which runs the agent in a visible
+//! Orca terminal and asks Orca whether it still runs (issue #15).
+//! [`orca::Launchers`] asks each run's liveness through the launcher that
+//! started it.
 //!
-//! Presence (how a human sees runs) comes with the `orca` backend.
+//! Presence (how a human sees runs: board cards, tabs, unread marks) is
+//! [`orca::Presence`], with `orca` and `none` backends.
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +23,9 @@ use std::path::{Path, PathBuf};
 
 use devlore_core::run::RunRecord;
 
+pub mod kill;
 pub mod local;
+pub mod orca;
 pub mod process;
 pub mod supervise;
 
@@ -124,6 +130,10 @@ pub enum LaunchError {
     /// The agent's program isn't on `PATH` (or isn't an executable file):
     /// nothing was started and no run was recorded.
     MissingProgram { program: String, key: String },
+    /// Orca didn't open a terminal: nothing was started and no run was
+    /// recorded, so a caller under `launcher: auto` may start the run
+    /// locally instead.
+    OrcaUnavailable(String),
     /// Anything else, as one line.
     Other(String),
 }
@@ -138,7 +148,7 @@ impl fmt::Display for LaunchError {
                 f,
                 "`{program}` (from {key}) is not on PATH: install it, or change {key}"
             ),
-            LaunchError::Other(m) => f.write_str(m),
+            LaunchError::OrcaUnavailable(m) | LaunchError::Other(m) => f.write_str(m),
         }
     }
 }

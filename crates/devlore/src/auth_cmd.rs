@@ -331,6 +331,27 @@ pub fn identity_forge(config: &Config, identity: &str) -> Result<Box<dyn Forge>,
     Ok(forge)
 }
 
+/// `identity`'s token, found as [`identity_forge`] finds it, for the one
+/// place devlore hands a token to git (`asset put`'s large-file push). The
+/// caller checks the account with the forge first.
+pub fn identity_token(
+    config: &Config,
+    identity: &str,
+) -> Result<devlore_forge::http::Token, Failure> {
+    let request = request_for(config, identity)?;
+    let sources = Sources {
+        keychain: Keychain::from_env(),
+    };
+    auth::lookup(&request, &sources)
+        .map(|found| found.token)
+        .map_err(|_| {
+            Failure::Message(format!(
+                "no token for identity `{identity}`: run {}",
+                TokenError::hint(identity)
+            ))
+        })
+}
+
 /// Where `name`'s token comes from (`keychain`, `env ...`), never the
 /// token itself; or why there is none.
 pub fn token_source(config: &Config, name: &str) -> Result<String, String> {

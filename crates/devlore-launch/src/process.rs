@@ -33,6 +33,10 @@ pub fn process_alive(pid: u32) -> bool {
 /// never signals. An answer the OS won't give (`EPERM`) counts as alive:
 /// devlore errs towards "still running".
 pub fn group_alive(pgid: u32) -> bool {
+    if pgid <= 1 {
+        // Group 0 is "the caller's own"; 1 is init's: never a run's.
+        return false;
+    }
     if cfg!(target_os = "linux")
         && let Ok(entries) = std::fs::read_dir("/proc")
     {
@@ -74,6 +78,11 @@ pub fn session_id() -> Option<u32> {
     getsid(None)
         .ok()
         .and_then(|sid| u32::try_from(sid.as_raw()).ok())
+}
+
+/// This process's process group id.
+pub fn process_group_id() -> Option<u32> {
+    u32::try_from(nix::unistd::getpgrp().as_raw()).ok()
 }
 
 /// This process's ancestors, parent first, up to (not including) pid 1:

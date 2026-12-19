@@ -34,7 +34,9 @@
 //! `--set 'branches.task_prefix="*"'` or `DEVLORE_CONFIG__X='"*.md"'`.
 
 pub mod diagnostic;
+pub mod diff;
 pub mod json_schema;
+pub mod migrate;
 pub mod model;
 pub mod render;
 pub mod schema;
@@ -169,6 +171,16 @@ pub fn preset_shape() -> Shape {
 /// Resolves config from every layer. Fails with every error found in the
 /// layers, or with the first `extends` error.
 pub fn resolve(inputs: &Inputs, presets: &dyn PresetLoader) -> Result<Resolved, ConfigError> {
+    resolve_with_defaults(inputs, presets, DEFAULTS)
+}
+
+/// [`resolve`] with `defaults` as the built-in defaults in place of
+/// [`DEFAULTS`]: an earlier release's, for `config diff --since`.
+pub fn resolve_with_defaults(
+    inputs: &Inputs,
+    presets: &dyn PresetLoader,
+    defaults: &str,
+) -> Result<Resolved, ConfigError> {
     let shape = Config::shape();
     let preset_shape = preset_shape();
     let mut errors = Vec::new();
@@ -201,7 +213,7 @@ pub fn resolve(inputs: &Inputs, presets: &dyn PresetLoader) -> Result<Resolved, 
     let defaults = parse_layer(Source {
         layer: Layer::Default,
         kind: SourceKind::Builtin,
-        text: DEFAULTS.to_string(),
+        text: defaults.to_string(),
     });
     let project = inputs
         .project

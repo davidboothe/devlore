@@ -933,7 +933,8 @@ mod tests {
         assert_eq!(own.who, identity("reviewer"));
     }
 
-    // [#9-AC12]
+    // Hardening (ADR 0006: agents never act as the human), not one of
+    // issue #9's ACs: AC12 is the lookup order. No AC of #9 covers it.
     #[test]
     fn identities_reading_an_alias_of_the_humans_token_file_are_refused() {
         let dir = tempfile::tempdir().unwrap();

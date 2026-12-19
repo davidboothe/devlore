@@ -1607,6 +1607,7 @@ fn reply_script(parent: Value, thread: Value) -> Arc<ScriptedTransport> {
 
 const REPLIES: &str = "/api/v1/repos/o/r/pulls/3/comments/8/replies";
 
+// [#9-AC10]
 #[test]
 fn review_reply_uses_the_native_endpoint_whatever_line_the_parent_is_on() {
     // The parent is on the old side now (its line shifted out of the new
@@ -2707,6 +2708,71 @@ fn a_fork_pr_from_a_branch_named_main_is_never_the_sync_pr() {
             .branch_merge("milestone/v1", "main", "abc", "Merge main")
             .unwrap(),
         BranchMerge::Merged { sha: "fff".into() }
+    );
+    script.assert_done();
+}
+
+#[test]
+fn file_create_posts_only_and_a_taken_path_is_none_with_an_encoded_link() {
+    let script = Arc::new(ScriptedTransport::new());
+    let written = json!({ "content": { "sha": "b2" }, "commit": { "sha": SHA } });
+    script
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/contents/issues/4/qa/a%20b.png",
+            Reply::json(201, written),
+        )
+        .expect(
+            Method::Post,
+            "/api/v1/repos/o/r/contents/issues/4/qa/a%20b.png",
+            Reply::json(422, json!({ "message": "repository file already exists" })),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/contents/issues/4/qa/a%20b.png?ref=devlore-assets",
+            Reply::json(200, json!({ "type": "file", "sha": "b2" })),
+        );
+    let f = forge(&script);
+    let url = f
+        .file_create("devlore-assets", "issues/4/qa/a b.png", &[0xff, 0], "add")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        url.url,
+        "http://gitea.test/o/r/raw/branch/devlore-assets/issues/4/qa/a%20b.png"
+    );
+    assert_eq!(sent_json(&script, 0)["content"], "/wA=");
+    // Someone else's file there: never replaced (no PUT).
+    assert_eq!(
+        f.file_create("devlore-assets", "issues/4/qa/a b.png", b"x", "again")
+            .unwrap(),
+        None
+    );
+    script.assert_done();
+}
+
+#[test]
+fn file_bytes_reads_the_raw_endpoint() {
+    let script = Arc::new(ScriptedTransport::new());
+    script
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/raw/issues/4/qa/a.png?ref=devlore-assets",
+            Reply::text(200, "\u{1}png"),
+        )
+        .expect(
+            Method::Get,
+            "/api/v1/repos/o/r/raw/issues/4/qa/b.png?ref=devlore-assets",
+            Reply::json(404, json!({ "message": "not found" })),
+        );
+    let f = forge(&script);
+    assert_eq!(
+        f.file_bytes("devlore-assets", "issues/4/qa/a.png").unwrap(),
+        Some(b"\x01png".to_vec())
+    );
+    assert_eq!(
+        f.file_bytes("devlore-assets", "issues/4/qa/b.png").unwrap(),
+        None
     );
     script.assert_done();
 }

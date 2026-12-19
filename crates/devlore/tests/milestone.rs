@@ -19,6 +19,10 @@
 
 #![cfg(debug_assertions)]
 
+#[path = "support/no_orca.rs"]
+mod no_orca;
+#[path = "support/signal.rs"]
+mod signal;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -101,6 +105,8 @@ fn personal_yaml(agent_env: &str) -> String {
 roles:
 {roles}agents:
 {agents}paths: {{ worktrees: ~/wt, cache: ~/cache }}
+launcher: local
+presence: none
 "
     )
 }
@@ -176,7 +182,7 @@ impl Setup {
         git(&repo, &["commit", "--quiet", "-m", "init"]);
 
         let bin = Path::new(DEVLORE).parent().unwrap();
-        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = no_orca::path();
         let path = std::env::join_paths(
             std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&path)),
         )
@@ -220,6 +226,8 @@ impl Setup {
             content: Source::Bundled,
             default_cache: None,
             stop_grace: Duration::from_secs(5),
+            orca: None,
+            tokens: None,
         };
 
         let hub = FakeHub::new();
@@ -1237,6 +1245,7 @@ fn a_runner_killed_after_one_start_is_picked_up_by_a_new_runner_that_starts_only
     success(s.deps(json!([])));
     // A runner process dies right after its first start, mid-tick.
     let out = Command::new(DEVLORE)
+        .env("PATH", no_orca::path())
         .args(["milestone", "run", M, "--once"])
         .current_dir(s.repo())
         .env("HOME", s.home())
@@ -1353,6 +1362,7 @@ fn ctrl_c_ends_the_runner_process_after_its_tick() {
     s.start();
     success(s.deps(json!([])));
     let mut child = Command::new(DEVLORE)
+        .env("PATH", no_orca::path())
         .args(["milestone", "run", M])
         .current_dir(s.repo())
         .env("HOME", s.home())
@@ -1383,10 +1393,7 @@ fn ctrl_c_ends_the_runner_process_after_its_tick() {
     }
     let status = s.status();
     assert!(status.contains("Next tick in "), "{status}");
-    Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()
-        .unwrap();
+    assert!(signal::kill_pid("INT", child.id()));
     let deadline = Instant::now() + Duration::from_secs(10);
     let code = loop {
         if let Some(code) = child.try_wait().unwrap() {
@@ -1427,6 +1434,7 @@ fn start_and_configure_are_refused_in_a_launched_run_and_deps_submit_is_not() {
     fs::write(s.dir.path().join("deps.json"), "{\"edges\": []}").unwrap();
     let run = |args: &[&str]| {
         Command::new(DEVLORE)
+            .env("PATH", no_orca::path())
             .args(args)
             .current_dir(s.repo())
             .env("HOME", s.home())

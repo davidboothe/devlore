@@ -463,3 +463,10 @@ fn gitea_branch_merge_keeps_a_branch_up_to_date() {
     contract::require_live(LIVE);
     contract::branch_merge_keeps_a_branch_up_to_date(&GiteaFixture::live());
 }
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITEA=1 and run with --ignored"]
+fn gitea_file_create_never_replaces() {
+    contract::require_live(LIVE);
+    contract::file_create_never_replaces(&GiteaFixture::live());
+}

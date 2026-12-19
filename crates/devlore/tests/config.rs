@@ -1,6 +1,8 @@
 //! `cli` tests for issue #8's config commands: the built binary run as a
 //! subprocess against fixture projects in a temporary directory.
 
+#[path = "support/no_orca.rs"]
+mod no_orca;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -69,6 +71,7 @@ impl Scene {
     /// from the real environment.
     fn devlore(&self) -> Command {
         let mut cmd = Command::cargo_bin("devlore").unwrap();
+        cmd.env("PATH", no_orca::path());
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("DEVLORE_") {
                 cmd.env_remove(&key);

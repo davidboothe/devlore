@@ -295,10 +295,28 @@ impl Gathered {
 /// is configured.
 fn web(config: &Config) -> Option<(ForgeKind, String)> {
     let t = ForgeTarget::from_config(config).ok()?;
-    Some((t.kind, format!("{}/{}/{}", t.url, t.owner, t.repo)))
+    Some((
+        t.kind,
+        format!("{}/{}/{}", without_userinfo(&t.url), t.owner, t.repo),
+    ))
 }
 
-fn issue_url(config: &Config, n: u64) -> String {
+/// `url` without any `user:password@` before its host: links devlore
+/// prints, logs or hands to Orca never carry credentials a `forge.url`
+/// embeds.
+pub(crate) fn without_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    match authority.rfind('@') {
+        Some(at) => format!("{scheme}://{}{tail}", &authority[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
+pub(crate) fn issue_url(config: &Config, n: u64) -> String {
     match web(config) {
         Some((_, base)) => format!("{base}/issues/{n}"),
         None => format!("#{n}"),
@@ -647,8 +665,30 @@ pub fn sync_stage_labels(
     forge.issue_labels(n, &[add.as_str()], &remove)
 }
 
+/// The stage an issue's labels show (before devlore syncs them).
+fn labelled_stage(labels: &[String]) -> Option<Stage> {
+    Stage::ALL
+        .iter()
+        .copied()
+        .find(|s| labels.contains(&s.label()))
+}
+
+/// Tells presence (fire-and-forget) when issue `g`'s stage moved.
+fn stage_changed(config: &Config, g: &Gathered, from: Option<Stage>, to: Stage) {
+    if from == Some(to) {
+        return;
+    }
+    crate::presence::notify(crate::presence::Event::Stage {
+        issue: g.issue.number,
+        from,
+        to,
+        pr_url: g.pr.as_ref().map(|p| pr_url(config, p.number)),
+    });
+}
+
 /// After a write: regathers, syncs the stage label (a failure is a
-/// warning), and returns the lines `stage <x>` and `Next: …`.
+/// warning), tells presence when the stage moved, and returns the lines
+/// `stage <x>` and `Next: …`.
 fn settle(
     agent: &dyn Forge,
     config: &Config,
@@ -659,11 +699,13 @@ fn settle(
     let g = gather(agent, config, policy, n)?;
     let ctx = g.ctx(config);
     let stage = stage(&ctx);
+    let before = labelled_stage(&g.issue.labels);
     if let Err(err) = sync_stage_labels(agent, config, n, stage) {
         stderr.push_str(&format!(
             "warning: could not set the stage label on #{n} ({err}); it is only a projection\n"
         ));
     }
+    stage_changed(config, &g, before, stage);
     Ok(format!("stage {stage}\nNext: {}\n", next(&ctx).describe()))
 }
 
@@ -1675,6 +1717,7 @@ pub fn stage_set(
         }
     };
     sync_stage_labels(agent, config, n, target).map_err(forge_err)?;
+    stage_changed(config, &g, labelled_stage(&g.issue.labels), target);
     let mut stdout = format!("#{n} is now in stage {target} (was {current}).\n");
     for g in &passed {
         stdout.push_str(&format!("  ✓ {}: {}\n", g.guard, g.detail));
@@ -1858,6 +1901,25 @@ pub fn close_issue(
 
 #[cfg(test)]
 mod tests {
+    // CodeRabbit review: no credentials in the links presence sends Orca.
+    #[test]
+    fn links_never_carry_the_credentials_a_forge_url_embeds() {
+        use super::without_userinfo;
+        assert_eq!(
+            without_userinfo("https://bot:s3cret@git.example.com/acme/app"),
+            "https://git.example.com/acme/app"
+        );
+        assert_eq!(
+            without_userinfo("https://tok@git.example.com:3000"),
+            "https://git.example.com:3000"
+        );
+        assert_eq!(
+            without_userinfo("https://git.example.com/a@b"),
+            "https://git.example.com/a@b"
+        );
+        assert_eq!(without_userinfo("https://github.com"), "https://github.com");
+    }
+
     use super::*;
 
     #[test]

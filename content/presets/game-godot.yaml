@@ -1,0 +1,11 @@
+# Bundled preset: game-godot. A Godot 4 game, tested with GUT run headless.
+# Spec types (`mechanic`, `feature`, `bug`) and AC levels (unit /
+# integration / playtest / perf) come from `game` (and through it, `base`);
+# this preset adds the project commands.
+name: game-godot
+extends: game
+
+commands:
+  install: godot --headless --import
+  verify: godot --headless -s addons/gut/gut_cmdln.gd -gexit
+  dev: godot --editor

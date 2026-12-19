@@ -8,6 +8,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/no_orca.rs"]
+mod no_orca;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -71,6 +73,7 @@ impl Repo {
 
     fn devlore(&self) -> Command {
         let mut cmd = Command::cargo_bin("devlore").unwrap();
+        cmd.env("PATH", no_orca::path());
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("DEVLORE_") {
                 cmd.env_remove(&key);

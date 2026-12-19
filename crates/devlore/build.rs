@@ -23,6 +23,10 @@ fn main() {
         _ => "unknown commit".to_string(),
     };
     println!("cargo:rustc-env=DEVLORE_BUILD_INFO={info}");
+    // The target triple, for `devlore self update`: which release archive
+    // fits this binary.
+    let target = std::env::var("TARGET").unwrap_or_default();
+    println!("cargo:rustc-env=DEVLORE_TARGET={target}");
 
     watch_git_head(&manifest_dir);
 }

@@ -1,5 +1,7 @@
 //! `cli` tests for issue #7: the built binary run as a subprocess.
 
+#[path = "support/no_orca.rs"]
+mod no_orca;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 
@@ -11,6 +13,7 @@ const HELLO_SKILL: &str = include_str!("../../../content/skills/hello/SKILL.md")
 /// doesn't leak into its output.
 fn devlore() -> Command {
     let mut cmd = Command::cargo_bin("devlore").unwrap();
+    cmd.env("PATH", no_orca::path());
     cmd.env_remove("DEVLORE_CONTENT_DIR")
         .env_remove("CLICOLOR_FORCE")
         .env("NO_COLOR", "1");

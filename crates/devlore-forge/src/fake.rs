@@ -606,6 +606,15 @@ impl FakeHub {
         Ok(sha)
     }
 
+    /// The bytes of `path` on `branch`, whatever they are (tests).
+    pub fn file_bytes(&self, branch: &str, path: &str) -> Option<Vec<u8>> {
+        let w = self.lock();
+        w.branches
+            .get(branch)
+            .and_then(|b| b.files.get(path))
+            .map(|s| load(s))
+    }
+
     /// Deletes `path` from `branch` (a commit), returning the new head SHA.
     /// Deleting a missing file is `NotFound`.
     pub fn delete_file(&self, branch: &str, path: &str) -> Result<String> {
@@ -1095,6 +1104,56 @@ fn to_comment(c: &CommentRec) -> Comment {
     }
 }
 
+/// How the fake keeps a file that isn't UTF-8 text: this prefix (which no
+/// text file starts with) and the bytes in base64, so every file stays a
+/// string in the state file and `file_get` refuses it as a real forge
+/// does.
+const BINARY: &str = "\u{0}devlore-fake-binary:";
+
+/// A file's bytes as the fake keeps them.
+fn store(bytes: &[u8]) -> String {
+    use base64::Engine;
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !text.starts_with(BINARY) => text.to_string(),
+        _ => format!(
+            "{BINARY}{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        ),
+    }
+}
+
+/// A file's bytes from how the fake keeps them.
+fn load(stored: &str) -> Vec<u8> {
+    use base64::Engine;
+    match stored.strip_prefix(BINARY) {
+        Some(b64) => base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap_or_default(),
+        None => stored.as_bytes().to_vec(),
+    }
+}
+
+/// The fake's link for a file, every path segment percent-encoded.
+fn fake_link(branch: &str, path: &str) -> String {
+    let enc = |p: &str| {
+        p.split('/')
+            .map(|seg| {
+                seg.bytes()
+                    .map(|b| {
+                        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                            (b as char).to_string()
+                        } else {
+                            format!("%{b:02X}")
+                        }
+                    })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    format!("fake://raw/{}/{}", enc(branch), enc(path))
+}
+
 impl Forge for FakeForge {
     fn capabilities(&self) -> Capabilities {
         self.hub.capabilities
@@ -1529,8 +1588,11 @@ impl Forge for FakeForge {
         let Some(b) = w.branches.get(branch) else {
             return Ok(None);
         };
-        if b.files.contains_key(path) {
-            return Ok(b.files.get(path).cloned());
+        if let Some(stored) = b.files.get(path) {
+            if stored.starts_with(BINARY) {
+                return Err(ForgeError::decode(format!("`{path}` is not UTF-8 text")));
+            }
+            return Ok(Some(stored.clone()));
         }
         let dir = format!("{path}/");
         if b.files.keys().any(|f| f.starts_with(&dir)) {
@@ -1544,13 +1606,53 @@ impl Forge for FakeForge {
     fn file_put(&self, branch: &str, path: &str, bytes: &[u8], message: &str) -> Result<FileUrl> {
         crate::contents::request_path(branch, path, |s| s.to_string())?;
         let _ = message;
-        let text = String::from_utf8(bytes.to_vec())
-            .map_err(|_| ForgeError::invalid("the fake forge stores UTF-8 text only"))?;
-        let commit = self.hub.put_file(branch, path, &text)?;
+        let commit = self.hub.put_file(branch, path, &store(bytes))?;
         Ok(FileUrl {
-            url: format!("fake://raw/{branch}/{path}"),
+            url: fake_link(branch, path),
             commit,
         })
+    }
+
+    fn file_create(
+        &self,
+        branch: &str,
+        path: &str,
+        bytes: &[u8],
+        message: &str,
+    ) -> Result<Option<FileUrl>> {
+        crate::contents::request_path(branch, path, |s| s.to_string())?;
+        let _ = message;
+        // Checked and written under one lock, as the forges do it.
+        let mut w = self.lock();
+        let b = w
+            .branches
+            .get(branch)
+            .ok_or_else(|| ForgeError::not_found(format!("branch `{branch}`")))?;
+        if b.files.contains_key(path) {
+            return Ok(None);
+        }
+        let dir = format!("{path}/");
+        if b.files.keys().any(|f| f.starts_with(&dir)) {
+            return Err(ForgeError::invalid(format!(
+                "`{path}` is a directory, not a file"
+            )));
+        }
+        let mut files = b.files.clone();
+        files.insert(path.to_string(), store(bytes));
+        let commit = w.advance(branch, files, BTreeSet::from([path.to_string()]));
+        Ok(Some(FileUrl {
+            url: fake_link(branch, path),
+            commit,
+        }))
+    }
+
+    fn file_bytes(&self, branch: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        crate::contents::request_path(branch, path, |s| s.to_string())?;
+        let w = self.lock();
+        Ok(w.branches
+            .get(branch)
+            .and_then(|b| b.files.get(path))
+            .map(|stored| load(stored)))
     }
 
     fn compare(&self, base: &str, head: &str) -> Result<Compare> {
@@ -1678,10 +1780,7 @@ impl Forge for FakeForge {
                 let mut texts = BTreeMap::new();
                 for (path, bytes) in files {
                     crate::contents::request_path(name, path, |s| s.to_string())?;
-                    let text = String::from_utf8(bytes.clone()).map_err(|_| {
-                        ForgeError::invalid("the fake forge stores UTF-8 text only")
-                    })?;
-                    texts.insert(path.clone(), text);
+                    texts.insert(path.clone(), store(bytes));
                 }
                 let changed = texts.keys().cloned().collect();
                 let sha = w.commit(Vec::new(), texts.clone(), changed);

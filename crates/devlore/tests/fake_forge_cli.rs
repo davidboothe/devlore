@@ -9,6 +9,8 @@
 
 #![cfg(debug_assertions)]
 
+#[path = "support/no_orca.rs"]
+mod no_orca;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -75,6 +77,7 @@ impl Setup {
     /// `devlore` in the project, on the fake forge, with no token anywhere.
     fn devlore(&self) -> Command {
         let mut cmd = Command::cargo_bin("devlore").unwrap();
+        cmd.env("PATH", no_orca::path());
         for (key, _) in std::env::vars_os() {
             let text = key.to_string_lossy();
             if text.starts_with("DEVLORE_") || text.to_lowercase().ends_with("_proxy") {

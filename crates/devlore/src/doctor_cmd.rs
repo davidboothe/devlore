@@ -25,7 +25,7 @@ use std::path::Path;
 use devlore_core::config::Config;
 use devlore_core::config::model::Via;
 use devlore_core::install;
-use devlore_core::run::{pick_launcher, pick_presence};
+use devlore_core::run::{OrcaState, pick_launcher, pick_presence};
 use devlore_forge::{Forge, IssueQuery, IssueState};
 
 use crate::build_cmd::{self, PolicyFn};
@@ -61,6 +61,11 @@ pub struct DoctorInput<'a> {
     pub policy: PolicyFn<'a>,
     /// Whether a program is on `PATH`.
     pub on_path: &'a dyn Fn(&str) -> bool,
+    /// Whether the `orca` CLI is on `PATH` and its app answers.
+    pub orca: OrcaState,
+    /// The last presence call that failed, as `presence` recorded it
+    /// (`crate::presence::last_failure`), if any.
+    pub presence_failure: Option<String>,
 }
 
 /// `devlore doctor`.
@@ -201,9 +206,8 @@ pub fn doctor(input: DoctorInput<'_>) -> Result<Output, Failure> {
     }
 
     // Launcher and presence.
-    let orca = (input.on_path)("orca");
-    let launcher = pick_launcher(config.and_then(|c| c.launcher), orca);
-    let presence = pick_presence(config.and_then(|c| c.presence), orca);
+    let launcher = pick_launcher(config.and_then(|c| c.launcher), input.orca);
+    let presence = pick_presence(config.and_then(|c| c.presence), input.orca);
     for (label, picked) in [("Launcher", launcher), ("Presence", presence)] {
         if picked.unusable {
             r.row(
@@ -212,6 +216,16 @@ pub fn doctor(input: DoctorInput<'_>) -> Result<Output, Failure> {
             );
         } else {
             r.plain(label, &format!("{:<5}  ({})", picked.name, picked.reason));
+        }
+        // Presence is fire-and-forget: a failure never failed a command,
+        // so doctor is where it shows.
+        if label == "Presence"
+            && let Some(failure) = &input.presence_failure
+        {
+            r.row(
+                "",
+                &[(Mark::Warn, format!("last presence call failed: {failure}"))],
+            );
         }
     }
 

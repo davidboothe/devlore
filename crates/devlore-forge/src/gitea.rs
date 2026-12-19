@@ -166,6 +166,19 @@ impl GiteaForge {
         base.strip_suffix("/api/v1").unwrap_or(base).to_string()
     }
 
+    /// A file's raw link (forge.md, "Assets"), every segment encoded.
+    fn raw_link(&self, branch: &str, path: &str) -> String {
+        let segs = |p: &str| p.split('/').map(enc).collect::<Vec<_>>().join("/");
+        format!(
+            "{}/{}/{}/raw/branch/{}/{}",
+            self.web_url(),
+            enc(&self.owner),
+            enc(&self.repo),
+            segs(branch),
+            segs(path)
+        )
+    }
+
     /// `/repos/{owner}/{repo}{rest}`.
     fn path(&self, rest: &str) -> String {
         format!("/repos/{}/{}{rest}", enc(&self.owner), enc(&self.repo))
@@ -1296,16 +1309,56 @@ impl Forge for GiteaForge {
         };
         let written: RawFileWritten = self.http.send_json(method, &self.path(&file), &body)?;
         Ok(FileUrl {
-            url: format!(
-                "{}/{}/{}/raw/branch/{}/{}",
-                self.web_url(),
-                self.owner,
-                self.repo,
-                branch,
-                path
-            ),
+            url: self.raw_link(branch, path),
             commit: written.commit.sha,
         })
+    }
+
+    /// `POST /contents/{path}`, which Gitea answers 422 when the file
+    /// exists: never a PUT, so a file another writer created a moment ago
+    /// is never replaced.
+    fn file_create(
+        &self,
+        branch: &str,
+        path: &str,
+        bytes: &[u8],
+        message: &str,
+    ) -> Result<Option<FileUrl>> {
+        let rest = crate::contents::request_path(branch, path, enc)?;
+        let file = rest.split('?').next().unwrap_or(&rest).to_string();
+        let body = json!({
+            "content": base64::engine::general_purpose::STANDARD.encode(bytes),
+            "message": message,
+            "branch": branch,
+        });
+        match self
+            .http
+            .send_json::<RawFileWritten>(Method::Post, &self.path(&file), &body)
+        {
+            Ok(written) => Ok(Some(FileUrl {
+                url: self.raw_link(branch, path),
+                commit: written.commit.sha,
+            })),
+            Err(ForgeError::Rejected { status: 422, .. }) if self.get::<Value>(&rest).is_ok() => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `GET /raw/{path}?ref={branch}`: the bytes as they are.
+    fn file_bytes(&self, branch: &str, path: &str) -> Result<Option<Vec<u8>>> {
+        let rest = crate::contents::request_path(branch, path, enc)?;
+        let raw = rest.replacen("/contents/", "/raw/", 1);
+        let request = self
+            .http
+            .request(Method::Get, &self.path(&raw))
+            .idempotent();
+        match self.http.send(request) {
+            Ok(response) => Ok(Some(response.body)),
+            Err(ForgeError::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn compare(&self, base: &str, head: &str) -> Result<Compare> {

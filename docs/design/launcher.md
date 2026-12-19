@@ -1,17 +1,19 @@
 # Launcher
 
-How devlore starts an agent in an issue's worktree, knows whether it is still running, and stops it (decision [0028](../decisions/0028-devlore-launches-agents-orca-optional.md), issue #12). Only the `local` launcher exists so far. The `orca` launcher comes later.
+How devlore starts an agent in an issue's worktree, knows whether it is still running, and stops it (decision [0028](../decisions/0028-devlore-launches-agents-orca-optional.md), issue #12), and how a human sees it (presence). Two launchers exist: `local` (issue #12) and `orca` (issue #15, [below](#the-orca-launcher-and-presence)).
 
 ## The `Launcher` trait
 
 `crates/devlore-launch` has four operations:
 
-| Operation | `local` does |
-| --- | --- |
-| Prepare a worktree | `git worktree add` at `<paths.worktrees>/<repo>/<issue>`, or reuses the worktree that is already there, uncommitted files included |
-| Start a run | Spawns `devlore run supervise`, which starts the agent's headless command in the worktree. Returns once the run is live, and never waits for the agent |
-| Check liveness | Tries the run record's file lock |
-| Stop a run | SIGTERM to the run's process group, a bounded wait, then SIGKILL |
+| Operation | `local` does | `orca` does |
+| --- | --- | --- |
+| Prepare a worktree | `git worktree add` at `<paths.worktrees>/<repo>/<issue>`, or reuses the worktree that is already there, uncommitted files included | The same, with git |
+| Start a run | Spawns `devlore run supervise`, which starts the agent's headless command in the worktree. Returns once the run is live, and never waits for the agent | Opens an Orca terminal in the worktree running `devlore run orca-agent`, which starts the agent's command |
+| Check liveness | Tries the run record's file lock | Asks Orca whether the recorded terminal exists and its agent runs |
+| Stop a run | SIGTERM to the run's process group, a bounded wait, then SIGKILL | Asks Orca to close the terminal |
+
+A run is always looked at and stopped through the launcher its record names (`launcher` in `run.json`), whichever launcher new runs start through.
 
 The pure parts are in `devlore_core::run`: paths, branch names, the run record, the prompt, and which environment variables an agent must not inherit.
 
@@ -114,6 +116,72 @@ The binary makes the check in `main`, for those commands, before it calls them; 
 
 This is hardening against an agent that a prompt injection (text in an issue, a PR or a file) or plain confusion talks into "approving", not a security boundary. A same-user process set on evading it can detach from the supervisor (a daemon in a session of its own) and drop the variable, or read the human's token itself. The real boundary is the human's own approval on the forge, with branch protection requiring it: `devlore forge protect` ([forge.md](forge.md#native-protection-as-a-backstop), which also lists what protection can't stop on each forge).
 
+## The orca launcher and presence
+
+Issue #15; ADR 0028. Both are optional: devlore works fully without Orca.
+
+### Picking backends
+
+`launcher` and `presence` are personal settings, `auto` by default. `auto` picks `orca` (for both) when an `orca` CLI is on `PATH` and its app answers `orca status` with `{"ok": true}` within 2 seconds (an `orca` that exits 0 with anything else hasn't answered); otherwise `local` and `none`, with the reason `doctor` shows: `orca CLI not on PATH` or `orca app not running`. `launcher: orca` (or `presence: orca`) set explicitly when Orca isn't there is an error naming why: `run start` refuses, and `doctor` marks the row failed. Under `auto`, when Orca answers but then opens no terminal, the run may start with the `local` launcher instead (with a warning on stderr), but only when no agent can be running in an Orca terminal: either the `orca` program couldn't be run at all (nothing reached Orca), or devlore withdrew the run's request before any wrapper claimed it (below). Otherwise (a timeout, an answer without a terminal id, after the request was claimed) `run start` fails and records the run without a terminal id, so it counts as live until devlore can tell. Only `run start` (and the milestone runner) asks Orca whether it answers; reading or stopping a run only needs the CLI on `PATH`.
+
+### The orca CLI (an assumption)
+
+Orca's CLI isn't documented anywhere devlore's authors could read, so devlore assumes the small interface below, and builds every `orca` command line in one place (`devlore_launch::orca::OrcaCli`), so it can be adapted when the real interface is known. Each call passes `--json` and expects one JSON object on stdout and exit status 0; anything else is a failure. Every value goes as `--key=value`, so none can be read as an option, and a terminal's command is passed as separate arguments after `--`, never as a shell string.
+
+| Call | Answer |
+| --- | --- |
+| `orca status --json` | `{"ok": true}` |
+| `orca terminal open --json --cwd=<dir> --title=<t> -- <argv…>` | `{"terminal": "<id>"}` |
+| `orca terminal show --json --id=<id>` | `{"exists": bool, "running": bool}` |
+| `orca terminal close --json --id=<id>` | `{}` |
+| `orca card move --json --repo=<orca.repo> --issue=<n> --column=<c>` | `{}` |
+| `orca tab open --json --repo=<orca.repo> --url=<url>` | `{}` |
+| `orca card unread --json --repo=<orca.repo> --issue=<n>` | `{}` |
+
+The CLI runs with a short allowlist of environment variables (`PATH`, `HOME`, `USER`, locale, `TMPDIR`, display and session-bus variables): no token of any kind reaches it. A question (`status`, `terminal show`) that hasn't finished in 2 seconds, or an action in 10, is killed with its process group and counts as "Orca did not answer".
+
+### Orca runs
+
+`run start` through Orca writes the run's request (prompt, agent command, environment changes, log path) to a new file in the worktree's git directory, `<gitdir>/devlore/orca-request-<stamp>.json`, created exclusively with mode 0600, and opens a terminal running:
+
+```
+devlore run orca-agent --request <file> -- <agent command…>
+```
+
+The agent's command is repeated after `--` so the terminal shows what runs; the wrapper refuses to start if it isn't the request's. **Claiming.** Before it uses the request, the wrapper renames it atomically to `orca-claimed-<stamp>.json`; when Orca doesn't confirm the terminal, `run start` deletes the request, and it falls back to `local` only if that delete succeeds. Exactly one of them wins: a claimed request can't be withdrawn, and a withdrawn one can't be claimed, so a terminal Orca opens late starts no agent. The wrapper:
+
+- opens the request without following a link and checks it on the open handle (a regular file of this user's, mode 0600) before reading it from that handle, and deletes it once it has started cleanly, so the prompt never passes through Orca, a shell or a command line;
+- removes the same variables the local supervisor removes (`agent_env_removals`), every `DEVLORE_TOKEN_*`, and every token variable the role's identities read (`DEVLORE_TOKEN_<ID>`, `auth.<id>.env`), because the terminal inherits Orca's environment, not devlore's, and Orca may have been started from a shell holding the human's token (`GH_TOKEN`, say). It drops them from its own process too: while any is set, it starts itself again in place (same pid) without them, so an agent reading its parent's environment finds none. It then gives the agent only the values devlore itself holds for the kept variables, which `run start` puts in the request (a variable devlore has no value for stays unset): a token value never comes from Orca's environment. The request file carries those values: it is created new with mode 0600 in the worktree's git directory, opened without following links, and deleted as the wrapper claims it, before the agent starts. It sets `DEVLORE_RUN=<issue>:<role>`;
+- starts the agent in the worktree, as the leader of a process group of its own, with the prompt on stdin, and copies its output to the terminal and to the run's log (mode 0600). Since the terminal's SIGHUP doesn't reach that group, the wrapper passes it on: on SIGHUP, SIGTERM or SIGINT it ends the agent's group (SIGTERM, 2 seconds, SIGKILL), and when the agent exits it ends whatever the agent left in its group before recording the end. A SIGKILLed wrapper can't do this, and `PR_SET_PDEATHSIG` would need `unsafe` code, which the crate forbids, so liveness covers that case (below);
+- records its pid and the agent's process group and start time (`orca-agent.pid`) and, when the agent exits, how it ended (`orca-end.json`), next to the run record.
+
+`run start` writes the run record, without a terminal id (which reads as live), before it asks Orca for the terminal, so no agent ever runs without a record; once Orca answers, it rewrites the record with the terminal's id (`"terminal": "t-7"`), and removes it when nothing was started. The record has `"launcher": "orca"`. The wrapper's pid stands as the run's `supervisor` once it has started.
+
+**Terminals devlore opened.** The run record and `orca-agent.pid` are in the worktree's git directory, where the agent can write. So `run start` also registers each terminal it opens outside the worktree, in `$XDG_CACHE_HOME/devlore/orca-terminals/` (else `~/.cache/devlore/orca-terminals/`; one file per terminal, named by the id in hex, holding the run's directory and start time), and `run stop` closes only a terminal registered for that run: a forged id in `run.json` never closes someone else's terminal. An unregistered terminal is left open (the agent's group is still ended). Every process-group signal goes through one checked helper (`devlore_launch::kill`): it refuses group 0 or 1 and devlore's own group and session, and a group named by a file only while its leader is the recorded process (its start time) and carries devlore's mark (`DEVLORE_RUN` for an Orca agent; the watchdog's command line under its supervisor for a local run).
+
+| Orca says | The run is |
+| --- | --- |
+| the terminal exists and its agent runs | live |
+| the terminal is gone, or its agent has ended, and the agent's process group (recorded by the wrapper, its leader's start time checked) has no running member | stopped (with how it ended, when the wrapper or `run stop` recorded it) |
+| the terminal is gone (or the record has an end), but the agent's process group still runs | live (`its Orca terminal or wrapper is gone, but its agent's process group still runs`); `run stop` ends the group |
+| the record has no terminal id (Orca never confirmed it) | live, with the reason, until the wrapper records how the run ended |
+| nothing within 2 seconds, or an error | live, with the reason (`orca did not answer`) |
+| (no `orca` on `PATH`) | stopped if the record has an end, else live, with the reason |
+
+`run stop` asks Orca to close the terminal (only when Orca says it is live, and only a terminal devlore registered for this run). Closing it needn't end the agent, which leads a process group of its own, so `run stop` then signals that group as the local launcher does: SIGTERM, a wait (`stop_grace`), SIGKILL, checking first that the group's leader is the process the wrapper recorded (its start time). Only once the group is gone does it record `stopped by user`; a group that survives SIGKILL leaves the run live, and `run stop` says so. The terminal's own shell, which is Orca's, may still hold tokens Orca was started with: devlore can't scrub Orca's environment. A launched Orca agent can't record a human's decision: `DEVLORE_RUN` is set, the wrapper (`devlore run orca-agent --request …`) is its parent, which the guard recognises as it does a supervisor, and the wrapper's pid and the agent's process group are in the live runs' list the guard scans (a process in a live run's process group is refused too, which catches an agent whose wrapper is gone) (until the wrapper has recorded it, a live Orca run makes the guard refuse, failing closed).
+
+### Presence
+
+Presence is how a human sees progress on Orca's board. It is fire-and-forget: a failed call is written to `<paths.cache>/presence.log`, the latest one to `<paths.cache>/presence-failure.txt` (which `doctor` shows under the Presence row, until a later event's calls all work), and a warning goes to stderr; the command that triggered it never fails because of it, nor when devlore can't work out its environment for presence at all. After one call Orca doesn't answer in time, the command makes no more presence calls, so presence adds at most one timeout to a command.
+
+| When | Presence does |
+| --- | --- |
+| An issue's stage label changes (any build command, `stage set`) | Moves its card to `orca.columns.<stage>` (nothing when the stage has no column) |
+| `spec handoff` | Moves the card to the `spec` column, opens a tab on the issue, marks the card unread |
+| The stage becomes `awaiting-merge` | Moves the card, opens a tab on the PR, marks the card unread |
+
+Presence asks Orca whether it answers only when an event happens, so commands that change nothing never wait on it.
+
 ## The milestone runner
 
 `devlore milestone run <m>` (issue #14, ADR [0030](../decisions/0030-milestone-branch-sync-through-the-forge.md)) starts runs through the same launcher, one tick at a time:
@@ -133,7 +201,8 @@ devlore run start <issue> [--role r] [--mode m]   # prepare the worktree, start 
 devlore run status [<issue>]                      # one issue's run, or every worktree under paths.worktrees/<repo>/
 devlore run stop <issue>                          # end the live run: the agent and everything it spawned
 devlore run log <issue>                           # print the latest run's log
-devlore run supervise                             # internal: the process a run lives under
+devlore run supervise                             # internal: the process a local run lives under
+devlore run orca-agent --request <f> -- <cmd…>    # internal: what an Orca terminal runs
 ```
 
 `run start` with no `--role` starts what `next` asks for. It refuses when `next` isn't `run-role`, and when a run is live in the worktree:

@@ -650,6 +650,38 @@ pub fn file_put_creates_and_replaces<X: ContractFixture>(fx: &X) {
     );
 }
 
+/// Issue #15 (`asset put`): `file_create` creates a file only where none
+/// is, never replacing one, keeps bytes that aren't text, and
+/// `file_bytes` reads them back.
+pub fn file_create_never_replaces<X: ContractFixture>(fx: &X) {
+    let branch = ok("make_branch_with_commit", fx.make_branch_with_commit());
+    let agent = fx.agent();
+    let path = format!("contract/{}.png", fx.unique("create"));
+    let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0x00];
+    let first = ok(
+        "file_create",
+        agent.file_create(&branch.branch, &path, png, "contract: create"),
+    )
+    .expect("the path was free");
+    assert!(!first.commit.is_empty(), "{first:?}");
+    assert_eq!(
+        ok(
+            "file_create again",
+            agent.file_create(&branch.branch, &path, b"other", "contract: again"),
+        ),
+        None
+    );
+    assert_eq!(
+        ok("file_bytes", agent.file_bytes(&branch.branch, &path)).as_deref(),
+        Some(png)
+    );
+    let missing = format!("contract/{}.png", fx.unique("missing"));
+    assert_eq!(
+        ok("file_bytes", agent.file_bytes(&branch.branch, &missing)),
+        None
+    );
+}
+
 /// Issue #13: protection written by an admin reads back as written
 /// (after [`BranchProtection::fit`]), writing it again is harmless, and
 /// the agent identity (not an admin) can't change it.

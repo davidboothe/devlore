@@ -2096,3 +2096,51 @@ fn a_compare_at_githubs_300_file_cap_is_truncated() {
     assert!(cmp.truncated);
     assert_eq!(cmp.files.len(), 300);
 }
+
+#[test]
+fn file_create_puts_without_a_sha_only_when_the_path_is_free() {
+    let script = scripted();
+    script
+        .expect(
+            Method::Get,
+            &format!("{REPO}/contents/issues/4/qa/a%20b.png?ref=devlore-assets"),
+            Reply::json(404, json!({ "message": "Not Found" })),
+        )
+        .expect(
+            Method::Put,
+            &format!("{REPO}/contents/issues/4/qa/a%20b.png"),
+            Reply::json(201, json!({ "commit": { "sha": "c1" } })),
+        )
+        .expect(
+            Method::Get,
+            &format!("{REPO}/contents/issues/4/qa/a%20b.png?ref=devlore-assets"),
+            Reply::json(200, json!({ "type": "file", "sha": "x" })),
+        )
+        .expect(
+            Method::Get,
+            &format!("{REPO}/contents/issues/4?ref=devlore-assets"),
+            Reply::json(200, json!([{ "type": "dir", "name": "qa" }])),
+        );
+    let (f, _) = forge(&script);
+    let put = f
+        .file_create("devlore-assets", "issues/4/qa/a b.png", b"x", "m")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        put.url,
+        "https://github.com/octo/devlore-scratch/blob/devlore-assets/issues/4/qa/a%20b.png?raw=true"
+    );
+    assert!(body_json(&script.requests()[1]).get("sha").is_none());
+    // Taken: nothing written.
+    assert_eq!(
+        f.file_create("devlore-assets", "issues/4/qa/a b.png", b"y", "m")
+            .unwrap(),
+        None
+    );
+    // A directory: refused before any PUT.
+    assert!(matches!(
+        f.file_create("devlore-assets", "issues/4", b"y", "m"),
+        Err(ForgeError::Invalid { .. })
+    ));
+    script.assert_done();
+}

@@ -9,6 +9,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+# `spec.ac.test_id_pattern` (`devlore ac coverage`).
+regex = "1"
 saphyr = "0.4"
 serde = { version = "1", features = ["derive"] }
 # arbitrary_precision keeps every number in an event marker digit for digit

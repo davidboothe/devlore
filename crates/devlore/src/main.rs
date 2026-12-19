@@ -1526,17 +1526,17 @@ fn asset(command: AssetCommand) -> Result<Output, Failure> {
 
 fn self_update() -> Result<Output, Failure> {
     // A launched agent never replaces the binary its human runs. The guard
-    // needs the config to scan the worktrees; a config that doesn't
-    // resolve (say, one written for a newer devlore, which is why one
-    // updates) still gets the variable and process checks.
+    // scans the worktrees under `paths.worktrees`; when the whole config
+    // doesn't resolve (say it was written for a newer devlore, which is
+    // why one updates), it reads `paths.worktrees` from the user file
+    // alone. Where no `paths.worktrees` can be read, this guard is weaker
+    // than the human-decision guard; all `self update` can do is install
+    // the genuine, checksum-verified latest release.
     let config = config_cmd::resolve(Vec::new())
+        .or_else(|_| config_cmd::resolve_user_only())
         .map(|r| r.config)
         .unwrap_or_default();
-    run_cmd::refuse_in_launched_run(&config).map_err(|f| {
-        let why = match f {
-            Failure::Message(m) | Failure::Rendered(m) => m,
-            Failure::Silent => String::new(),
-        };
+    run_cmd::refuse_self_update_in_launched_run(&config).map_err(|why| {
         Failure::Rendered(format!(
             "refused: devlore can't update itself from a launched agent run, or while it \
              can't tell whether this is one ({why}); ask the human"

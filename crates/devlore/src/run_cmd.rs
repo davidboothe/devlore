@@ -956,37 +956,95 @@ pub fn log(config: &Config, env: &RunEnv, issue: u64) -> Result<Output, Failure>
 /// approval and branch protection.
 pub fn refuse_in_launched_run(config: &Config) -> Result<(), Failure> {
     let refuse = || Err(Failure::Rendered(LAUNCHED_RUN_REFUSAL.to_string()));
-    if std::env::var_os(LAUNCHED_RUN_VAR).is_some() {
-        return refuse();
-    }
-    let session = session_id();
-    let ancestors = ancestors();
-    let under_a_supervisor = session
-        .into_iter()
-        .chain(ancestors.iter().copied())
-        .filter(|pid| *pid != std::process::id())
-        .any(|pid| {
-            command_line(pid)
-                .is_some_and(|args| is_supervisor_command(&args) || is_orca_agent_command(&args))
-        });
-    if under_a_supervisor {
+    if marked_or_under_a_run() {
         return refuse();
     }
     match live_supervisors(config) {
-        Ok(live) if launched_by(session, &ancestors, &live) => refuse(),
-        // In a live run's process group: its agent, or something it
-        // started (an Orca agent whose wrapper is gone, say).
-        Ok(live)
-            if devlore_launch::process::process_group_id().is_some_and(|g| live.contains(&g)) =>
-        {
-            refuse()
-        }
+        Ok(live) if in_a_live_run(&live) => refuse(),
         Ok(_) => Ok(()),
         Err(why) => Err(Failure::Rendered(format!(
             "human decisions can't be recorded while devlore can't tell whether this is a \
              launched agent run ({why}); nothing was written"
         ))),
     }
+}
+
+/// The first two checks of [`refuse_in_launched_run`]: `DEVLORE_RUN` is
+/// set, or the session leader or an ancestor is a run's supervisor or Orca
+/// wrapper.
+fn marked_or_under_a_run() -> bool {
+    if std::env::var_os(LAUNCHED_RUN_VAR).is_some() {
+        return true;
+    }
+    session_id()
+        .into_iter()
+        .chain(ancestors())
+        .filter(|pid| *pid != std::process::id())
+        .any(|pid| {
+            command_line(pid)
+                .is_some_and(|args| is_supervisor_command(&args) || is_orca_agent_command(&args))
+        })
+}
+
+/// Whether this process's session, an ancestor or its process group is
+/// one of `live` (live runs' supervisors, wrappers and process groups).
+fn in_a_live_run(live: &[u32]) -> bool {
+    launched_by(session_id(), &ancestors(), live)
+        // In a live run's process group: its agent, or something it
+        // started (an Orca agent whose wrapper is gone, say).
+        || devlore_launch::process::process_group_id().is_some_and(|g| live.contains(&g))
+}
+
+/// The guard for `devlore self update` (issue #15): the same checks as
+/// [`refuse_in_launched_run`], with the worktree scan over every
+/// repository under `paths.worktrees` (`self update` can run anywhere,
+/// outside any repository). It fails closed the same way. With no
+/// `paths.worktrees` (say the config didn't resolve and the user file
+/// doesn't set it), only the variable and process checks apply: weaker
+/// than the human-decision guard, which is acceptable because all `self
+/// update` can do is install the genuine, checksum-verified latest
+/// release.
+pub fn refuse_self_update_in_launched_run(config: &Config) -> Result<(), String> {
+    if marked_or_under_a_run() {
+        return Err("this is a launched agent run".into());
+    }
+    let env = RunEnv::from_process().map_err(|e| match e {
+        Failure::Message(m) | Failure::Rendered(m) => m,
+        Failure::Silent => "the run environment can't be read".into(),
+    })?;
+    let Some(setting) = config
+        .paths
+        .as_ref()
+        .and_then(|p| p.worktrees.as_deref())
+        .filter(|w| !w.is_empty())
+    else {
+        return Ok(());
+    };
+    let root = env.expand(setting);
+    let repos: Vec<String> = match std::fs::read_dir(&root) {
+        Ok(entries) => entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| !n.starts_with('.'))
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("{} can't be read: {e}", env.tilde(&root))),
+    };
+    let mut live = Vec::new();
+    for repo in repos {
+        let places = Places {
+            worktrees_setting: setting.to_string(),
+            worktrees: env.expand(&core_run::repo_worktrees(setting, &repo)),
+            logs: PathBuf::new(),
+            repo,
+        };
+        live.extend(live_in(&env, &places)?);
+    }
+    if in_a_live_run(&live) {
+        return Err("this is a launched agent run".into());
+    }
+    Ok(())
 }
 
 /// The supervisor pids of the live runs (or runs that count as live) under
@@ -1013,13 +1071,20 @@ fn live_supervisors(config: &Config) -> Result<Vec<u32>, String> {
         Failure::Message(m) | Failure::Rendered(m) => m,
         Failure::Silent => "the worktrees can't be found".into(),
     })?;
+    live_in(&env, &places)
+}
+
+/// The supervisor pids (Orca wrappers' too) and process groups of the
+/// live runs in `places`' worktrees; `Err` when one counts as live without
+/// a record that names its supervisor.
+fn live_in(env: &RunEnv, places: &Places) -> Result<Vec<u32>, String> {
     let launcher = env.launcher();
     let issues = places
         .issues()
         .map_err(|e| format!("{} can't be read: {e}", env.tilde(&places.worktrees)))?;
     let mut live = Vec::new();
     for n in issues {
-        let worktree = places.worktree(&env, n);
+        let worktree = places.worktree(env, n);
         let liveness = launcher.liveness(&worktree);
         if !liveness.is_live() {
             continue;

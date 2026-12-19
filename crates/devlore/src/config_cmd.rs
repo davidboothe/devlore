@@ -207,6 +207,18 @@ impl FsPresets {
     }
 }
 
+/// The config from the user file alone (no project, local, environment or
+/// flags), for when the whole config doesn't resolve but personal
+/// settings such as `paths.worktrees` are still needed.
+pub fn resolve_user_only() -> Result<Resolved, Failure> {
+    let (inputs, presets) = gather(Vec::new())?;
+    let user = Inputs {
+        user: inputs.user,
+        ..Inputs::default()
+    };
+    Ok(config::resolve(&user, &presets)?)
+}
+
 pub fn resolve(flags: Vec<String>) -> Result<Resolved, Failure> {
     let (inputs, presets) = gather(flags)?;
     Ok(config::resolve(&inputs, &presets)?)

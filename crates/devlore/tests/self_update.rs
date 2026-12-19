@@ -432,3 +432,62 @@ fn self_update_is_refused_in_a_launched_agent_run() {
     );
     assert_eq!(fs::read(&exe).unwrap(), before);
 }
+
+#[test]
+fn with_a_broken_config_self_update_still_scans_the_user_files_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("devlore");
+    fs::copy(env!("CARGO_BIN_EXE_devlore"), &exe).unwrap();
+    // A project whose config this binary can't read…
+    let project = dir.path().join("project");
+    fs::create_dir_all(project.join(".devlore")).unwrap();
+    fs::write(project.join(".devlore/config.yaml"), "version: 99\n").unwrap();
+    // …and, in the user file, worktrees holding a run (of another
+    // repository) that counts as live without naming its supervisor.
+    let worktrees = dir.path().join("wt");
+    let wt = worktrees.join("other-app/7");
+    fs::create_dir_all(&wt).unwrap();
+    let ok = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(&wt)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    fs::create_dir_all(wt.join(".git/devlore")).unwrap();
+    fs::write(
+        wt.join(".git/devlore/run.json"),
+        r#"{"launcher":"orca","issue":7,"role":"developer","agent":"fake","started":"2026-12-19T00:00:00Z","log":"/x.log"}"#,
+    )
+    .unwrap();
+    let xdg = dir.path().join("xdg");
+    fs::create_dir_all(xdg.join("devlore")).unwrap();
+    fs::write(
+        xdg.join("devlore/config.yaml"),
+        format!("paths: {{ worktrees: \"{}\" }}\n", worktrees.display()),
+    )
+    .unwrap();
+    let before = fs::read(&exe).unwrap();
+    let mut cmd = std::process::Command::new(&exe);
+    for (k, _) in std::env::vars_os() {
+        let t = k.to_string_lossy().to_lowercase();
+        if t.ends_with("_proxy") || t.starts_with("devlore_") || t.starts_with("git_") {
+            cmd.env_remove(&k);
+        }
+    }
+    let out = cmd
+        .args(["self", "update"])
+        .current_dir(&project)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("PATH", "/usr/bin:/bin")
+        .env("DEVLORE_RELEASES_URL", "http://127.0.0.1:9")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("can't tell whether this is one") && stderr.contains("#7's run"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&exe).unwrap(), before);
+}

@@ -33,6 +33,10 @@ pub fn process_alive(pid: u32) -> bool {
 /// never signals. An answer the OS won't give (`EPERM`) counts as alive:
 /// devlore errs towards "still running".
 pub fn group_alive(pgid: u32) -> bool {
+    if pgid <= 1 {
+        // Group 0 is "the caller's own"; 1 is init's: never a run's.
+        return false;
+    }
     if cfg!(target_os = "linux")
         && let Ok(entries) = std::fs::read_dir("/proc")
     {

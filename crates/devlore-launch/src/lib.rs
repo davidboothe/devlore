@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 
 use devlore_core::run::RunRecord;
 
+pub mod kill;
 pub mod local;
 pub mod orca;
 pub mod process;

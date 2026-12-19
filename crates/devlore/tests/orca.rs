@@ -10,6 +10,8 @@
 
 #[path = "support/fake_orca.rs"]
 mod fake_orca;
+#[path = "support/signal.rs"]
+mod signal;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -669,12 +671,7 @@ fn wrapper_pids(wt: &Path) -> Option<(u32, u32)> {
 }
 
 fn kill(signal: &str, pid: u32) {
-    let ok = Command::new("kill")
-        .args([signal, &pid.to_string()])
-        .status()
-        .unwrap()
-        .success();
-    assert!(ok, "kill {signal} {pid}");
+    assert!(signal::kill_pid(signal, pid), "kill -s {signal} {pid}");
 }
 
 const SLEEPER_AGENT: &str = "cat > /dev/null\necho $$ > \"$SEEN/pid\"\nexec sleep 60";
@@ -704,10 +701,8 @@ fn a_terminal_orca_never_confirms_but_whose_agent_started_counts_as_live_and_not
     let wt = w.worktree(n, "wt");
     wait_until(5, "the wrapper's pids", || wrapper_pids(&wt).is_some());
     let (_, pgid) = wrapper_pids(&wt).unwrap();
-    kill("-TERM", pgid);
-    let _ = Command::new("kill")
-        .args(["-KILL", &format!("-{pgid}")])
-        .status();
+    signal::kill_group("TERM", pgid);
+    signal::kill_group("KILL", pgid);
 }
 
 #[test]
@@ -743,7 +738,7 @@ fn a_hung_up_wrapper_ends_its_agents_group() {
         .unwrap();
     let (wrapper, _) = wrapper_pids(&wt).unwrap();
     // What a terminal closed by hand sends.
-    kill("-HUP", wrapper);
+    kill("HUP", wrapper);
     wait_until(10, "the agent to be gone", || {
         !devlore_launch::process_alive(agent)
     });
@@ -771,7 +766,7 @@ fn an_agent_that_outlives_a_killed_wrapper_counts_as_live_until_run_stop_ends_it
     let (wrapper, _) = wrapper_pids(&wt).unwrap();
     // SIGKILL: the wrapper can't pass anything on. Orca says the terminal
     // is gone, but the agent still runs.
-    kill("-KILL", wrapper);
+    kill("KILL", wrapper);
     w.orca.set_terminal(false, false);
     wait_until(5, "the wrapper to be gone", || {
         !devlore_launch::process_alive(wrapper)
@@ -791,4 +786,81 @@ fn an_agent_that_outlives_a_killed_wrapper_counts_as_live_until_run_stop_ends_it
         !devlore_launch::process_alive(agent)
     });
     assert!(w.status(n).contains("  stopped  "));
+}
+
+/// A `sleep` the test starts as the leader of a process group of its own,
+/// with no devlore mark: a group of the human's. Killed on drop.
+struct Decoy(std::process::Child);
+
+impl Drop for Decoy {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+// The pid file is in the worktree's git directory, where the agent can
+// write. A forged one must never make `run stop` signal a group that isn't
+// the run's agent's: not a group of the human's (even with its leader's
+// real start time), not group 0 or 1, not devlore's own.
+#[test]
+fn run_stop_never_signals_a_group_a_forged_pid_file_names() {
+    use std::os::unix::process::CommandExt;
+    let w = World::new(SLEEPER_AGENT, "wt");
+    w.orca.run_terminals();
+    let n = w.approved_issue();
+    assert_eq!(w.start(n).code, 0);
+    let wt = w.worktree(n, "wt");
+    wait_until(20, "the agent to start", || {
+        w.seen.join("pid").exists() && wrapper_pids(&wt).is_some()
+    });
+    let agent: u32 = fs::read_to_string(w.seen.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let (wrapper, real_group) = wrapper_pids(&wt).unwrap();
+    // The wrapper is SIGKILLed, so only the pid file says where the agent is.
+    kill("KILL", wrapper);
+    w.orca.set_terminal(false, false);
+    wait_until(5, "the wrapper to be gone", || {
+        !devlore_launch::process_alive(wrapper)
+    });
+    let decoy = Decoy(
+        Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let decoy_pid = decoy.0.id();
+    let decoy_start = devlore_launch::process::process_info(decoy_pid)
+        .unwrap()
+        .start;
+    let gitdir = git(&wt, &["rev-parse", "--absolute-git-dir"]);
+    let pid_file = Path::new(&gitdir).join("devlore/orca-agent.pid");
+    let original: Value = serde_json::from_str(&fs::read_to_string(&pid_file).unwrap()).unwrap();
+    let own_group = devlore_launch::process::process_group_id().unwrap();
+    for (pgid, start) in [
+        (Value::from(decoy_pid), Value::from(decoy_start.clone())),
+        (Value::from(decoy_pid), Value::Null),
+        (Value::from(1), Value::Null),
+        (Value::from(0), Value::Null),
+        (Value::from(own_group), Value::Null),
+    ] {
+        let mut forged = original.clone();
+        forged["pgid"] = pgid.clone();
+        forged["leader_start"] = start;
+        fs::write(&pid_file, serde_json::to_string(&forged).unwrap()).unwrap();
+        // Whatever `run stop` says, it signals nothing it can't vouch for.
+        let _ = run(run_cmd::stop(&w.config, &w.env, n));
+        assert!(
+            devlore_launch::process_alive(decoy_pid),
+            "run stop signalled the forged group {pgid}"
+        );
+    }
+    // The real agent was never signalled either; end it by hand.
+    assert!(devlore_launch::process_alive(agent));
+    signal::kill_group("KILL", real_group);
+    drop(decoy);
 }

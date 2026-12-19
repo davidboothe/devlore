@@ -21,6 +21,8 @@
 
 #[path = "support/no_orca.rs"]
 mod no_orca;
+#[path = "support/signal.rs"]
+mod signal;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1390,10 +1392,7 @@ fn ctrl_c_ends_the_runner_process_after_its_tick() {
     }
     let status = s.status();
     assert!(status.contains("Next tick in "), "{status}");
-    Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()
-        .unwrap();
+    assert!(signal::kill_pid("INT", child.id()));
     let deadline = Instant::now() + Duration::from_secs(10);
     let code = loop {
         if let Some(code) = child.try_wait().unwrap() {

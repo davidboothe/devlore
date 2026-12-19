@@ -81,10 +81,11 @@ use std::time::Duration;
 
 use devlore_core::run::{LAUNCHED_RUN_VAR, Outcome, RunEnd, RunRecord, launched_run_value};
 use fs4::FileExt;
-use nix::sys::signal::{SigSet, SigmaskHow, Signal, killpg, sigprocmask};
-use nix::unistd::{Pid, getpgrp, setsid};
+use nix::sys::signal::{SigSet, SigmaskHow, Signal, sigprocmask};
+use nix::unistd::{getpgrp, setsid};
 use serde::{Deserialize, Serialize};
 
+use crate::kill::{GroupProof, signal_group};
 use crate::local::{RECORD, STOP_MARKER, group_is_the_runs, read_record, write_record};
 use crate::process::{boot_id, now, process_info};
 
@@ -93,6 +94,9 @@ use crate::process::{boot_id, now, process_info};
 pub const READY: &str = "ready ";
 /// The supervisor's only line when another process holds the lock.
 pub const BUSY: &str = "busy";
+/// The watchdog's arguments after the devlore binary: `run stop` checks a
+/// run's group leader has them before it signals the group.
+pub const WATCHDOG_ARGS: &[&str] = &["run", "supervise", "--watchdog"];
 /// How long the watchdog waits between SIGTERM and SIGKILL.
 pub const WATCHDOG_GRACE: Duration = Duration::from_secs(2);
 
@@ -302,7 +306,7 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
         }
     };
     let spawned = Command::new(exe)
-        .args(["run", "supervise", "--watchdog"])
+        .args(WATCHDOG_ARGS)
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -321,7 +325,11 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
     // watchdog if this process dies.
     let watchdog_pipe = watchdog.stdin.take();
     let pgid = watchdog.id();
-    let group = Pid::from_raw(pgid as i32);
+    // The watchdog is this process's unreaped child and leads its own
+    // group: every signal below is to a group this process created.
+    let kill_group = || {
+        let _ = signal_group(pgid, Signal::SIGKILL, GroupProof::Spawned);
+    };
     record.pgid = Some(pgid);
     // Read while the watchdog is this process's unreaped child: its pid
     // can't have been reused.
@@ -330,7 +338,7 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
     // process dies from here on, liveness still finds the agent's group.
     // No record, no agent.
     if let Err(e) = write_record(&file, &record) {
-        let _ = killpg(group, Signal::SIGKILL);
+        kill_group();
         let error = fail_run(
             &mut record,
             format!("could not write {}: {e}", path.display()),
@@ -360,7 +368,7 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
     let mut agent = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
-            let _ = killpg(group, Signal::SIGKILL);
+            kill_group();
             // `end` before the watchdog is reaped: see the end of the run.
             let error = fail_run(&mut record, format!("could not start `{program}`: {e}"));
             let _ = watchdog.wait();
@@ -370,7 +378,7 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
     };
     record.pid = Some(agent.id());
     if let Err(e) = write_record(&file, &record) {
-        let _ = killpg(group, Signal::SIGKILL);
+        kill_group();
         let _ = agent.wait();
         let _ = watchdog.wait();
         return Err(failed(format!("could not write {}: {e}", path.display())));
@@ -393,7 +401,7 @@ fn run(req: &SuperviseRequest, say: &mut dyn FnMut(&str)) -> Result<(), Failed> 
     // Whatever the agent left running in the worktree goes with it, and the
     // watchdog with them. The watchdog isn't reaped yet, so the group id is
     // still this run's.
-    let _ = killpg(group, Signal::SIGKILL);
+    kill_group();
     let outcome = recorded_outcome(marker.exists(), status);
     let _ = fs::remove_file(&marker);
     record.end = Some(RunEnd {
@@ -429,10 +437,16 @@ pub fn watchdog(mut input: impl Read) -> i32 {
             Err(_) => break,
         }
     }
-    let group = getpgrp();
-    let _ = killpg(group, Signal::SIGTERM);
+    // The watchdog leads its own group (its supervisor started it with
+    // `process_group(0)`); `OwnLed` refuses any other.
+    let Ok(group) = u32::try_from(getpgrp().as_raw()) else {
+        return 1;
+    };
+    if signal_group(group, Signal::SIGTERM, GroupProof::OwnLed).is_err() {
+        return 1;
+    }
     std::thread::sleep(WATCHDOG_GRACE);
-    let _ = killpg(group, Signal::SIGKILL);
+    let _ = signal_group(group, Signal::SIGKILL, GroupProof::OwnLed);
     0
 }
 

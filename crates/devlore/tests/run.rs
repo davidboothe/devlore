@@ -4,6 +4,9 @@
 //! supervisor and shell scripts as fake agents. Every test stops what it
 //! started (see [`Cleanup`]), and waits by polling with a deadline.
 
+#[path = "support/signal.rs"]
+mod signal;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -537,11 +540,7 @@ fn killing_the_supervisor_frees_the_lock_and_the_run_counts_as_stopped() {
     assert_eq!(w.state(n), "live");
     let record = w.record(n);
     let supervisor = record.supervisor.unwrap();
-    let status = Command::new("kill")
-        .args(["-KILL", &supervisor.to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    assert!(signal::kill_pid("KILL", supervisor));
 
     w.wait_stopped(n);
     assert!(!lock_held(&w.record_path(n)));
@@ -1398,9 +1397,7 @@ struct KillGroup(u32);
 
 impl Drop for KillGroup {
     fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-s", "KILL", "--", &format!("-{}", self.0)])
-            .status();
+        signal::kill_group("KILL", self.0);
     }
 }
 
@@ -1429,11 +1426,7 @@ fn stop_records_no_end_while_an_agent_that_ignores_sigterm_outlives_its_supervis
     wait_until(10, "the stop marker", || marker.exists());
     std::thread::sleep(Duration::from_millis(200));
     for pid in [pgid, supervisor] {
-        let status = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
-            .status()
-            .unwrap();
-        assert!(status.success());
+        assert!(signal::kill_pid("KILL", pid));
     }
     let out = stopping.join().unwrap();
     assert_eq!(out.code, 1, "{out:?}");

@@ -62,11 +62,11 @@ use std::time::{Duration, Instant};
 use devlore_core::run::{
     LAUNCHED_RUN_VAR, ORCA, Outcome, RunEnd, RunRecord, TOKEN_VAR_PREFIX, launched_run_value,
 };
-use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
+use nix::sys::signal::Signal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::kill::{GroupProof, LeaderMark, signal_group};
 use crate::local::{LocalLauncher, RECORD, run_dir, worktree_gitdir};
 use crate::process::now;
 use crate::{LaunchError, Launcher, Liveness, RunRequest, StopResult, Worktree, WorktreeRequest};
@@ -199,9 +199,9 @@ impl OrcaCli {
             }
         };
         let Some(status) = status else {
-            if let Ok(pgid) = i32::try_from(child.id()) {
-                let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
-            }
+            // The CLI leads a group of its own (`process_group(0)`) and
+            // isn't reaped yet, so the id is still its group's.
+            let _ = signal_group(child.id(), Signal::SIGKILL, GroupProof::Spawned);
             let _ = child.kill();
             let _ = child.wait();
             return Err(OrcaError::NoAnswer);
@@ -475,10 +475,15 @@ fn with_wrapper_state(dir: &Path, mut record: RunRecord) -> RunRecord {
     {
         record.end = Some(end.end);
     }
+    // The pid file is in the worktree's git directory, where the agent can
+    // write: it is parsed strictly (no unknown fields), ids 0 and 1 are
+    // dropped, and every signal checks the group anyway (`signal_group`).
     if let Ok(text) = fs::read_to_string(dir.join(PID_FILE))
-        && let Ok(pids) = serde_json::from_str::<PidFile>(&text)
+        && let Ok(mut pids) = serde_json::from_str::<PidFile>(&text)
         && pids.started == record.started
+        && pids.wrapper > 1
     {
+        pids.pgid = pids.pgid.filter(|p| *p > 1 && i32::try_from(*p).is_ok());
         record.supervisor = record.supervisor.or(Some(pids.wrapper));
         record.pgid = record.pgid.or(pids.pgid);
         record.pid = record.pid.or(pids.pgid).or(Some(pids.wrapper));
@@ -491,6 +496,7 @@ fn with_wrapper_state(dir: &Path, mut record: RunRecord) -> RunRecord {
 /// ([`PID_FILE`]): its pid, then the agent's process group (the agent
 /// leads it) and when its leader started, once the agent runs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PidFile {
     started: String,
     wrapper: u32,
@@ -505,19 +511,27 @@ struct PidFile {
 const WRAPPER_GRACE: Duration = Duration::from_secs(2);
 
 /// SIGTERM to process group `pgid`, up to `grace` for it to go, then
-/// SIGKILL.
-fn end_group(pgid: u32, grace: Duration) {
-    let Ok(raw) = i32::try_from(pgid) else {
+/// SIGKILL; each signal only if [`signal_group`] allows it under `proof`.
+fn end_group(pgid: u32, grace: Duration, proof: GroupProof<'_>) {
+    if signal_group(pgid, Signal::SIGTERM, proof).is_err() {
         return;
-    };
-    let group = Pid::from_raw(raw);
-    let _ = killpg(group, Signal::SIGTERM);
+    }
     let deadline = Instant::now() + grace;
     while crate::process::group_alive(pgid) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }
     if crate::process::group_alive(pgid) {
-        let _ = killpg(group, Signal::SIGKILL);
+        let _ = signal_group(pgid, Signal::SIGKILL, proof);
+    }
+}
+
+/// What marks an Orca run's agent as the one devlore started: the
+/// launched-run variable the wrapper set on it, with this run's value
+/// (`run` is [`launched_run_value`]'s).
+fn agent_mark(run: &str) -> LeaderMark<'_> {
+    LeaderMark::Env {
+        name: LAUNCHED_RUN_VAR,
+        value: run,
     }
 }
 
@@ -530,23 +544,32 @@ pub const AGENT_OUTLIVED: &str =
 /// and its leader is the process it started).
 fn agent_group_of(record: &RunRecord) -> Option<u32> {
     let pgid = record.pgid?;
-    agent_group_running(pgid, record.leader_start.as_deref()).then_some(pgid)
+    let run = launched_run_value(record.issue, &record.role);
+    agent_group_running(pgid, record.leader_start.as_deref(), &run).then_some(pgid)
 }
 
 /// Whether process group `pgid`, led by the agent an Orca run's wrapper
-/// started at `leader_start`, still has running members that are the
-/// run's (not a later process that got the same pid).
-fn agent_group_running(pgid: u32, leader_start: Option<&str>) -> bool {
+/// started (at `leader_start`, with `run` as its launched-run value),
+/// still has running members that are the run's (not a later process
+/// that got the same pid, nor a group a forged pid file names).
+fn agent_group_running(pgid: u32, leader_start: Option<&str>, run: &str) -> bool {
     if !crate::process::group_alive(pgid) {
         return false;
     }
-    match (leader_start, crate::process::process_info(pgid)) {
-        (Some(start), Some(leader)) => leader.start == start,
-        // The leader is gone (reaped) but members run: still the run's,
-        // since the group id stays taken while it has members.
-        (Some(_), None) => true,
-        (None, _) => true,
+    if crate::process::process_info(pgid).is_none() {
+        // The leader is gone (reaped) but members run: devlore can't
+        // confirm whose they are, so it errs towards "live" (and `run
+        // stop` refuses to signal them).
+        return true;
     }
+    crate::kill::check_group(
+        pgid,
+        GroupProof::Recorded {
+            leader_start,
+            mark: agent_mark(run),
+        },
+    )
+    .is_ok()
 }
 
 impl Launcher for OrcaLauncher {
@@ -812,8 +835,16 @@ impl Launcher for OrcaLauncher {
             )));
         }
         if let Some(pgid) = record.pgid {
+            // The pid file is in the worktree's git directory, where the
+            // agent can write: the group is signalled only while its leader
+            // is still the agent devlore started (`signal_group` checks).
             let leader_start = record.leader_start.clone();
-            let running = || agent_group_running(pgid, leader_start.as_deref());
+            let run = launched_run_value(record.issue, &record.role);
+            let proof = GroupProof::Recorded {
+                leader_start: leader_start.as_deref(),
+                mark: agent_mark(&run),
+            };
+            let running = || agent_group_running(pgid, leader_start.as_deref(), &run);
             let wait = |limit: Duration| {
                 let deadline = Instant::now() + limit;
                 while running() && Instant::now() < deadline {
@@ -821,12 +852,17 @@ impl Launcher for OrcaLauncher {
                 }
                 !running()
             };
-            let group = Pid::from_raw(i32::try_from(pgid).map_err(|_| other("bad process group"))?);
+            let refused = |why: crate::kill::Refused| {
+                other(format!(
+                    "the Orca run's agent (process group {pgid}) still runs, but {why}: the \
+                     run still counts as live; end that group yourself if it is the run's"
+                ))
+            };
             if running() {
-                let _ = killpg(group, Signal::SIGTERM);
+                signal_group(pgid, Signal::SIGTERM, proof).map_err(refused)?;
             }
             if !wait(self.local.stop_grace) {
-                let _ = killpg(group, Signal::SIGKILL);
+                signal_group(pgid, Signal::SIGKILL, proof).map_err(refused)?;
                 if !wait(Duration::from_secs(5)) {
                     return Err(other(format!(
                         "the Orca run's agent (process group {pgid}) is still running after \
@@ -1135,13 +1171,29 @@ fn run_agent(req: &OrcaAgentRequest, mut pids: PidFile) -> Outcome {
         signal_hook::consts::SIGTERM,
         signal_hook::consts::SIGINT,
     ]);
+    // The agent's start time, once it runs, for the handler's check.
+    let leader_start: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let run_value = launched_run_value(req.issue, &req.role);
     if let Ok(mut signals) = signals {
         let group = Arc::clone(&group);
+        let leader_start = Arc::clone(&leader_start);
+        let run_value = run_value.clone();
         std::thread::spawn(move || {
             for _ in signals.forever() {
                 let pgid = group.load(std::sync::atomic::Ordering::SeqCst);
                 if pgid != 0 {
-                    end_group(pgid, WRAPPER_GRACE);
+                    // The agent may have been reaped (and its pid reused)
+                    // by now: signal only while the group's leader is
+                    // still the agent this wrapper started.
+                    let start = leader_start.lock().ok().and_then(|s| s.clone());
+                    end_group(
+                        pgid,
+                        WRAPPER_GRACE,
+                        GroupProof::Recorded {
+                            leader_start: start.as_deref(),
+                            mark: agent_mark(&run_value),
+                        },
+                    );
                 }
             }
         });
@@ -1157,6 +1209,9 @@ fn run_agent(req: &OrcaAgentRequest, mut pids: PidFile) -> Outcome {
     group.store(child.id(), std::sync::atomic::Ordering::SeqCst);
     pids.pgid = Some(child.id());
     pids.leader_start = crate::process::process_info(child.id()).map(|i| i.start);
+    if let Ok(mut s) = leader_start.lock() {
+        s.clone_from(&pids.leader_start);
+    }
     let _ = write_atomic(
         &req.run_dir.join(PID_FILE),
         &serde_json::to_string(&pids).expect("pids serialize"),
@@ -1208,8 +1263,10 @@ fn run_agent(req: &OrcaAgentRequest, mut pids: PidFile) -> Outcome {
     let status = child.wait();
     // Whatever the agent left running in its group goes with it, before
     // the end is recorded (so a recorded end means the group is gone).
+    // The agent is reaped, but this wrapper created its group, and a group
+    // id isn't reused while the group has members.
     if crate::process::group_alive(child.id()) {
-        end_group(child.id(), WRAPPER_GRACE);
+        end_group(child.id(), WRAPPER_GRACE, GroupProof::Spawned);
     }
     let _ = feeder.join();
     let _ = out.join();

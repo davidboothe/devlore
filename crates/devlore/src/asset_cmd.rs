@@ -36,7 +36,8 @@ fn repo(config: &Config) -> Result<Repo, Failure> {
     let t = ForgeTarget::from_config(config).map_err(|e| fail(e.to_string()))?;
     Ok(Repo {
         kind: t.kind,
-        web: t.url,
+        // Links are printed and pasted into issues: no credentials.
+        web: crate::build_cmd::without_userinfo(&t.url),
         owner: t.owner,
         name: t.repo,
     })

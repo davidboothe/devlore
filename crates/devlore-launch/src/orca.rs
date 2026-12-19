@@ -189,23 +189,41 @@ impl OrcaCli {
                 .take()
                 .map(|p| Box::new(p) as Box<dyn Read + Send>),
         );
+        // The deadline covers both the CLI's exit and its output: a CLI
+        // that exits but leaves a process holding its stdout or stderr
+        // open counts as not answering, rather than hanging devlore.
         let deadline = Instant::now() + timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() >= deadline => break None,
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(e) => return Err(OrcaError::Failed(format!("could not wait for orca: {e}"))),
+        let mut status = None;
+        loop {
+            if status.is_none() {
+                match child.try_wait() {
+                    Ok(s) => status = s,
+                    Err(e) => {
+                        return Err(OrcaError::Failed(format!("could not wait for orca: {e}")));
+                    }
+                }
             }
-        };
-        let Some(status) = status else {
-            // The CLI leads a group of its own (`process_group(0)`) and
-            // isn't reaped yet, so the id is still its group's.
-            let _ = signal_group(child.id(), Signal::SIGKILL, GroupProof::Spawned);
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(OrcaError::NoAnswer);
-        };
+            if status.is_some() && out.is_finished() && err.is_finished() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                if status.is_none() {
+                    // The CLI leads a group of its own (`process_group(0)`)
+                    // and isn't reaped yet, so the id is still its group's.
+                    let _ = signal_group(child.id(), Signal::SIGKILL, GroupProof::Spawned);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                } else if crate::process::group_alive(child.id()) {
+                    // Reaped, but what holds its pipes is still in the group
+                    // it created, and a group id isn't reused while the
+                    // group has members.
+                    let _ = signal_group(child.id(), Signal::SIGKILL, GroupProof::Spawned);
+                }
+                return Err(OrcaError::NoAnswer);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let status = status.expect("the loop ends with a status");
         let stdout = out.join().unwrap_or_default();
         let stderr = err.join().unwrap_or_default();
         if !status.success() {
@@ -397,6 +415,37 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     f.write_all(text.as_bytes())?;
     f.sync_data()?;
     fs::rename(&tmp, path)
+}
+
+/// `command` with its program resolved as devlore finds it from
+/// `worktree` (an absolute path); `None` when it can't be found.
+fn resolved_command(command: &[String], worktree: &Path) -> Option<Vec<String>> {
+    let (program, args) = command.split_first()?;
+    let found = crate::local::find_program(program, worktree)?;
+    let found = if found.is_absolute() {
+        found
+    } else {
+        worktree.join(found)
+    };
+    let mut out = vec![found.to_string_lossy().into_owned()];
+    out.extend(args.iter().cloned());
+    Some(out)
+}
+
+/// Writes `record` as the run record only while the record there is still
+/// the same run's (same `started`): a run that started while `run stop`
+/// was ending this one keeps its record. Whether it was written. (Not
+/// atomic with the read; it narrows the window to that instant.)
+fn publish_if_current(dir: &Path, record: &RunRecord) -> io::Result<bool> {
+    let path = dir.join(RECORD);
+    let current = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| RunRecord::from_json(&t).ok());
+    if current.is_some_and(|c| c.started != record.started) {
+        return Ok(false);
+    }
+    write_atomic(&path, &record.to_json())?;
+    Ok(true)
 }
 
 /// The end the wrapper recorded for the run that started at `started`.
@@ -636,13 +685,15 @@ impl Launcher for OrcaLauncher {
 
     fn start(&self, worktree: &Path, run: &RunRequest) -> Result<RunRecord, LaunchError> {
         let gitdir = worktree_gitdir(worktree).map_err(other)?;
-        let program = run.command.first().cloned().unwrap_or_default();
-        if crate::local::find_program(&program, worktree).is_none() {
+        // The program as devlore found it, passed on resolved: Orca's
+        // terminal may have another `PATH`, where the bare name finds
+        // nothing or something else.
+        let Some(command) = resolved_command(&run.command, worktree) else {
             return Err(LaunchError::MissingProgram {
-                program,
+                program: run.command.first().cloned().unwrap_or_default(),
                 key: run.command_key.clone(),
             });
-        }
+        };
         let liveness = self.liveness(worktree);
         if liveness.is_live() {
             return Err(LaunchError::Live {
@@ -671,7 +722,7 @@ impl Launcher for OrcaLauncher {
             issue: run.issue,
             role: run.role.clone(),
             started: run.started.clone(),
-            command: run.command.clone(),
+            command: command.clone(),
             prompt: run.prompt.clone(),
             log: run.log.clone(),
             env_remove: run.env_remove.clone(),
@@ -706,7 +757,7 @@ impl Launcher for OrcaLauncher {
             request_path.to_string_lossy().into_owned(),
             "--".into(),
         ];
-        argv.extend(run.command.iter().cloned());
+        argv.extend(command.iter().cloned());
         let mut title = format!("#{} {}", run.issue, run.role);
         if let Some(mode) = &run.mode {
             title.push_str(&format!(" · {mode}"));
@@ -958,7 +1009,7 @@ impl Launcher for OrcaLauncher {
             at: now().rfc3339,
             outcome: Outcome::StoppedByUser,
         });
-        write_atomic(&dir.join(RECORD), &stopped.to_json())
+        publish_if_current(&dir, &stopped)
             .map_err(|e| other(format!("could not write the run record: {e}")))?;
         Ok(StopResult::Stopped(stopped))
     }
@@ -1506,5 +1557,68 @@ mod tests {
             agent_env(&req),
             [("DEVLORE_TOKEN_AGENT".to_string(), "devlore's".to_string())]
         );
+    }
+
+    // CodeRabbit review: a CLI that exits but leaves a process holding its
+    // stdout must not hang devlore past the deadline.
+    #[test]
+    fn a_cli_that_leaves_its_output_open_counts_as_not_answering_in_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("orca");
+        fs::write(
+            &program,
+            "#!/bin/sh\necho '{\"ok\":true}'\nsleep 30 &\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cli = OrcaCli::new(&program);
+        cli.answer_timeout = Duration::from_millis(500);
+        let started = Instant::now();
+        let answer = cli.status();
+        assert!(matches!(answer, Err(OrcaError::NoAnswer)), "{answer:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    // CodeRabbit review: `run stop` never replaces a newer run's record.
+    #[test]
+    fn a_stop_result_is_written_only_over_the_same_runs_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |started: &str| RunRecord {
+            launcher: ORCA.into(),
+            issue: 1,
+            role: "developer".into(),
+            mode: None,
+            agent: "a".into(),
+            pid: None,
+            pgid: None,
+            supervisor: None,
+            boot_id: None,
+            leader_start: None,
+            terminal: None,
+            started: started.into(),
+            log: String::new(),
+            end: None,
+        };
+        let newer = run("2026-12-19T10:00:00Z");
+        write_atomic(&dir.path().join(RECORD), &newer.to_json()).unwrap();
+        let stopped = run("2026-12-19T09:00:00Z");
+        assert!(!publish_if_current(dir.path(), &stopped).unwrap());
+        let text = fs::read_to_string(dir.path().join(RECORD)).unwrap();
+        assert_eq!(RunRecord::from_json(&text).unwrap().started, newer.started);
+        assert!(publish_if_current(dir.path(), &newer).unwrap());
+    }
+
+    // CodeRabbit review: the wrapper gets the program devlore found, not a
+    // bare name Orca's `PATH` would look up again.
+    #[test]
+    fn the_command_carries_the_program_devlore_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = resolved_command(&["sh".into(), "-c".into(), "true".into()], dir.path())
+            .expect("sh is on PATH");
+        assert!(Path::new(&command[0]).is_absolute(), "{command:?}");
+        assert!(command[0].ends_with("/sh"), "{command:?}");
+        assert_eq!(command[1..], ["-c", "true"]);
+        assert!(resolved_command(&["no-such-program-x9".into()], dir.path()).is_none());
     }
 }

@@ -85,8 +85,14 @@ impl IdMatcher {
                 pos = all.end().max(all.start() + 1);
             } else {
                 // Look again one character on: a whole match may start
-                // inside this one.
+                // inside this one. But never inside a run of digits: a
+                // match starting there (after a digit) is never whole, and
+                // retrying at each digit of a long run would rescan the
+                // line once per digit.
                 pos = all.start() + 1;
+                while pos < line.len() && digit_before(pos) && digit_at(pos) {
+                    pos += 1;
+                }
             }
             while pos < line.len() && !line.is_char_boundary(pos) {
                 pos += 1;
@@ -211,6 +217,20 @@ pub fn table(acs: &[AcRow], hits: &[(u64, Hit)]) -> Coverage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // CodeRabbit review: a long run of digits is scanned once, not once
+    // per digit, and a whole id after it is still found.
+    #[test]
+    fn a_long_digit_run_is_not_rescanned_per_digit() {
+        let m = IdMatcher::new("{n}", 42).unwrap();
+        let line = format!("{} AC 7", "9".repeat(200_000));
+        let started = std::time::Instant::now();
+        let found = m.find(&line);
+        assert_eq!(found.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [7]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let bracketed = IdMatcher::new("\\[#{issue}-AC{n}\\]", 42).unwrap();
+        assert!(bracketed.matches("[#142-AC1] [#42-AC1]", 1));
+    }
 
     #[test]
     fn a_pattern_without_n_is_refused() {

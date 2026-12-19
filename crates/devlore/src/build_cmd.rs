@@ -295,7 +295,25 @@ impl Gathered {
 /// is configured.
 fn web(config: &Config) -> Option<(ForgeKind, String)> {
     let t = ForgeTarget::from_config(config).ok()?;
-    Some((t.kind, format!("{}/{}/{}", t.url, t.owner, t.repo)))
+    Some((
+        t.kind,
+        format!("{}/{}/{}", without_userinfo(&t.url), t.owner, t.repo),
+    ))
+}
+
+/// `url` without any `user:password@` before its host: links devlore
+/// prints, logs or hands to Orca never carry credentials a `forge.url`
+/// embeds.
+pub(crate) fn without_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    match authority.rfind('@') {
+        Some(at) => format!("{scheme}://{}{tail}", &authority[at + 1..]),
+        None => url.to_string(),
+    }
 }
 
 pub(crate) fn issue_url(config: &Config, n: u64) -> String {
@@ -1883,6 +1901,25 @@ pub fn close_issue(
 
 #[cfg(test)]
 mod tests {
+    // CodeRabbit review: no credentials in the links presence sends Orca.
+    #[test]
+    fn links_never_carry_the_credentials_a_forge_url_embeds() {
+        use super::without_userinfo;
+        assert_eq!(
+            without_userinfo("https://bot:s3cret@git.example.com/acme/app"),
+            "https://git.example.com/acme/app"
+        );
+        assert_eq!(
+            without_userinfo("https://tok@git.example.com:3000"),
+            "https://git.example.com:3000"
+        );
+        assert_eq!(
+            without_userinfo("https://git.example.com/a@b"),
+            "https://git.example.com/a@b"
+        );
+        assert_eq!(without_userinfo("https://github.com"), "https://github.com");
+    }
+
     use super::*;
 
     #[test]

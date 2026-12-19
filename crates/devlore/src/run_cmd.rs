@@ -489,18 +489,23 @@ pub fn start(
         WorktreeOrigin::FromBase(base) => format!("from {base}"),
     };
     let record = &launched.record;
+    let warnings: String = launched.warnings.iter().map(|w| format!("{w}\n")).collect();
     let pid = match (&record.terminal, record.pid) {
         (Some(t), _) => format!("  (Orca terminal {t})"),
         (None, Some(p)) => format!("  (pid {p})"),
         (None, None) => String::new(),
     };
-    Ok(Output::ok(format!(
-        "Worktree  {}  ({}, {origin})\nRun       {}{pid}\nLog       {}\n",
-        env.tilde(&launched.worktree.path),
-        launched.worktree.branch,
-        who(record),
-        env.tilde(Path::new(&record.log)),
-    )))
+    Ok(Output {
+        stdout: format!(
+            "Worktree  {}  ({}, {origin})\nRun       {}{pid}\nLog       {}\n",
+            env.tilde(&launched.worktree.path),
+            launched.worktree.branch,
+            who(record),
+            env.tilde(Path::new(&record.log)),
+        ),
+        stderr: warnings,
+        success: true,
+    })
 }
 
 /// A run to start in worktree `<paths.worktrees>/<repo>/<worktree>`, on
@@ -524,6 +529,9 @@ pub struct Launch {
 pub struct Launched {
     pub worktree: devlore_launch::Worktree,
     pub record: RunRecord,
+    /// Warnings for stderr (an Orca terminal that didn't open under
+    /// `launcher: auto`, so the run started locally).
+    pub warnings: Vec<String>,
 }
 
 /// Starts `run` through the local launcher: checks how the role runs
@@ -637,24 +645,41 @@ pub fn launch(
     );
     let time = now();
     let log = new_log(&places.logs.join(issue.to_string()), &time.stamp, role);
-    let record = launcher
-        .start(
-            &worktree.path,
-            &RunRequest {
-                issue,
-                role: role.to_string(),
-                mode: action.mode.map(|m| m.as_str().to_string()),
-                agent,
-                command,
-                command_key: key,
-                prompt,
-                log,
-                started: time.rfc3339,
-                env_remove: agent_env_removals(config, role, &present_vars()),
-            },
-        )
-        .map_err(|e| launch_failure(env, issue, e))?;
-    Ok(Launched { worktree, record })
+    let request = RunRequest {
+        issue,
+        role: role.to_string(),
+        mode: action.mode.map(|m| m.as_str().to_string()),
+        agent,
+        command,
+        command_key: key,
+        prompt,
+        log,
+        started: time.rfc3339,
+        env_remove: agent_env_removals(config, role, &present_vars()),
+    };
+    let mut warnings = Vec::new();
+    let record = match launcher.start(&worktree.path, &request) {
+        // Under `auto`, Orca answered but opened no terminal: nothing was
+        // recorded, so the run starts locally, with a warning. `launcher:
+        // orca` set explicitly fails instead.
+        Err(LaunchError::OrcaUnavailable(why)) if config.launcher != Some(LauncherKind::Orca) => {
+            warnings.push(format!(
+                "warning: {why}; started #{issue}'s run with the local launcher instead"
+            ));
+            let local = Launchers {
+                use_orca: false,
+                ..launcher
+            };
+            local.start(&worktree.path, &request)
+        }
+        other => other,
+    }
+    .map_err(|e| launch_failure(env, issue, e))?;
+    Ok(Launched {
+        worktree,
+        record,
+        warnings,
+    })
 }
 
 /// The names of the environment variables set now.

@@ -129,6 +129,10 @@ pub enum LaunchError {
     /// The agent's program isn't on `PATH` (or isn't an executable file):
     /// nothing was started and no run was recorded.
     MissingProgram { program: String, key: String },
+    /// Orca didn't open a terminal: nothing was started and no run was
+    /// recorded, so a caller under `launcher: auto` may start the run
+    /// locally instead.
+    OrcaUnavailable(String),
     /// Anything else, as one line.
     Other(String),
 }
@@ -143,7 +147,7 @@ impl fmt::Display for LaunchError {
                 f,
                 "`{program}` (from {key}) is not on PATH: install it, or change {key}"
             ),
-            LaunchError::Other(m) => f.write_str(m),
+            LaunchError::OrcaUnavailable(m) | LaunchError::Other(m) => f.write_str(m),
         }
     }
 }

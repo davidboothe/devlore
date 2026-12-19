@@ -565,3 +565,33 @@ fn the_wrapper_refuses_a_request_file_others_could_read_or_a_command_it_doesnt_n
     );
     assert!(!dir.path().join("log").exists());
 }
+
+#[test]
+fn under_auto_a_terminal_orca_cant_open_falls_back_to_local_with_a_warning() {
+    let w = World::new("cat > /dev/null", "wt");
+    w.orca.set_mode("no-terminals");
+    let n = w.approved_issue();
+    let out = w.start(n);
+    assert_eq!(out.code, 0, "{out:?}");
+    assert!(
+        out.stderr.contains("could not open an Orca terminal")
+            && out.stderr.contains("with the local launcher instead"),
+        "{out:?}"
+    );
+    assert!(out.stdout.contains("  (pid "), "{}", out.stdout);
+    wait_until(15, "the local run to end", || {
+        w.status(n).contains("  stopped  ")
+    });
+}
+
+#[test]
+fn an_orca_that_exits_0_without_answering_ok_is_not_running() {
+    let mut w = World::new("cat > /dev/null", "wt");
+    w.orca.set_mode("mute");
+    w.config.launcher = Some(devlore_core::config::model::Launcher::Orca);
+    let n = w.approved_issue();
+    let out = w.start(n);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(out.stderr.contains("orca app not running"), "{out:?}");
+    assert!(w.orca.calls_to("terminal", "open").is_empty());
+}

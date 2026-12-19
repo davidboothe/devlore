@@ -8,7 +8,9 @@
 //!   file (default: exists and running), anything else `{}`;
 //! - `silent`: sleeps far past any timeout;
 //! - `failing`: exits 1 with a message on stderr;
-//! - `failing-calls`: answers `status`, fails everything else.
+//! - `failing-calls`: answers `status`, fails everything else;
+//! - `no-terminals`: answers, but fails `terminal open`;
+//! - `mute`: exits 0 and prints nothing (not an answer).
 //!
 //! With [`FakeOrca::run_terminals`], `terminal open` also runs the command
 //! after `--` in the background, as a terminal would, with a few token
@@ -41,6 +43,9 @@ case "$mode" in
   failing) echo "orca: the app refused the call" >&2; exit 1 ;;
   failing-calls)
     if [ "$1" != status ]; then echo "orca: the app refused the call" >&2; exit 1; fi ;;
+  no-terminals)
+    if [ "$1 $2" = "terminal open" ]; then echo "orca: no terminal for you" >&2; exit 1; fi ;;
+  mute) exit 0 ;;
 esac
 case "$1 $2" in
   "status --json") echo '{"ok":true}' ;;

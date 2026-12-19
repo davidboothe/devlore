@@ -231,9 +231,16 @@ impl OrcaCli {
     }
 
     /// Whether the app answers: `orca status --json`.
+    /// Only `{"ok": true}` counts: an `orca` that exits 0 with anything
+    /// else (or nothing) on stdout hasn't answered.
     pub fn status(&self) -> Result<(), OrcaError> {
-        self.call(&Self::words(&["status", "--json"]), self.answer_timeout)
-            .map(drop)
+        let answer = self.call(&Self::words(&["status", "--json"]), self.answer_timeout)?;
+        match answer.get("ok").and_then(Value::as_bool) {
+            Some(true) => Ok(()),
+            _ => Err(OrcaError::Failed(
+                "orca's status answer isn't {\"ok\": true}".into(),
+            )),
+        }
     }
 
     /// Opens a terminal in `cwd` titled `title` running `argv`; its id.
@@ -537,7 +544,9 @@ impl Launcher for OrcaLauncher {
             Ok(id) => id,
             Err(e) => {
                 let _ = fs::remove_file(&request_path);
-                return Err(other(format!("could not open an Orca terminal: {e}")));
+                return Err(LaunchError::OrcaUnavailable(format!(
+                    "could not open an Orca terminal: {e}"
+                )));
             }
         };
         let record = RunRecord {

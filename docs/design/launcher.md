@@ -122,7 +122,7 @@ Issue #15; ADR 0028. Both are optional: devlore works fully without Orca.
 
 ### Picking backends
 
-`launcher` and `presence` are personal settings, `auto` by default. `auto` picks `orca` (for both) when an `orca` CLI is on `PATH` and its app answers `orca status` within 2 seconds; otherwise `local` and `none`, with the reason `doctor` shows: `orca CLI not on PATH` or `orca app not running`. `launcher: orca` (or `presence: orca`) set explicitly when Orca isn't there is an error naming why: `run start` refuses, and `doctor` marks the row failed. Only `run start` (and the milestone runner) asks Orca whether it answers; reading or stopping a run only needs the CLI on `PATH`.
+`launcher` and `presence` are personal settings, `auto` by default. `auto` picks `orca` (for both) when an `orca` CLI is on `PATH` and its app answers `orca status` with `{"ok": true}` within 2 seconds (an `orca` that exits 0 with anything else hasn't answered); otherwise `local` and `none`, with the reason `doctor` shows: `orca CLI not on PATH` or `orca app not running`. `launcher: orca` (or `presence: orca`) set explicitly when Orca isn't there is an error naming why: `run start` refuses, and `doctor` marks the row failed. Under `auto`, when Orca answers but then opens no terminal, the run starts with the `local` launcher instead and `run start` warns on stderr; nothing was recorded for Orca. Only `run start` (and the milestone runner) asks Orca whether it answers; reading or stopping a run only needs the CLI on `PATH`.
 
 ### The orca CLI (an assumption)
 

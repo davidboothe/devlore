@@ -141,3 +141,8 @@ fn fake_pr_list_files_and_milestones() {
 fn fake_branch_merge_keeps_a_branch_up_to_date() {
     contract::branch_merge_keeps_a_branch_up_to_date(&fx());
 }
+
+#[test]
+fn fake_file_create_never_replaces() {
+    contract::file_create_never_replaces(&fx());
+}

@@ -434,7 +434,10 @@ fn explicit_orca_without_its_app_is_an_error_and_starts_nothing() {
     w.config.launcher = None;
     let out = w.start(n);
     assert_eq!(out.code, 0, "{out:?}");
-    assert_eq!(w.record(n).launcher, "local");
+    // Started by the local supervisor (whose record may be mid-rewrite
+    // now, so the output says it): a pid, no Orca terminal.
+    assert!(out.stdout.contains("  (pid "), "{}", out.stdout);
+    assert!(!out.stdout.contains("Orca terminal"), "{}", out.stdout);
     wait_until(15, "the local run to end", || {
         w.status(n).contains("  stopped  ")
     });

@@ -470,3 +470,10 @@ fn github_branch_merge_keeps_a_branch_up_to_date() {
     contract::require_live("DEVLORE_LIVE_GITHUB");
     contract::branch_merge_keeps_a_branch_up_to_date(&fx());
 }
+
+#[test]
+#[ignore = "live: set DEVLORE_LIVE_GITHUB=1 and run with --ignored"]
+fn github_file_create_never_replaces() {
+    contract::require_live("DEVLORE_LIVE_GITHUB");
+    contract::file_create_never_replaces(&fx());
+}

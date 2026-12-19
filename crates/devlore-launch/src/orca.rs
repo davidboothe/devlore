@@ -99,6 +99,8 @@ pub const CLI_ENV: &[&str] = &[
 /// Why an Orca call didn't succeed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrcaError {
+    /// The `orca` program couldn't be started at all: nothing reached Orca.
+    NotRun(String),
     /// It didn't finish within its timeout.
     NoAnswer,
     /// It ran and failed, or answered something devlore can't read.
@@ -108,6 +110,7 @@ pub enum OrcaError {
 impl std::fmt::Display for OrcaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            OrcaError::NotRun(why) => write!(f, "orca could not be run: {why}"),
             OrcaError::NoAnswer => f.write_str(NO_ANSWER),
             OrcaError::Failed(why) => write!(f, "orca failed: {why}"),
         }
@@ -162,9 +165,9 @@ impl OrcaCli {
                 cmd.env(var, v);
             }
         }
-        let mut child = cmd.spawn().map_err(|e| {
-            OrcaError::Failed(format!("could not run {}: {e}", self.program.display()))
-        })?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| OrcaError::NotRun(format!("{}: {e}", self.program.display())))?;
         let read = |pipe: Option<Box<dyn Read + Send>>| {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
@@ -342,6 +345,31 @@ pub const PID_FILE: &str = "orca-agent.pid";
 pub const END_FILE: &str = "orca-end.json";
 /// The prefix of the request files the wrapper reads.
 const REQUEST_PREFIX: &str = "orca-request-";
+/// What a request is renamed to once a wrapper has claimed it.
+const CLAIMED_PREFIX: &str = "orca-claimed-";
+
+/// Claims a request: renames `orca-request-<x>.json` to
+/// `orca-claimed-<x>.json` in place, atomically. Exactly one of the wrapper
+/// (claiming) and `run start` (withdrawing the request after Orca didn't
+/// confirm the terminal) wins: a claimed request can't be withdrawn, a
+/// withdrawn one can't be claimed.
+fn claim(request: &Path) -> Result<PathBuf, String> {
+    let name = request
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix(REQUEST_PREFIX))
+        .filter(|rest| rest.ends_with(".json") && !rest.contains('/'))
+        .ok_or_else(|| format!("{} is not a devlore run request", request.display()))?;
+    let claimed = request.with_file_name(format!("{CLAIMED_PREFIX}{name}"));
+    fs::rename(request, &claimed).map_err(|e| {
+        format!(
+            "the run request {} is gone ({e}): the run was withdrawn or already started; \
+             nothing was started",
+            request.display()
+        )
+    })?;
+    Ok(claimed)
+}
 
 /// The launcher a worktree's run record names (`local`, `orca`), read
 /// without any lock; `None` when there is no record or it can't be read.
@@ -472,6 +500,39 @@ struct PidFile {
     leader_start: Option<String>,
 }
 
+/// How long the wrapper waits after SIGTERM to its agent's group before
+/// SIGKILL.
+const WRAPPER_GRACE: Duration = Duration::from_secs(2);
+
+/// SIGTERM to process group `pgid`, up to `grace` for it to go, then
+/// SIGKILL.
+fn end_group(pgid: u32, grace: Duration) {
+    let Ok(raw) = i32::try_from(pgid) else {
+        return;
+    };
+    let group = Pid::from_raw(raw);
+    let _ = killpg(group, Signal::SIGTERM);
+    let deadline = Instant::now() + grace;
+    while crate::process::group_alive(pgid) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if crate::process::group_alive(pgid) {
+        let _ = killpg(group, Signal::SIGKILL);
+    }
+}
+
+/// Why an Orca run counts as live after its terminal (or its wrapper) is
+/// gone: `run stop` can still end it.
+pub const AGENT_OUTLIVED: &str =
+    "its Orca terminal or wrapper is gone, but its agent's process group still runs";
+
+/// The agent's process group when it still runs (the wrapper recorded it,
+/// and its leader is the process it started).
+fn agent_group_of(record: &RunRecord) -> Option<u32> {
+    let pgid = record.pgid?;
+    agent_group_running(pgid, record.leader_start.as_deref()).then_some(pgid)
+}
+
 /// Whether process group `pgid`, led by the agent an Orca run's wrapper
 /// started at `leader_start`, still has running members that are the
 /// run's (not a later process that got the same pid).
@@ -518,7 +579,8 @@ impl Launcher for OrcaLauncher {
         }
         if let Ok(entries) = fs::read_dir(&dir) {
             for e in entries.flatten() {
-                if e.file_name().to_string_lossy().starts_with(REQUEST_PREFIX) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with(REQUEST_PREFIX) || name.starts_with(CLAIMED_PREFIX) {
                     let _ = fs::remove_file(e.path());
                 }
             }
@@ -571,14 +633,37 @@ impl Launcher for OrcaLauncher {
         }
         title.push_str(&format!(" · {}", run.agent));
         let terminal = match self.cli.terminal_open(worktree, &title, &argv) {
-            Ok(id) => id,
-            Err(e) => {
+            Ok(id) => Some(id),
+            // Nothing reached Orca: no terminal, no agent.
+            Err(e @ OrcaError::NotRun(_)) => {
                 let _ = fs::remove_file(&request_path);
                 return Err(LaunchError::OrcaUnavailable(format!(
                     "could not open an Orca terminal: {e}"
                 )));
             }
+            Err(e) => {
+                // Orca may have opened the terminal anyway. Its wrapper
+                // claims the request (renames it) before it starts the
+                // agent; withdrawing the request first decides who won.
+                match fs::remove_file(&request_path) {
+                    // Withdrawn: a wrapper that starts later finds nothing
+                    // to claim and starts no agent.
+                    Ok(()) => {
+                        return Err(LaunchError::OrcaUnavailable(format!(
+                            "could not open an Orca terminal: {e}"
+                        )));
+                    }
+                    // Claimed: an agent may be running in that terminal.
+                    // Record the run without a terminal id, so it counts
+                    // as live until devlore can tell, and fail.
+                    Err(_) => {
+                        let _ = e;
+                        None
+                    }
+                }
+            }
         };
+        let unconfirmed = terminal.is_none();
         let record = RunRecord {
             launcher: ORCA.into(),
             issue: run.issue,
@@ -590,13 +675,22 @@ impl Launcher for OrcaLauncher {
             supervisor: None,
             boot_id: None,
             leader_start: None,
-            terminal: Some(terminal),
+            terminal,
             started: run.started.clone(),
             log: run.log.to_string_lossy().into_owned(),
             end: None,
         };
         write_atomic(&dir.join(RECORD), &record.to_json())
             .map_err(|e| other(format!("could not write the run record: {e}")))?;
+        if unconfirmed {
+            return Err(other(format!(
+                "Orca didn't confirm the terminal for #{}, but its agent already took the run's \
+                 request: the run is recorded without a terminal and counts as live. Check Orca, \
+                 end the agent there, then remove the run record {}",
+                run.issue,
+                dir.join(RECORD).display()
+            )));
+        }
         Ok(record)
     }
 
@@ -623,7 +717,17 @@ impl Launcher for OrcaLauncher {
                 };
             }
         };
+        // The agent leads a process group of its own, which a closed
+        // terminal doesn't end: while it runs, so does the run, whatever
+        // the record or Orca says.
+        let outlived = |record: RunRecord| Liveness::Live {
+            record: Some(record),
+            unknown: Some(AGENT_OUTLIVED.into()),
+        };
         if record.end.is_some() {
+            if agent_group_of(&record).is_some() {
+                return outlived(record);
+            }
             return Liveness::Stopped {
                 record: Some(record),
             };
@@ -639,6 +743,7 @@ impl Launcher for OrcaLauncher {
                 record: Some(record),
                 unknown: None,
             },
+            Ok(_) if agent_group_of(&record).is_some() => outlived(record),
             Ok(_) => Liveness::Stopped {
                 record: Some(record),
             },
@@ -655,11 +760,17 @@ impl Launcher for OrcaLauncher {
 
     fn stop(&self, worktree: &Path) -> Result<StopResult, LaunchError> {
         let liveness = self.liveness(worktree);
-        let record = match &liveness {
+        let (record, terminal_open) = match &liveness {
             Liveness::Live {
                 record: Some(r),
                 unknown: None,
-            } => r.clone(),
+            } => (r.clone(), true),
+            // The terminal is gone, but the agent's group (verified) runs:
+            // end the group.
+            Liveness::Live {
+                record: Some(r),
+                unknown: Some(why),
+            } if why == AGENT_OUTLIVED => (r.clone(), false),
             Liveness::Live {
                 unknown: Some(why), ..
             } => {
@@ -671,10 +782,12 @@ impl Launcher for OrcaLauncher {
             }
             _ => return Ok(StopResult::NotLive(liveness)),
         };
-        let id = record.terminal.clone().unwrap_or_default();
-        self.cli
-            .terminal_close(&id)
-            .map_err(|e| other(format!("could not close Orca terminal {id}: {e}")))?;
+        if terminal_open {
+            let id = record.terminal.clone().unwrap_or_default();
+            self.cli
+                .terminal_close(&id)
+                .map_err(|e| other(format!("could not close Orca terminal {id}: {e}")))?;
+        }
         // Closing the terminal may not end the agent (it runs in a process
         // group of its own): end it as the local launcher does, SIGTERM,
         // a bounded wait, SIGKILL, and only then say how it ended.
@@ -689,6 +802,14 @@ impl Launcher for OrcaLauncher {
         {
             std::thread::sleep(Duration::from_millis(25));
             record = with_wrapper_state(&dir, record);
+        }
+        if record.pgid.is_none() && record.supervisor.is_some_and(crate::process::process_alive) {
+            return Err(other(format!(
+                "the Orca run's wrapper (pid {}) still runs but hasn't recorded its agent's \
+                 process group, so devlore can't confirm the agent is gone: the run still \
+                 counts as live; try `devlore run stop` again",
+                record.supervisor.unwrap_or_default()
+            )));
         }
         if let Some(pgid) = record.pgid {
             let leader_start = record.leader_start.clone();
@@ -762,7 +883,9 @@ impl Launchers {
             .and_then(|t| RunRecord::from_json(&t).ok())
             .map(|r| with_wrapper_state(&dir, r));
         match record {
-            Some(r) if r.end.is_some() => Liveness::Stopped { record: Some(r) },
+            Some(r) if r.end.is_some() && agent_group_of(&r).is_none() => {
+                Liveness::Stopped { record: Some(r) }
+            }
             record => Liveness::Live {
                 record,
                 unknown: Some(
@@ -831,10 +954,9 @@ impl Launcher for Launchers {
 /// from that same handle, so it can't be swapped between the check and the
 /// read. With `delete`, it is removed once read.
 fn read_request(path: &Path, delete: bool) -> Result<OrcaAgentRequest, String> {
-    let name_ok = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with(REQUEST_PREFIX) && n.ends_with(".json"));
+    let name_ok = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        (n.starts_with(REQUEST_PREFIX) || n.starts_with(CLAIMED_PREFIX)) && n.ends_with(".json")
+    });
     if !name_ok {
         return Err(format!("{} is not a devlore run request", path.display()));
     }
@@ -908,7 +1030,7 @@ pub fn orca_agent(request: &Path, trailing: &[String]) -> i32 {
         eprintln!("devlore: could not restart without the token variables: {e}");
         return 1;
     }
-    let req = match read_request(request, true) {
+    let req = match claim(request).and_then(|claimed| read_request(&claimed, true)) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("devlore: {e}");
@@ -1000,8 +1122,30 @@ fn run_agent(req: &OrcaAgentRequest, mut pids: PidFile) -> Outcome {
     }
     cmd.env(LAUNCHED_RUN_VAR, launched_run_value(req.issue, &req.role));
     // The agent leads a process group of its own, so `run stop` can end
-    // it and everything it starts, whatever the terminal does.
+    // it and everything it starts, whatever the terminal does. Since the
+    // terminal's SIGHUP then doesn't reach it, the wrapper passes it on:
+    // on SIGHUP, SIGTERM or SIGINT it ends the agent's group (SIGTERM, a
+    // short wait, SIGKILL). The handler is in place before the agent
+    // exists. (A SIGKILLed wrapper can't do this; liveness still sees the
+    // group running and counts the run as live.)
     cmd.process_group(0);
+    let group = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGHUP,
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+    ]);
+    if let Ok(mut signals) = signals {
+        let group = Arc::clone(&group);
+        std::thread::spawn(move || {
+            for _ in signals.forever() {
+                let pgid = group.load(std::sync::atomic::Ordering::SeqCst);
+                if pgid != 0 {
+                    end_group(pgid, WRAPPER_GRACE);
+                }
+            }
+        });
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -1010,6 +1154,7 @@ fn run_agent(req: &OrcaAgentRequest, mut pids: PidFile) -> Outcome {
             };
         }
     };
+    group.store(child.id(), std::sync::atomic::Ordering::SeqCst);
     pids.pgid = Some(child.id());
     pids.leader_start = crate::process::process_info(child.id()).map(|i| i.start);
     let _ = write_atomic(
@@ -1061,6 +1206,11 @@ fn run_agent(req: &OrcaAgentRequest, mut pids: PidFile) -> Outcome {
         true,
     );
     let status = child.wait();
+    // Whatever the agent left running in its group goes with it, before
+    // the end is recorded (so a recorded end means the group is gone).
+    if crate::process::group_alive(child.id()) {
+        end_group(child.id(), WRAPPER_GRACE);
+    }
     let _ = feeder.join();
     let _ = out.join();
     let _ = err.join();

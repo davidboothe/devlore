@@ -11,7 +11,10 @@
 //! - `failing-calls`: answers `status`, fails everything else;
 //! - `no-terminals`: answers, but fails `terminal open`;
 //! - `mute`: exits 0 and prints nothing (not an answer);
-//! - `silent-calls`: answers `status`, never answers anything else.
+//! - `silent-calls`: answers `status`, never answers anything else;
+//! - `vanish`: answers `status`, then makes itself impossible to run;
+//! - `silent-open`: `terminal open` starts the command (with
+//!   `run_terminals`) but never answers.
 //!
 //! With [`FakeOrca::run_terminals`], `terminal open` also runs the command
 //! after `--` in the background, as a terminal would, with a few token
@@ -49,6 +52,22 @@ case "$mode" in
   mute) exit 0 ;;
   silent-calls)
     if [ "$1" != status ]; then exec sleep 60; fi ;;
+  vanish)
+    # Answers `status`, then can't be run any more.
+    if [ "$1" = status ]; then chmod -x "$0"; echo '{"ok":true}'; exit 0; fi ;;
+esac
+# `silent-open`: `terminal open` starts the terminal's command (with
+# run-terminals) but never answers.
+if [ "$mode" = silent-open ] && [ "$1 $2" = "terminal open" ]; then
+  if [ -f "$dir/run-terminals" ]; then
+    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+    shift
+    ( "$@" > "$dir/terminal.out" 2>&1 < /dev/null & )
+  fi
+  exec sleep 60
+fi
+case "$mode" in
+  *) ;;
 esac
 case "$1 $2" in
   "status --json") echo '{"ok":true}' ;;

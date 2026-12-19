@@ -512,7 +512,7 @@ fn the_orca_agent_gets_its_prompt_on_stdin_no_human_token_and_the_run_marker() {
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|f| f.starts_with("orca-request-"))
+        .filter(|f| f.starts_with("orca-request-") || f.starts_with("orca-claimed-"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 
@@ -657,4 +657,138 @@ fn run_stop_ends_an_orca_agent_that_outlives_its_terminal() {
         !devlore_launch::process_alive(pid) && !devlore_launch::process_alive(child)
     });
     assert_eq!(w.record(n).end.unwrap().outcome, Outcome::StoppedByUser);
+}
+
+/// What the wrapper recorded in `<gitdir>/devlore/orca-agent.pid`, once
+/// it names the agent's group: (wrapper pid, agent group).
+fn wrapper_pids(wt: &Path) -> Option<(u32, u32)> {
+    let gitdir = git(wt, &["rev-parse", "--absolute-git-dir"]);
+    let text = fs::read_to_string(Path::new(&gitdir).join("devlore/orca-agent.pid")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    Some((v["wrapper"].as_u64()? as u32, v["pgid"].as_u64()? as u32))
+}
+
+fn kill(signal: &str, pid: u32) {
+    let ok = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "kill {signal} {pid}");
+}
+
+const SLEEPER_AGENT: &str = "cat > /dev/null\necho $$ > \"$SEEN/pid\"\nexec sleep 60";
+
+#[test]
+fn a_terminal_orca_never_confirms_but_whose_agent_started_counts_as_live_and_nothing_starts_locally()
+ {
+    let w = World::new(SLEEPER_AGENT, "wt");
+    w.orca.run_terminals();
+    w.orca.set_mode("silent-open");
+    let n = w.approved_issue();
+    let out = w.start(n);
+    assert_eq!(out.code, 1, "{out:?}");
+    assert!(out.stderr.contains("counts as live"), "{out:?}");
+    // The wrapper claimed the request and started the agent; devlore
+    // started no second (local) run.
+    wait_until(10, "the agent to start", || w.seen.join("pid").exists());
+    let record = w.record(n);
+    assert_eq!(record.launcher, "orca");
+    assert_eq!(record.terminal, None);
+    let status = w.status(n);
+    assert!(status.contains("  live  "), "{status}");
+    let again = w.start(n);
+    assert_eq!(again.code, 1, "{again:?}");
+    assert!(again.stderr.contains("a run is live"), "{again:?}");
+    // Clean up the agent by hand, as the error says to.
+    let wt = w.worktree(n, "wt");
+    wait_until(5, "the wrapper's pids", || wrapper_pids(&wt).is_some());
+    let (_, pgid) = wrapper_pids(&wt).unwrap();
+    kill("-TERM", pgid);
+    let _ = Command::new("kill")
+        .args(["-KILL", &format!("-{pgid}")])
+        .status();
+}
+
+#[test]
+fn an_orca_that_cant_be_run_at_all_falls_back_to_local() {
+    let w = World::new("cat > /dev/null", "wt");
+    // It answers `status`, then can't be run: nothing reached Orca.
+    w.orca.set_mode("vanish");
+    let n = w.approved_issue();
+    let out = w.start(n);
+    assert_eq!(out.code, 0, "{out:?}");
+    assert!(out.stderr.contains("orca could not be run"), "{out:?}");
+    assert!(out.stdout.contains("  (pid "), "{}", out.stdout);
+    assert!(w.orca.calls_to("terminal", "open").is_empty());
+    wait_until(15, "the local run to end", || {
+        w.status(n).contains("  stopped  ")
+    });
+}
+
+#[test]
+fn a_hung_up_wrapper_ends_its_agents_group() {
+    let w = World::new(SLEEPER_AGENT, "wt");
+    w.orca.run_terminals();
+    let n = w.approved_issue();
+    assert_eq!(w.start(n).code, 0);
+    let wt = w.worktree(n, "wt");
+    wait_until(20, "the agent to start", || {
+        w.seen.join("pid").exists() && wrapper_pids(&wt).is_some()
+    });
+    let agent: u32 = fs::read_to_string(w.seen.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let (wrapper, _) = wrapper_pids(&wt).unwrap();
+    // What a terminal closed by hand sends.
+    kill("-HUP", wrapper);
+    wait_until(10, "the agent to be gone", || {
+        !devlore_launch::process_alive(agent)
+    });
+    w.orca.set_terminal(false, false);
+    wait_until(10, "the run to read as stopped", || {
+        w.status(n).contains("  stopped  ")
+    });
+}
+
+#[test]
+fn an_agent_that_outlives_a_killed_wrapper_counts_as_live_until_run_stop_ends_it() {
+    let w = World::new(SLEEPER_AGENT, "wt");
+    w.orca.run_terminals();
+    let n = w.approved_issue();
+    assert_eq!(w.start(n).code, 0);
+    let wt = w.worktree(n, "wt");
+    wait_until(20, "the agent to start", || {
+        w.seen.join("pid").exists() && wrapper_pids(&wt).is_some()
+    });
+    let agent: u32 = fs::read_to_string(w.seen.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let (wrapper, _) = wrapper_pids(&wt).unwrap();
+    // SIGKILL: the wrapper can't pass anything on. Orca says the terminal
+    // is gone, but the agent still runs.
+    kill("-KILL", wrapper);
+    w.orca.set_terminal(false, false);
+    wait_until(5, "the wrapper to be gone", || {
+        !devlore_launch::process_alive(wrapper)
+    });
+    assert!(devlore_launch::process_alive(agent));
+    let status = w.status(n);
+    assert!(status.contains("  live  "), "{status}");
+    assert!(
+        status.contains(devlore_launch::orca::AGENT_OUTLIVED),
+        "{status}"
+    );
+    // A local start is refused, and `run stop` ends the agent.
+    assert_eq!(w.start(n).code, 1);
+    let out = ok(run_cmd::stop(&w.config, &w.env, n));
+    assert!(out.stdout.contains("stopped by user"), "{}", out.stdout);
+    wait_until(10, "the agent to be gone", || {
+        !devlore_launch::process_alive(agent)
+    });
+    assert!(w.status(n).contains("  stopped  "));
 }

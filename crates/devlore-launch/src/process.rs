@@ -76,6 +76,11 @@ pub fn session_id() -> Option<u32> {
         .and_then(|sid| u32::try_from(sid.as_raw()).ok())
 }
 
+/// This process's process group id.
+pub fn process_group_id() -> Option<u32> {
+    u32::try_from(nix::unistd::getpgrp().as_raw()).ok()
+}
+
 /// This process's ancestors, parent first, up to (not including) pid 1:
 /// its parent from `getppid`, then each one's parent from
 /// [`process_info`] (`/proc/<pid>/stat` on Linux, `ps` on macOS). Stops

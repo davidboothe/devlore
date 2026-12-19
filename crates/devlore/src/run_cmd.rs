@@ -329,6 +329,11 @@ fn live_refusal(env: &RunEnv, worktree: &Path, issue: u64, liveness: &Liveness) 
     match liveness {
         Liveness::Live {
             unknown: Some(why), ..
+        } if why == orca::AGENT_OUTLIVED => {
+            text.push_str(&format!("  {why}\nStop it with: devlore run stop {issue}"))
+        }
+        Liveness::Live {
+            unknown: Some(why), ..
         } => {
             text.push_str(&format!(
                 "  devlore can't tell whether it is still running, so it counts as live: {why}\n"
@@ -846,9 +851,12 @@ pub fn stop(config: &Config, env: &RunEnv, issue: u64) -> Result<Output, Failure
     let shown = env.tilde(&path);
     let launcher = env.launcher();
     let liveness = launcher.liveness(&path);
+    // An Orca agent that outlived its terminal is verified (its group and
+    // leader): `run stop` ends it.
     if let Liveness::Live {
         unknown: Some(why), ..
     } = &liveness
+        && why != orca::AGENT_OUTLIVED
     {
         return Err(Failure::Rendered(format!(
             "refused: can't tell whether the run in {shown} is live, so it wasn't signalled: \
@@ -966,6 +974,13 @@ pub fn refuse_in_launched_run(config: &Config) -> Result<(), Failure> {
     }
     match live_supervisors(config) {
         Ok(live) if launched_by(session, &ancestors, &live) => refuse(),
+        // In a live run's process group: its agent, or something it
+        // started (an Orca agent whose wrapper is gone, say).
+        Ok(live)
+            if devlore_launch::process::process_group_id().is_some_and(|g| live.contains(&g)) =>
+        {
+            refuse()
+        }
         Ok(_) => Ok(()),
         Err(why) => Err(Failure::Rendered(format!(
             "human decisions can't be recorded while devlore can't tell whether this is a \
@@ -1009,6 +1024,8 @@ fn live_supervisors(config: &Config) -> Result<Vec<u32>, String> {
         if !liveness.is_live() {
             continue;
         }
+        // The run's process group too (the agent's, for an Orca run).
+        live.extend(liveness.record().and_then(|r| r.pgid));
         match liveness.record().and_then(|r| r.supervisor) {
             Some(pid) => live.push(pid),
             None => {

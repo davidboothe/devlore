@@ -31,8 +31,21 @@ use crate::{Failure, Output};
 /// Where releases are when nothing says otherwise.
 pub const DEFAULT_RELEASES: &str = "https://github.com/davidboothe/devlore/releases";
 
-/// Overrides [`DEFAULT_RELEASES`] (a mirror; a local server in tests).
+/// Overrides [`DEFAULT_RELEASES`] in test builds only (debug builds with
+/// the `test-fake-forge` feature, as `DEVLORE_TEST_FAKE_FORGE`): a release
+/// binary always updates from [`DEFAULT_RELEASES`], because whoever sets
+/// the variable would control the archive and its checksum alike.
 pub const RELEASES_ENV: &str = "DEVLORE_RELEASES_URL";
+
+/// The releases root this binary updates from: [`DEFAULT_RELEASES`], or in
+/// test builds `DEVLORE_RELEASES_URL` when it is set.
+pub fn releases_from_env() -> Result<String, Failure> {
+    #[cfg(all(feature = "test-fake-forge", debug_assertions))]
+    let value = std::env::var(RELEASES_ENV).ok();
+    #[cfg(not(all(feature = "test-fake-forge", debug_assertions)))]
+    let value: Option<String> = None;
+    releases_base(value)
+}
 
 /// The largest archive or binary devlore accepts.
 const MAX_BYTES: u64 = 300 * 1024 * 1024;
@@ -78,7 +91,9 @@ pub fn releases_base(value: Option<String>) -> Result<String, Failure> {
 
 /// A blocking HTTPS getter (rustls), redirects followed, no credentials.
 pub fn http_fetch(url: &str) -> Result<Option<Vec<u8>>, String> {
+    // From an https:// release, every redirect must stay https too.
     let client = reqwest::blocking::Client::builder()
+        .https_only(url.starts_with("https://"))
         .timeout(Duration::from_secs(300))
         .user_agent(concat!("devlore/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -119,7 +134,9 @@ pub fn update(env: &UpdateEnv<'_>) -> Result<Output, Failure> {
         .map_err(|e| fail(format!("the release manifest doesn't parse: {e}")))?;
     let latest = selfupdate::manifest_version(&manifest)
         .ok_or_else(|| fail("the release manifest names no version"))?;
-    let (latest, breaking) = match selfupdate::plan(&env.current, &latest).map_err(fail)? {
+    let (latest, breaking) = match selfupdate::plan(&env.current, &latest)
+        .map_err(|e| fail(format!("refused: {e}; nothing was installed")))?
+    {
         Plan::UpToDate => {
             return Ok(Output::ok(format!(
                 "devlore {} is up to date (the latest release is {latest}); nothing changed.\n",
@@ -137,23 +154,28 @@ pub fn update(env: &UpdateEnv<'_>) -> Result<Output, Failure> {
                 "release {latest} has no {archive_name} for this platform"
             ))
         })?;
-    let sums = match (env.fetch)(&format!(
+    // The archive's own `.sha256` may be a bare sum; `sha256.sum` lists
+    // many files, so only a line naming the archive counts there.
+    let (sums, allow_bare) = match (env.fetch)(&format!(
         "{dir}/{}",
         selfupdate::checksum_name(&archive_name)
     ))
     .map_err(fail)?
     {
-        Some(text) => text,
-        None => (env.fetch)(&format!("{dir}/sha256.sum"))
-            .map_err(fail)?
-            .ok_or_else(|| {
-                fail(format!(
-                    "refused: release {latest} publishes no checksum for {archive_name}; \
-                     nothing was installed"
-                ))
-            })?,
+        Some(text) => (text, true),
+        None => (
+            (env.fetch)(&format!("{dir}/sha256.sum"))
+                .map_err(fail)?
+                .ok_or_else(|| {
+                    fail(format!(
+                        "refused: release {latest} publishes no checksum for {archive_name}; \
+                         nothing was installed"
+                    ))
+                })?,
+            false,
+        ),
     };
-    let want = selfupdate::checksum_for(&String::from_utf8_lossy(&sums), &archive_name)
+    let want = selfupdate::checksum_for(&String::from_utf8_lossy(&sums), &archive_name, allow_bare)
         .map_err(|e| fail(format!("refused: {e}; nothing was installed")))?;
     let got = hex(&Sha256::digest(&archive));
     if got != want {
@@ -182,12 +204,36 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A writer that refuses to grow past `cap` bytes (a decompression bomb).
+struct Capped {
+    bytes: Vec<u8>,
+    cap: u64,
+}
+
+impl Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.bytes.len() as u64 + buf.len() as u64 > self.cap {
+            return Err(std::io::Error::other("too large unpacked"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The `devlore` regular file in a `.tar.xz`, read in memory. Links and
 /// anything named otherwise are skipped; none of it is written to disk.
 pub fn unpack(archive: &[u8]) -> Result<Vec<u8>, String> {
-    let mut tar = Vec::new();
-    lzma_rs::xz_decompress(&mut std::io::BufReader::new(archive), &mut tar)
-        .map_err(|e| format!("not an xz archive: {e}"))?;
+    let mut tar = Capped {
+        bytes: Vec::new(),
+        cap: MAX_BYTES,
+    };
+    lzma_rs::xz_decompress(&mut std::io::BufReader::new(archive), &mut tar).map_err(|e| {
+        format!("not an xz archive, or larger than {MAX_BYTES} bytes unpacked: {e}")
+    })?;
+    let tar = tar.bytes;
     let mut entries = tar::Archive::new(tar.as_slice());
     for entry in entries
         .entries()
@@ -234,7 +280,10 @@ pub fn replace(exe: &Path, bytes: &[u8]) -> std::io::Result<()> {
             .create_new(true)
             .open(&tmp)?;
         f.write_all(bytes)?;
-        f.set_permissions(fs::Permissions::from_mode(meta.permissions().mode()))?;
+        // The old file's permissions, without setuid, setgid or sticky.
+        f.set_permissions(fs::Permissions::from_mode(
+            meta.permissions().mode() & 0o777,
+        ))?;
         f.sync_all()?;
         fs::rename(&tmp, exe)
     })();

@@ -56,8 +56,16 @@ pub enum Plan {
 /// Decides between `current` and `latest`: only a strictly newer version
 /// is installed, never an older or equal one. In 0.x every minor release
 /// may break (semver), so `0.3 → 0.4` is marked breaking, as is any major
-/// bump.
+/// bump. A pre-release (`0.4.0-rc.1`) is refused: `self update` only
+/// installs releases.
 pub fn plan(current: &str, latest: &str) -> Result<Plan, String> {
+    let latest = latest.trim().trim_start_matches('v');
+    if latest.contains(['-', '+']) {
+        return Err(format!(
+            "the latest release `{latest}` is a pre-release or carries build metadata; \
+             self update only installs releases"
+        ));
+    }
     let have = parse_version(current).ok_or_else(|| format!("bad version `{current}`"))?;
     let want = parse_version(latest)
         .ok_or_else(|| format!("the latest release has a bad version `{latest}`"))?;
@@ -72,10 +80,12 @@ pub fn plan(current: &str, latest: &str) -> Result<Plan, String> {
 }
 
 /// The SHA-256 (lowercase hex) that a checksum file gives for `file`.
-/// Lines are `<hex>  <name>`, `<hex> *<name>` or a bare `<hex>` (a
-/// per-file `.sha256` may name no file). A file listed twice with
-/// different sums is an error, so is a sum that isn't 64 hex digits.
-pub fn checksum_for(text: &str, file: &str) -> Result<String, String> {
+/// Lines are `<hex>  <name>` or `<hex> *<name>`. A bare `<hex>` line (no
+/// name) counts only when `allow_bare` (the archive's own `.sha256`, which
+/// names one file), never in a list such as `sha256.sum`. A file listed
+/// twice with different sums is an error, so is a sum that isn't 64 hex
+/// digits.
+pub fn checksum_for(text: &str, file: &str, allow_bare: bool) -> Result<String, String> {
     let mut found: Option<String> = None;
     let mut bare: Vec<String> = Vec::new();
     for line in text.lines() {
@@ -104,7 +114,7 @@ pub fn checksum_for(text: &str, file: &str) -> Result<String, String> {
     }
     match (found, bare.as_slice()) {
         (Some(hex), _) => Ok(hex),
-        (None, [one]) => Ok(one.clone()),
+        (None, [one]) if allow_bare => Ok(one.clone()),
         _ => Err(format!("no checksum for {file}")),
     }
 }
@@ -134,6 +144,8 @@ mod tests {
             }
         );
         assert!(plan("0.1.0", "garbage").is_err());
+        assert!(plan("0.1.0", "0.2.0-rc.1").is_err());
+        assert!(plan("0.1.0", "v0.2.0+build").is_err());
     }
 
     #[test]
@@ -142,12 +154,14 @@ mod tests {
         assert_eq!(a, "devlore-x86_64-unknown-linux-gnu.tar.xz");
         let other = SUM.replace('0', "f");
         let text = format!("{other}  devlore-other.tar.xz\n{SUM} *{a}\n");
-        assert_eq!(checksum_for(&text, &a).unwrap(), SUM);
-        assert_eq!(checksum_for(SUM, &a).unwrap(), SUM);
-        assert!(checksum_for(&format!("{other}  devlore-other.tar.xz\n"), &a).is_err());
-        assert!(checksum_for("abc  x\n", "x").is_err());
-        assert!(checksum_for(&format!("{SUM}  x\n{other}  x\n"), "x").is_err());
-        assert!(checksum_for("", "x").is_err());
+        assert_eq!(checksum_for(&text, &a, false).unwrap(), SUM);
+        assert_eq!(checksum_for(SUM, &a, true).unwrap(), SUM);
+        // A bare sum in a list names no file: never taken for this one.
+        assert!(checksum_for(SUM, &a, false).is_err());
+        assert!(checksum_for(&format!("{other}  devlore-other.tar.xz\n"), &a, true).is_err());
+        assert!(checksum_for("abc  x\n", "x", true).is_err());
+        assert!(checksum_for(&format!("{SUM}  x\n{other}  x\n"), "x", true).is_err());
+        assert!(checksum_for("", "x", true).is_err());
     }
 
     #[test]

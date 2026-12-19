@@ -1521,8 +1521,24 @@ fn asset(command: AssetCommand) -> Result<Output, Failure> {
 }
 
 fn self_update() -> Result<Output, Failure> {
-    let base =
-        devlore::self_cmd::releases_base(std::env::var(devlore::self_cmd::RELEASES_ENV).ok())?;
+    // A launched agent never replaces the binary its human runs. The guard
+    // needs the config to scan the worktrees; a config that doesn't
+    // resolve (say, one written for a newer devlore, which is why one
+    // updates) still gets the variable and process checks.
+    let config = config_cmd::resolve(Vec::new())
+        .map(|r| r.config)
+        .unwrap_or_default();
+    run_cmd::refuse_in_launched_run(&config).map_err(|f| {
+        let why = match f {
+            Failure::Message(m) | Failure::Rendered(m) => m,
+            Failure::Silent => String::new(),
+        };
+        Failure::Rendered(format!(
+            "refused: devlore can't update itself from a launched agent run, or while it \
+             can't tell whether this is one ({why}); ask the human"
+        ))
+    })?;
+    let base = devlore::self_cmd::releases_from_env()?;
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .map_err(|e| Failure::Message(format!("could not find this binary: {e}")))?;

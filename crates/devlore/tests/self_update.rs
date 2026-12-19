@@ -365,3 +365,70 @@ fn self_update_installs_the_latest_release() {
         "{version}"
     );
 }
+
+#[test]
+fn a_pre_release_or_a_bare_sum_in_sha256_sum_is_refused_and_setuid_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = installed(dir.path());
+    let before = fs::read(&exe).unwrap();
+    // A pre-release as the latest: refused, nothing downloaded.
+    let mut files = release("0.2.0", b"new", Checksum::PerFile);
+    files.insert(
+        format!("{BASE}/latest/download/dist-manifest.json"),
+        br#"{"announcement_tag":"v0.2.0-rc.1"}"#.to_vec(),
+    );
+    let fetched = Mutex::new(Vec::new());
+    let m = message(update(&files, &exe, "0.1.0", &fetched));
+    assert!(m.contains("pre-release"), "{m}");
+    assert_eq!(fetched.lock().unwrap().len(), 1);
+    // `sha256.sum` holding only a bare sum names no file: refused.
+    let mut files = release("0.2.0", b"new", Checksum::Missing);
+    let name = format!("devlore-{TARGET}.tar.xz");
+    let sum = hex(&files[&format!("{BASE}/download/v0.2.0/{name}")]);
+    files.insert(
+        format!("{BASE}/download/v0.2.0/sha256.sum"),
+        format!("{sum}\n").into_bytes(),
+    );
+    let m = message(update(&files, &exe, "0.1.0", &Mutex::new(Vec::new())));
+    assert!(m.contains("no checksum for"), "{m}");
+    assert_eq!(fs::read(&exe).unwrap(), before);
+    // A setuid binary is replaced without the setuid bit.
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o4755)).unwrap();
+    let files = release("0.2.0", b"new", Checksum::PerFile);
+    update(&files, &exe, "0.1.0", &Mutex::new(Vec::new())).unwrap_or_else(|_| panic!("update"));
+    assert_eq!(
+        fs::metadata(&exe).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+}
+
+#[test]
+fn self_update_is_refused_in_a_launched_agent_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("devlore");
+    fs::copy(env!("CARGO_BIN_EXE_devlore"), &exe).unwrap();
+    let before = fs::read(&exe).unwrap();
+    let mut cmd = std::process::Command::new(&exe);
+    for (k, _) in std::env::vars_os() {
+        let t = k.to_string_lossy().to_lowercase();
+        if t.ends_with("_proxy") || t.starts_with("devlore_") {
+            cmd.env_remove(&k);
+        }
+    }
+    let out = cmd
+        .args(["self", "update"])
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("DEVLORE_RUN", "42:developer")
+        // Nothing listens here: a request would fail differently.
+        .env("DEVLORE_RELEASES_URL", "http://127.0.0.1:9")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("can't update itself from a launched agent run"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read(&exe).unwrap(), before);
+}
